@@ -82,10 +82,19 @@ proxy = http://proxy.example.local:3128
 
 ## Updates
 
-Every run checks in the background (3 s timeout, no delay when offline) whether a newer
-release exists and **asks before installing it**: `Update 1.2.0 → 1.3.0 available. Update now? [y/N]`.
-`qmlint --update` checks right away; `qmlint --update --yes` installs without asking (for
-scripted rollouts). Turn the check off with `enabled = no` in `[update]` or `--no-update-check`.
+Every run starts the update check and the data collection at the same time. The check reads
+one small `VERSION` file (about 0.1-0.3 s). If a newer release exists, qmlint asks right away
+- before printing anything - `qmlint 1.2.0 → 1.3.0 available. Update now (restarts qmlint)? [y/N]`:
+
+- `y`: the collected data is discarded, the update is verified and installed, and qmlint
+  restarts itself with the same arguments on the new version.
+- `n` / Enter: the run continues as usual.
+
+The check never delays a run: if it has not answered by the time the data is collected
+(offline, firewall), qmlint just carries on. Without a terminal (cron, pipes) it only prints
+a notice. `qmlint --update` checks right away; `qmlint --update --yes` installs without
+asking (scripted rollouts). Turn the check off with `enabled = no` in `[update]` or
+`--no-update-check`.
 
 An update is only installed if
 
@@ -94,7 +103,7 @@ An update is only installed if
 - its version is higher than the installed one (no downgrades),
 - it is valid Python.
 
-The file is replaced atomically; the new version is used from the next run.
+The file is replaced atomically.
 
 ## Releasing (maintainer)
 
@@ -107,9 +116,11 @@ On the Mac, with SSH commit signing configured (e.g. 1Password) and the GitHub C
 ./release.sh 1.0.0            # explicit version, e.g. the first release
 ```
 
-The script bumps `__version__`, signs `qmlint` with the git signing key, verifies the
-signature, commits, tags, pushes and publishes a GitHub release with `qmlint`, `qmlint.sig`,
-`VERSION` and `setup.sh`. If anything fails before the commit, the version bump is reverted.
+The script bumps `__version__` and `VERSION`, signs `qmlint` with the git signing key,
+verifies the signature, commits and tags, publishes a GitHub release with `qmlint`,
+`qmlint.sig`, `VERSION` and `setup.sh`, and pushes `main` last - hosts read `VERSION` from
+`main`, so they only see a new version once its signed files can be downloaded. If anything
+fails before the commit, the version bump is reverted.
 
 If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qmlint` and
 `setup.sh` and release once while the old key is still trusted.

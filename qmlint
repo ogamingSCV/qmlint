@@ -65,6 +65,11 @@ __version__ = "1.1.0"
 REPO = "ogamingSCV/qmlint"
 RELEASE_BASE = os.environ.get("QMLINT_RELEASE_BASE",
                               "https://github.com/%s/releases/latest/download/" % REPO)
+# Version check: one small file, no redirect (raw CDN); release.sh keeps it in sync
+VERSION_URL = os.environ.get("QMLINT_VERSION_URL") or (
+    RELEASE_BASE + "VERSION" if os.environ.get("QMLINT_RELEASE_BASE")
+    else "https://raw.githubusercontent.com/%s/main/VERSION" % REPO)
+UPDATE_WAIT = 2.5          # max. seconds the update check may hold back the report
 SIGN_NAMESPACE = "qmlint"
 SIGNER = "qmlint-release"
 RELEASE_KEYS = [
@@ -942,8 +947,6 @@ def gather(args, only_ids=None):
     local = local_node()
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
     nodes = sorted({r.get("node") for r in qemu})
-    sys.stderr.write("Querying %d VMs on %d node(s)%s ...\n" % (
-        len(qemu), len(nodes), "" if args.no_agent else " (incl. guest agent)"))
 
     overrides = dict(STORAGE_MEDIA)
     for opt, kind in ((args.ssd_storage, "ssd"), (args.hdd_storage, "hdd")):
@@ -970,9 +973,15 @@ def gather(args, only_ids=None):
             if node == vm.node:
                 vm.media[sid] = m
     t2 = time.time()
-    sys.stderr.write("Collected in %.1fs (API %.1fs, VMs/agents/storage %.1fs)\n"
-                     % (t2 - t0, t1 - t0, t2 - t1))
+    probe.stats = (len(qemu), len(nodes), t2 - t0, t1 - t0, t2 - t1, args.no_agent)
     return vms, storages, probe
+
+
+def print_collected(probe):
+    n, nodes, total, api, rt, no_agent = probe.stats
+    sys.stderr.write("Collected %d VMs on %d node(s)%s in %.1fs (API %.1fs, VMs/agents/storage "
+                     "%.1fs)\n" % (n, nodes, "" if no_agent else " incl. guest agent", total,
+                                   api, rt))
 
 
 # --------------------------------------------------------------------------
@@ -2032,6 +2041,7 @@ def run_fix(vms, storages, args, ids):
         print()
         print(paint("═══ State after changes ═══", "hdr"))
         vms2, st2, probe2 = gather(args, only_ids=set(changed_ids))
+        print_collected(probe2)
         for v in vms2:
             assess(v, st2)
         print_report(vms2, args, probe2)
@@ -2344,7 +2354,8 @@ class Updater(object):
         self.latest, self.error, self._thread = None, None, None
 
     def _fetch(self, name, timeout, limit=10 * 2 ** 20):
-        with self.opener.open(RELEASE_BASE + name, timeout=timeout) as r:
+        url = name if "://" in name else RELEASE_BASE + name
+        with self.opener.open(url, timeout=timeout) as r:
             data = r.read(limit + 1)
         if len(data) > limit:
             raise UpdateError("%s is larger than expected" % name)
@@ -2353,7 +2364,7 @@ class Updater(object):
     def start(self):
         def run():
             try:
-                self.latest = self._fetch("VERSION", 3, 64).decode("ascii", "replace").strip()
+                self.latest = self._fetch(VERSION_URL, 2, 64).decode("ascii", "replace").strip()
             except Exception as e:  # offline, proxy, DNS ... -> just no update check
                 self.error = str(e)
         self._thread = threading.Thread(target=run, daemon=True)
@@ -2377,8 +2388,8 @@ class Updater(object):
         newv = m.group(1).decode()
         verify_signature(data, sig)
         if _vtuple(newv) <= _vtuple(__version__):
-            raise UpdateError("downloaded version %s is not newer than %s - refusing"
-                              % (newv, __version__))
+            raise UpdateError("the release is not published yet or older (%s) - try again in a "
+                              "few minutes" % newv)
         compile(data, "qmlint", "exec")
         d = os.path.dirname(target)
         if not os.access(d, os.W_OK):
@@ -2398,6 +2409,21 @@ class Updater(object):
 
 def self_path():
     return os.path.realpath(sys.argv[0] if os.path.exists(sys.argv[0]) else __file__)
+
+
+def install_and_restart(upd):
+    """Install the verified update and re-run qmlint with the same arguments."""
+    try:
+        v = upd.install(self_path())
+    except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
+        print(paint("✗ Update failed, nothing changed: %s - continuing with %s"
+                    % (e, __version__), BAD))
+        return False
+    print(paint("✓ Updated to qmlint %s (signature verified) - restarting ..." % v, OK))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    env = dict(os.environ, QMLINT_JUST_UPDATED=v)
+    os.execve(sys.executable, [sys.executable, self_path()] + sys.argv[1:], env)
 
 
 def offer_update(upd, args, explicit=False):
@@ -2504,16 +2530,51 @@ def main():
         USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
         offer_update(Updater(UPDATE_CFG["proxy"]).start(), args, explicit=True)
         return
-    upd = None
-    if UPDATE_CFG["enabled"] and not args.no_update_check:
-        upd = Updater(UPDATE_CFG["proxy"]).start()   # runs in the background
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
+    just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
+    if just_updated:
+        print(paint("✓ Now running qmlint %s" % __version__, OK))
 
-    try:
-        vms, storages, probe = gather(args)
-    except PveshError as e:
-        sys.exit("pvesh failed: %s (run as root on a cluster node)" % e)
+    # Update check and data collection start together. Collection is read-only and
+    # silent, so it can simply be thrown away if the user decides to update first.
+    upd = None
+    if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
+        upd = Updater(UPDATE_CFG["proxy"]).start()
+    result = {}
+
+    def collect():
+        try:
+            result["data"] = gather(args)
+        except BaseException as e:
+            result["error"] = e
+    collector = threading.Thread(target=collect, daemon=True)
+    collector.start()
+    sys.stderr.write("Collecting data ...\n")
+
+    handled = False
+    if upd:
+        deadline = time.time() + UPDATE_WAIT
+        while upd._thread.is_alive() and time.time() < deadline and collector.is_alive():
+            upd._thread.join(0.05)        # never wait longer than the collection itself
+        if not upd._thread.is_alive():
+            handled = True
+            new = upd.newer(wait=0)
+            if new and sys.stdin.isatty() and sys.stdout.isatty():
+                if ask_key("qmlint %s → %s available. Update now (restarts qmlint)? [y/N] "
+                           % (__version__, new)) == "y":
+                    install_and_restart(upd)   # only returns if the update failed
+            elif new:
+                handled = False             # non-interactive: notice at the end
+
+    collector.join()
+    if "error" in result:
+        e = result["error"]
+        if isinstance(e, PveshError):
+            sys.exit("pvesh failed: %s (run as root on a cluster node)" % e)
+        raise e
+    vms, storages, probe = result["data"]
+    print_collected(probe)
 
     targets = list(args.targets) + list(args.fix or [])
     ids = resolve_targets(targets, vms) if targets else [v.vmid for v in vms]
@@ -2524,11 +2585,18 @@ def main():
 
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
-    offer_update(upd, args)
+    if upd and not handled:                  # check finished late or no terminal: notice only
+        new = upd.newer(wait=0)
+        if new:
+            sys.stderr.write(paint("qmlint %s is available (installed: %s) - run 'qmlint "
+                                   "--update' or just run qmlint again\n"
+                                   % (new, __version__), OPT))
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        sys.exit("\nInterrupted.")
+        sys.stderr.write("\nInterrupted.\n")
+        sys.stderr.flush()
+        os._exit(130)   # do not wait for background pvesh calls

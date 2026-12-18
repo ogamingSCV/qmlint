@@ -59,7 +59,13 @@ BUMPED=0; COMMITTED=0
 cleanup() {
   rm -rf "$tmp"
   if [[ $BUMPED -eq 1 && $COMMITTED -eq 0 ]]; then   # failed before the commit: undo the bump
-    git checkout -q -- qmlint 2>/dev/null && echo "Version bump reverted, nothing was released."
+    git checkout -q -- qmlint 2>/dev/null || true
+    if git ls-files --error-unmatch VERSION >/dev/null 2>&1; then
+      git checkout -q -- VERSION 2>/dev/null || true
+    else
+      rm -f VERSION
+    fi
+    echo "Version bump reverted, nothing was released."
   fi
 }
 trap cleanup EXIT
@@ -79,10 +85,11 @@ read -r -p "Continue? [y/N] " a
 [[ "$a" == "y" || "$a" == "Y" ]] || die "Aborted."
 
 # --- bump, sign, verify (nothing committed yet, so a failure is undone automatically) --
+BUMPED=1
 if [[ "$NEW" != "$CUR" ]]; then
   perl -pi -e "s/^__version__ = \".*\"/__version__ = \"$NEW\"/" qmlint
-  BUMPED=1
 fi
+echo "$NEW" > VERSION       # read by the hosts' update check (raw.githubusercontent.com)
 
 rm -rf dist && mkdir dist
 cp qmlint setup.sh dist/
@@ -97,20 +104,21 @@ ssh-keygen -Y verify -f "$tmp/allowed_signers" -I qmlint-release -n qmlint \
 ok "Signature verified"
 
 # --- commit, tag, push, publish ------------------------------------------------------
-if [[ "$NEW" != "$CUR" ]]; then
-  git add qmlint
-  git commit -q -m "Release v$NEW"
-fi
+git add qmlint VERSION
+git diff --cached --quiet || git commit -q -m "Release v$NEW"
 COMMITTED=1
 git tag -a "v$NEW" -m "qmlint v$NEW"
-git push -q origin main "v$NEW"
-ok "Pushed commit and tag v$NEW"
 
+# Order matters: tag -> GitHub release -> main. Hosts read VERSION from main, so they
+# only see the new version once the signed release files can actually be downloaded.
+git push -q origin "v$NEW"
 notes_args=(--generate-notes)
 [[ -n "$NOTES" ]] && notes_args=(--notes "$NOTES")
 gh release create "v$NEW" dist/qmlint dist/qmlint.sig dist/VERSION dist/setup.sh \
-  --title "qmlint v$NEW" "${notes_args[@]}"
+  --title "qmlint v$NEW" --verify-tag "${notes_args[@]}"
 ok "Release v$NEW published"
+git push -q origin main
+ok "Pushed main (hosts now see v$NEW)"
 echo
 echo "Hosts pick it up on their next run ('qmlint --update' to install right away)."
 echo "New hosts: curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.sh | bash"
