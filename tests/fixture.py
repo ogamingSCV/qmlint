@@ -121,9 +121,9 @@ name: app01.example.com
 net0: virtio=BC:24:11:00:01:06,bridge=vmbr0
 onboot: 1
 ostype: l26
-scsi0: local-zfs:vm-106-disk-0,discard=on,iothread=1,ssd=1,size=16G
+scsi0: ceph:vm-106-disk-0,discard=on,iothread=1,ssd=1,size=16G
 scsihw: virtio-scsi-single
-tags: debian12
+tags: debian12;prod
 unused0: local-zfs:vm-106-disk-9
 
 [before-upgrade]
@@ -299,6 +299,40 @@ realm-sync: sync-ldap
 \trealm ldap
 """
 
+# HA: 102 replicated to pve2 (ok), 107 on Ceph (ok), 201 local without replication + error,
+# 103 ignored. 106 is prod on Ceph without HA -> recommendation.
+HA_RESOURCES = """\
+vm: 102
+\tstate started
+\tgroup prefer-pve1
+\tmax_restart 1
+
+vm: 103
+\tstate ignored
+
+vm: 107
+\tstate started
+
+vm: 201
+\tstate started
+"""
+HA_STATUS = {"master_node": "pve1", "node_status": {"pve1": "online", "pve2": "online"},
+             "service_status": {"vm:102": {"node": "pve1", "state": "started", "running": 1},
+                                "vm:103": {"node": "pve1", "state": "started"},
+                                "vm:107": {"node": "pve2", "state": "started", "running": 1},
+                                "vm:201": {"node": "pve2", "state": "error"}}}
+HA_GROUPS = """\
+group: prefer-pve1
+\tnodes pve1:2,pve2:1
+\tnofailback 0
+\trestricted 0
+"""
+REPLICATION_CFG = """\
+local: 102-0
+\ttarget pve2
+\tschedule */15
+"""
+
 USER_CFG = """\
 user:root@pam:1:0::::::
 pool:infra:Infrastructure:101,102::
@@ -309,6 +343,7 @@ LOCAL = {
     "zpool": {"rpool": ["/dev/nvme0n1p3"], "tank": ["/dev/sdb", "/dev/sdc"]},
     "zpool_logs": {"tank": ["/dev/nvme0n1p4"]},
     "pvs": [["/dev/sda3", "pve"]],
+    "ceph_classes": ["ssd", "nvme"],
     "lsblk": {"/dev/nvme0n1p3": [["0", "part"], ["0", "disk"]],
               "/dev/nvme0n1p4": [["0", "part"], ["0", "disk"]],
               "/dev/sda3": [["1", "part"], ["1", "disk"]],
@@ -357,6 +392,12 @@ class Cluster(object):
                       for k, v in self.vms.items())
         vmlist["300"] = {"node": "pve1", "type": "lxc", "version": 1}
         self.write(".vmlist", json.dumps({"version": 1, "ids": vmlist}))
+        if files and not single:
+            os.makedirs(os.path.join(self.pve, "ha"))
+            self.write("ha/resources.cfg", HA_RESOURCES)
+            self.write("ha/manager_status", json.dumps(HA_STATUS))
+            self.write("ha/groups.cfg", HA_GROUPS)
+            self.write("replication.cfg", REPLICATION_CFG)
         if files:
             self.write("storage.cfg", STORAGE_CFG)
             self.write("jobs.cfg", JOBS_CFG)

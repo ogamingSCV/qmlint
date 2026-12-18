@@ -153,10 +153,10 @@ CAT_DESC = {
 }
 
 # Check names usable in [checks] ignore = ... (config file)
-CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
+CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus", "ha",
               "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
               "boot", "onboot", "backup"]
-CELL_OF_CHECK = {"ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
+CELL_OF_CHECK = {"ha": "ha", "ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
                  "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
                  "boot": "boot", "onboot": "onboot", "backup": "backup"}
 FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "balloon": "B",
@@ -582,6 +582,18 @@ class MediaProbe(object):
                 self._cache[key] = None
         return self._cache[key]
 
+    def _local_ceph(self):
+        """OSD device classes via the local ceph CLI (None if not available)."""
+        key = ("local", "ceph")
+        if key not in self._cache:
+            try:
+                tree = json.loads(_run(["ceph", "osd", "tree", "--format", "json"], timeout=10))
+                self._cache[key] = [str(n.get("device_class", "")).lower()
+                                    for n in tree.get("nodes", []) if n.get("type") == "osd"]
+            except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+                self._cache[key] = None
+        return self._cache[key]
+
     def media(self, node, sid):
         key = (node, sid)
         if key in self._cache:
@@ -616,15 +628,17 @@ class MediaProbe(object):
                 res = _classify(_kind(self._match(node, l)) for l in _leaves(vg))
             how = "VG %s" % cfg.get("vgname")
         elif t == "rbd" and not cfg.get("monhost"):
-            tree = self._get(self._ceph, node, "/nodes/%s/ceph/osd" % node) or {}
-            classes = []
+            classes = self._local_ceph() if node == self.local else None
+            if classes is None:
+                tree = self._get(self._ceph, node, "/nodes/%s/ceph/osd" % node) or {}
+                classes = []
 
-            def walk(n):
-                if n.get("type") == "osd":
-                    classes.append(str(n.get("device_class", "")).lower())
-                for c in n.get("children") or []:
-                    walk(c)
-            walk(tree.get("root") or {})
+                def walk(n):
+                    if n.get("type") == "osd":
+                        classes.append(str(n.get("device_class", "")).lower())
+                    for c in n.get("children") or []:
+                        walk(c)
+                walk(tree.get("root") or {})
             res = _classify("ssd" if c in ("ssd", "nvme") else "hdd" if c == "hdd"
                             else "unknown" for c in classes)
             how = "Ceph OSD classes"
@@ -651,6 +665,10 @@ class VM(object):
         self.pool = res.get("pool")
         self.cur, self.nxt, self.pend_keys = {}, {}, set()
         self._running_machine = None
+        self.ha = None                # HA resource config (requested state, group, ...)
+        self.ha_status = None         # live state from the HA manager
+        self.ha_rules = []
+        self.replication = []
         self.qemu_outdated = None     # running QEMU binary older than installed
         self.balloon_active = None    # balloon driver reports stats
         self.agent_version = None
@@ -674,6 +692,11 @@ class VM(object):
             except PveshError:
                 self._running_machine = ""
         return self._running_machine or None
+
+    @property
+    def ha_active(self):
+        """HA really takes care of this VM (not 'ignored')."""
+        return bool(self.ha) and self.ha.get("state", "started") != "ignored"
 
     @property
     def env(self):
@@ -860,6 +883,50 @@ def local_resources(local):
         res.append({"vmid": vmid, "node": v.get("node"), "type": v.get("type"),
                     "status": status or "unknown", "pool": pools.get(vmid)})
     return res
+
+
+# storage types that are shared by nature (others only with 'shared 1')
+SHARED_STORAGE_TYPES = {"rbd", "cephfs", "nfs", "cifs", "glusterfs", "iscsi", "iscsidirect",
+                        "zfs", "pbs"}
+
+
+def storage_shared(cfg):
+    return cfg.get("type") in SHARED_STORAGE_TYPES or _truthy(cfg.get("shared", 0))
+
+
+def read_ha():
+    """HA config and live state from /etc/pve/ha + replication jobs; empty if not used."""
+    ha = {"resources": {}, "status": {}, "groups": {}, "rules": [], "replication": {}}
+    try:
+        for sec in parse_section_config(_pve_text("ha/resources.cfg")):
+            if sec["_type"] == "vm" and sec["_id"].isdigit():
+                ha["resources"][int(sec["_id"])] = sec
+    except (OSError, ValueError):
+        pass
+    try:
+        st = json.loads(_pve_text("ha/manager_status"))
+        for sid, v in (st.get("service_status") or {}).items():
+            if sid.startswith("vm:") and sid[3:].isdigit():
+                ha["status"][int(sid[3:])] = v
+    except (OSError, ValueError, AttributeError):
+        pass
+    for name, key in (("ha/groups.cfg", "groups"), ("ha/rules.cfg", "rules")):
+        try:
+            secs = parse_section_config(_pve_text(name))
+        except (OSError, ValueError):
+            continue
+        if key == "groups":
+            ha["groups"] = dict((x["_id"], x) for x in secs if x["_type"] == "group")
+        else:
+            ha["rules"] = secs
+    try:
+        for sec in parse_section_config(_pve_text("replication.cfg")):
+            vmid = sec["_id"].split("-")[0]
+            if vmid.isdigit() and not _truthy(sec.get("disable", 0)):
+                ha["replication"].setdefault(int(vmid), []).append(sec.get("target", "?"))
+    except (OSError, ValueError):
+        pass
+    return ha
 
 
 def read_conf_file(node, vmid):
@@ -1162,6 +1229,7 @@ def gather(args, only_ids=None, progress=None):
         P.start("status", "VM status")
         P.done("status", "local processes · %d VMs" % len(qemu))
     storages = dict((s["storage"], s) for s in sto)
+    ha = read_ha()
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
 
     overrides = dict(STORAGE_MEDIA)
@@ -1179,6 +1247,15 @@ def gather(args, only_ids=None, progress=None):
             vm.name = vm.cur["name"]
     vms = [vm for vm in vms if vm.cur.get("template") != "1"]
     qemu = vms
+    for vm in vms:
+        vm.ha = ha["resources"].get(vm.vmid)
+        vm.ha_status = ha["status"].get(vm.vmid)
+        vm.replication = ha["replication"].get(vm.vmid, [])
+        if vm.ha:
+            vm.ha_rules = [r["_id"] for r in ha["rules"]
+                           if "vm:%d" % vm.vmid in str(r.get("resources", "")).split(",")]
+            if vm.ha.get("group"):
+                vm.ha_rules.insert(0, "group " + vm.ha["group"])
     P.done("configs", "%d VMs · %d with pending changes" % (
         len(vms), sum(1 for v in vms if v.pend_keys)))
     nodes = sorted({vm.node for vm in vms})
@@ -1689,10 +1766,12 @@ def evaluate(vm, conf, storages, live_agent):
         so["order"] = first
     cells["startup"] = C(so["order"], PLAIN) if so.get("order") else C("–", NA)
 
-    # Start at boot (policy depends on prod / non-prod tags)
+    # Start at boot (policy depends on prod / non-prod tags; HA starts HA VMs itself)
     on = conf.get("onboot") == "1"
     env = vm.env
-    if env == "nonprod":
+    if vm.ha_active:
+        cells["onboot"] = C("ha", PLAIN)
+    elif env == "nonprod":
         cells["onboot"] = C("yes" if on else "no", OPT if on else OK)
         if on:
             ck[0] = "onboot"
@@ -1720,6 +1799,42 @@ def evaluate(vm, conf, storages, live_agent):
         add(OPT, "disks excluded from backup (backup=0): " + ", ".join(excl))
     else:
         cells["backup"] = C("✓", OK)
+
+    # HA
+    ck[0] = "ha"
+    vols = [d.storage for d in disks] + [
+        (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
+    local_disks = sorted(set(sid for sid in vols if sid and not storage_shared(
+        storages.get(sid) or {}) and not (vm.replication and (storages.get(
+            sid) or {}).get("type") == "zfspool")))
+    if vm.ha:
+        want = vm.ha.get("state", "started")
+        state = (vm.ha_status or {}).get("state", "")
+        if want in ("ignored", "disabled"):
+            cells["ha"] = C({"ignored": "ign", "disabled": "dis"}[want], OPT)
+            add(OPT, "HA does not manage this VM right now (requested state '%s')" % want)
+        elif state in ("error", "fence"):
+            cells["ha"] = C("err" if state == "error" else "fence", BAD)
+            add(BAD, "HA state '%s' -> check 'ha-manager status' / the HA log" % state)
+        elif state in ("migrate", "relocate"):
+            cells["ha"] = C("mig", PEND)
+        elif state in ("recovery", "freeze", "request_stop"):
+            cells["ha"] = C({"recovery": "rec", "freeze": "frz", "request_stop": "stop"}[state],
+                            PEND)
+        elif want == "stopped" or state == "stopped":
+            cells["ha"] = C("stop", OK)
+        else:
+            cells["ha"] = C("✓", OK)
+        if local_disks and vm.ha_active:
+            cells["ha"] = Cell(cells["ha"].segs + [("!", BAD)])
+            add(BAD, "HA-managed, but disks on local storage (%s) without replication -> "
+                     "cannot be recovered on another node" % ", ".join(local_disks))
+    else:
+        cells["ha"] = C("–", NA)
+        if vm.env == "prod" and CLUSTER_NODES > 1 and disks and not local_disks:
+            cells["ha"] = C("–", OPT)
+            add(OPT, "prod VM not HA-managed, all disks on shared/replicated storage -> "
+                     "consider adding it to HA")
 
     for k in IGNORE:            # ignored checks: shown, but neutral
         c = CELL_OF_CHECK.get(k)
@@ -1784,12 +1899,12 @@ COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
            ("machine", "Machine"), ("cpu", "CPU"), ("fw", "FW"), ("scsihw", "SCSI"),
            ("disks", "Disks"), ("opts", "CDISBK"), ("cd", "CD"), ("nic", "NIC"), ("boot", "Boot dev"),
            ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"),
-           ("pending", "P"), ("result", "Result")]
+           ("ha", "HA"), ("pending", "P"), ("result", "Result")]
 GROUPS = [("windows", "Windows"), ("linux", "Linux"), ("bsd", "BSD / appliances"),
           ("other", "Other / unknown")]
 BOOT_WIDTH = 18
 # columns dropped (in this order) when the table is wider than the terminal
-HIDE_ORDER = ["startup", "fw", "cd", "nic", "cpu", "machine"]
+HIDE_ORDER = ["startup", "fw", "cd", "nic", "cpu", "ha", "machine"]
 
 
 def row_for(vm, args):
@@ -1844,6 +1959,20 @@ def print_details(vm, probe):
     if vm.qemu_outdated is not None:
         extra.append("QEMU binary: %s" % ("OUTDATED" if vm.qemu_outdated else "current"))
     print("   " + "   ".join(extra))
+    if vm.ha:
+        st = vm.ha_status or {}
+        bits = ["requested %s" % vm.ha.get("state", "started")]
+        if st:
+            bits.append("state %s on %s" % (st.get("state", "?"), st.get("node", "?")))
+        bits += vm.ha_rules
+        for k in ("max_restart", "max_relocate"):
+            if k in vm.ha:
+                bits.append("%s %s" % (k, vm.ha[k]))
+        if vm.replication:
+            bits.append("replication -> " + ",".join(vm.replication))
+        print("   HA: " + " · ".join(bits))
+    elif vm.replication:
+        print("   replication -> " + ",".join(vm.replication))
     boot = vm.nxt.get("boot") or "(default)"
     tags = vm.nxt.get("tags") or "–"
     print("   boot: %s   startup: %s   tags: %s" % (
@@ -1881,6 +2010,9 @@ def print_report(vms, args, probe):
         print()
 
     cols = [c for c in COLUMNS if c[0] not in HIDE_ALWAYS]
+    if not any(v.ha for v in vms) and not any(r.get("ha") and r["ha"].sev == OPT
+                                               for _, _, rows in groups for r in rows):
+        cols = [c for c in cols if c[0] != "ha"]        # no HA in use: no column
     widths = {}
     for key, hdr in cols:
         widths[key] = max([len(hdr)] + [len(r.get(key, C("")).plain)
@@ -2118,7 +2250,7 @@ def plan_items(vm, storages, skip):
                 warns.append("machine version not pinned and VM is stopped - start it once and "
                              "re-run to pin the running version")
 
-    if "onboot" not in skip:
+    if "onboot" not in skip and not vm.ha_active:   # HA starts HA VMs itself
         on = conf.get("onboot") == "1"
         if vm.env == "nonprod" and on:
             add("onboot", OPT, "onboot: yes → no", WHY["onboot_off"], _set_op("onboot", "0"))
@@ -2401,7 +2533,10 @@ def run_fix(vms, storages, args, ids):
             print(paint("!!! WARNING: --now will SHUT DOWN and START these running VMs "
                         "(service downtime) !!!", "warn"))
             for v in really:
-                print(paint("    %d %s on %s" % (v.vmid, v.name, v.node), "warn"))
+                print(paint("    %d %s on %s%s" % (v.vmid, v.name, v.node,
+                                                 "  (HA-managed: stop/start go through the HA "
+                                                 "manager, takes a bit longer)" if v.ha else ""),
+                            "warn"))
             print("    Clean shutdown via ACPI/guest agent, timeout %ss, never forced. "
                   "If a VM does not stop, it stays running with pending changes."
                   % args.shutdown_timeout)
@@ -2457,7 +2592,7 @@ CONFIG_TEMPLATE = """\
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
 #   agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
-#   iothread ssd balloon ksm cd nic boot onboot backup
+#   iothread ssd balloon ksm cd nic boot onboot backup ha
 #ignore = ssd, ksm
 # Storage types on which cache=writeback is accepted besides cache=none
 #cache_writeback = rbd

@@ -64,7 +64,8 @@ confirmation and without ever forcing a stop).
 | SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
 | CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
 | CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
-| Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags), included in a backup job |
+| Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job |
+| HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
 
 ## Configuration
 
