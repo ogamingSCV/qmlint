@@ -92,7 +92,8 @@ class TestReport(unittest.TestCase):
         d = details(self.out, 108)
         self.assertIn("start at boot enabled on a test/dev VM", d)
         self.assertIn("not included in any enabled backup job", d)
-        self.assertIn("live migration only between identical CPUs", d)
+        self.assertIn("node CPUs differ (pve1 v4 · pve2 v3)", d)
+        self.assertIn("would fail if the disks ever move; use x86-64-v3", d)
         self.assertIn("KSM disabled for this VM", d)
 
     def test_remote_eol_legacy_boot_and_qemu(self):

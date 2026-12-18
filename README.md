@@ -64,12 +64,33 @@ confirmation and without ever forcing a stop).
 |---|---|
 | Guest OS / agent | agent enabled + reachable, OS detected via agent, end of life, `Q!` = VM runs an outdated QEMU binary |
 | OSType / OS tag | match the OS reported by the guest agent (tags like `debian12`, `win2k22`, `rhel9`) |
-| Machine / CPU / FW | q35, pinned version for Windows, CPU type, UEFI + EFI disk (+ TPM for Windows 11) |
+| Machine / CPU / FW | q35, pinned version for Windows, CPU type (see below), UEFI + EFI disk (+ TPM for Windows 11) |
 | SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
 | CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
 | CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
 | Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job |
 | HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
+
+### CPU type rules
+
+qmlint reads the CPU flags of every node (local `/proc/cpuinfo`, other nodes via one API call
+each, cached for 24 h) and derives the highest x86-64 level each node supports. A VM is
+*movable* if it is HA-managed or all its disks (incl. EFI/TPM) are on shared or replicated
+storage. Tag VMs that run VMs themselves (KVM, Hyper-V, WSL2, KubeVirt …) with `nested`.
+
+| CPU type | Rule |
+|---|---|
+| unset / `kvm64` | ✗ always (no AES-NI/AVX) |
+| `x86-64-v2` | ~ (no AES-NI) |
+| `x86-64-v2-AES` / `v3` / `v4` | ✓ if every node supports the level; otherwise ✗ when movable, ~ with local disks only, ✗ if the VM's own node cannot run it |
+| `host` | ✓ single node or identical node CPUs; different CPUs: ✗ movable, ~ local disks only; Windows without `nested`: ~ (VBS) |
+| named model (`EPYC-Rome` …) | ✓ |
+| tagged `nested` | the CPU type must pass on vmx/svm: `host`, `flags=+nested-virt` or a custom model with `+vmx`/`+svm`, otherwise ✗ |
+| RHEL/Rocky/Alma 10+ | below `x86-64-v3` ✗ (via guest agent or OS tag) |
+
+Hints name the highest level all nodes support, e.g. `x86-64-v3,flags=+nested-virt`.
+`+n` in the CPU column marks a type with the nested flag; the report footer shows the node
+CPUs (`Node CPUs: pve1 v4 · pve2 v3 (differ · highest common level v3)`).
 
 ## Configuration
 

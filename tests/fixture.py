@@ -201,6 +201,12 @@ AGENTS_LOCAL = {
 QMP_LOCAL = {101: True, 102: False, 103: True, 105: True, 106: True}
 OUTDATED_QEMU_LOCAL = {106}
 
+# Host CPU flags: pve1 (local) supports x86-64-v4, pve2 only v3 -> CPUs differ
+_V3 = ("fpu vme sse sse2 ssse3 sse4_1 sse4_2 cx16 lahf_lm popcnt aes avx avx2 bmi1 bmi2 f16c "
+       "fma abm movbe xsave vmx")
+CPU_FLAGS = {"pve1": _V3 + " avx512f avx512bw avx512cd avx512dq avx512vl",
+             "pve2": _V3}
+
 API = {
     "/storage": [
         {"storage": "local", "type": "dir", "content": "iso,vztmpl,backup"},
@@ -231,6 +237,8 @@ API = {
     "/nodes/pve2/qemu/201/status/current": {
         "status": "running", "running-machine": "pc-i440fx-9.2+pve1", "running-qemu": "9.2.0",
         "ballooninfo": {"actual": 1073741824}},
+    "/nodes/pve2/status": {"cpuinfo": {"model": "Intel(R) Xeon(R) E-2236", "cpus": 12,
+                                       "flags": CPU_FLAGS["pve2"]}},
     "/nodes/pve2/apt/versions": [{"Package": "pve-qemu-kvm", "Version": "11.0.0-3"}],
     "/nodes/pve2/disks/list": [
         {"devpath": "/dev/nvme0n1", "type": "nvme", "serial": "S5GXNX0T123456",
@@ -378,6 +386,10 @@ class Cluster(object):
         self.log = os.path.join(self.dir, "pvesh.log")
         self.readlog = os.path.join(self.dir, "pvesh-all.log")
         self.cache = os.path.join(self.dir, "cache")
+        self.cpuinfo = os.path.join(self.dir, "cpuinfo")
+        with open(self.cpuinfo, "w") as f:
+            f.write("processor\t: 0\nmodel name\t: AMD EPYC\nflags\t\t: %s\n\n"
+                    % CPU_FLAGS["pve1"])
         self._procs = []
         self._servers = []
         os.makedirs(self.run)
@@ -448,6 +460,7 @@ class Cluster(object):
             "QMLINT_TEST_LOG": self.log,
             "QMLINT_TEST_READLOG": self.readlog,
             "QMLINT_CACHE_DIR": self.cache,
+            "QMLINT_CPUINFO": self.cpuinfo,
             "PYTHONDONTWRITEBYTECODE": "1",
             "NO_COLOR": "1",
             "COLUMNS": "400",

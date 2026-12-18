@@ -203,12 +203,17 @@ CHECK_INFO = {
                 "/etc/network/interfaces first), Windows detects new hardware. --fix only pins "
                 "unpinned Windows VMs to the version they are running.", "machinepin"),
     "cpu": ("CPU type", "CPU",
-            "A CPU type with modern instruction sets: x86-64-v2-AES or newer, not the old kvm64 "
-            "default; 'host' only where it makes sense.",
-            "kvm64 lacks AES-NI and AVX (slow TLS, SMB and encryption). 'host' allows live "
-            "migration only between identical CPUs, and Windows may enable VBS with it (slower).",
-            "'qm set <id> --cpu x86-64-v2-AES' (or v3 if all nodes support it), then a full "
-            "stop/start.", None),
+            "A CPU type with modern instruction sets (x86-64-v2-AES or newer, not kvm64) that "
+            "every node can run; 'host' only on identical node CPUs or for VMs that never move. "
+            "VMs tagged 'nested' (they run VMs themselves: KVM, Hyper-V/WSL2, ...) need the "
+            "virtualisation extensions: 'host' or flags=+nested-virt. RHEL/Rocky/Alma 10+ "
+            "need x86-64-v3 or newer.",
+            "kvm64 lacks AES-NI and AVX (slow TLS, SMB and encryption). A level a node cannot "
+            "run breaks starting or migrating there; 'host' breaks live migration between "
+            "different CPUs, and Windows may enable VBS with it (slower). Without vmx/svm a "
+            "nested hypervisor does not start; RHEL 10 refuses to boot below x86-64-v3.",
+            "'qm set <id> --cpu <type>' with the type from the hint (highest level all nodes "
+            "support, ',flags=+nested-virt' for nested VMs), then a full stop/start.", None),
     "fw": ("Firmware", "FW",
            "UEFI VMs have an EFI disk; Windows 11 runs on UEFI with TPM 2.0.",
            "Without an EFI disk, boot entries and Secure Boot settings are lost on every start. "
@@ -548,6 +553,7 @@ def detect_os(info):
     fam = "bsd" if oid in BSD_IDS else "linux"
     rule = TAG_RULES.get(oid)
     return {"family": fam, "label": ("%s %s" % (nm or oid, ver)).strip(),
+            "id": oid, "major": major,
             "ostype": "l26" if fam == "linux" else "other",
             "eol": _date(EOL_DATES.get((oid, major))),
             "tag": rule.format(major=major, minor=minor) if rule and major else None}
@@ -835,6 +841,11 @@ class VM(object):
         if tags & NONPROD_TAGS:
             return "nonprod"
         return None
+
+    @property
+    def nested(self):
+        """Tagged 'nested': runs VMs itself (KVM, Hyper-V/WSL2, ...)."""
+        return bool(set(t.lower() for t in self.tags) & NESTED_TAGS)
 
     @property
     def appliance(self):
@@ -1285,6 +1296,221 @@ def host_ksm_info():
     return {"running": run == "1", "shared": shared, "ksmtuned": tuned}
 
 
+# --------------------------------------------------------------------------
+# CPU types: node CPU flags, x86-64 levels, nested virtualisation
+# --------------------------------------------------------------------------
+
+CPU_LEVELS = ["x86-64-v2", "x86-64-v2-AES", "x86-64-v3", "x86-64-v4"]
+_V2 = {"cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3"}
+_V3 = {"avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}
+_V4 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"}
+LEVEL_FLAGS = [_V2, _V2 | {"aes"}, _V2 | {"aes"} | _V3, _V2 | {"aes"} | _V3 | _V4]
+LEGACY_CPUS = ("kvm64", "qemu64", "kvm32", "qemu32")
+NESTED_TAGS = {"nested"}
+NESTED_FLAGS = ("+nested-virt", "+vmx", "+svm")
+RHEL_IDS = {"rhel", "rocky", "almalinux", "centos", "ol"}
+RHEL_TAG_RE = re.compile(r"^(rhel|rocky|alma|almalinux|centos|ol)(\d+)$")
+CPUINFO = os.environ.get("QMLINT_CPUINFO", "/proc/cpuinfo")       # test override
+CPU_CACHE_TTL = 24 * 3600
+
+NODE_CPUS = {}        # node -> set of CPU flags (None = unknown), filled by gather()
+CPU_MODELS = {}       # custom CPU models from /etc/pve/virtual-guest/cpu-models.conf
+
+
+def cpu_level(flags):
+    """Index into CPU_LEVELS of the highest level these host flags support, -1 = none."""
+    lvl = -1
+    for i, req in enumerate(LEVEL_FLAGS):
+        if req <= flags:
+            lvl = i
+    return lvl
+
+
+def short_level(i):
+    return CPU_LEVELS[i].replace("x86-64-", "") if i >= 0 else "<v2"
+
+
+def local_cpu_flags():
+    try:
+        with open(CPUINFO) as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return None
+
+
+def read_cpu_models():
+    try:
+        secs = parse_section_config(_pve_text("virtual-guest/cpu-models.conf"))
+    except (OSError, ValueError):
+        return {}
+    return dict((s["_id"], s) for s in secs if s["_type"] == "cpu-model")
+
+
+def online_nodes():
+    """Node -> online (from /etc/pve/.members), empty if unknown."""
+    try:
+        nl = json.loads(_pve_text(".members")).get("nodelist") or {}
+        return dict((n, bool(v.get("online", 1))) for n, v in nl.items())
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+class CpuProbe(object):
+    """CPU flags per node: local from /proc/cpuinfo, remote via one API call per node,
+    cached for 24 h in CACHE_DIR/cpu.json (CPUs rarely change)."""
+
+    def __init__(self, local, refresh=False):
+        self.local, self.refresh = local, refresh
+        self._file = os.path.join(CACHE_DIR, "cpu.json")
+        self._new, self._lock = {}, threading.Lock()
+        try:
+            with open(self._file) as f:
+                self._cache = json.load(f).get("entries", {})
+        except (OSError, ValueError, AttributeError):
+            self._cache = {}
+        self._online = online_nodes()
+
+    def flags(self, node):
+        if node == self.local:
+            return local_cpu_flags()
+        hit = self._cache.get(node) or {}
+        offline = self._online.get(node) is False
+        if hit.get("flags") and (offline or (not self.refresh and
+                                             time.time() - hit.get("ts", 0) < CPU_CACHE_TTL)):
+            return set(hit["flags"].split())
+        if offline:
+            return None
+        try:
+            fl = ((pvesh("get", "/nodes/%s/status" % node) or {}).get("cpuinfo") or {}).get(
+                "flags")
+        except PveshError:
+            fl = None
+        if not fl:
+            return set(hit["flags"].split()) if hit.get("flags") else None
+        with self._lock:
+            self._new[node] = {"ts": time.time(), "flags": fl}
+        return set(fl.split())
+
+    def save_cache(self):
+        if not self._new:
+            return
+        entries = dict(self._cache)
+        entries.update(self._new)
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".cpu.", dir=CACHE_DIR)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"version": 1, "entries": entries}, f, indent=1)
+            os.replace(tmp, self._file)
+        except OSError:
+            pass
+
+
+def nodes_same_cpu(node_flags):
+    """True/False if all node CPUs have the same flags, None if a node is unknown."""
+    vals = list(node_flags.values())
+    if any(v is None for v in vals):
+        return None
+    return all(v == vals[0] for v in vals)
+
+
+def is_rhel10(det, tags):
+    if det and det.get("id") in RHEL_IDS:
+        try:
+            return int(det.get("major") or 0) >= 10
+        except ValueError:
+            return False
+    for t in tags:
+        m = RHEL_TAG_RE.match(t.lower())
+        if m:
+            return int(m.group(2)) >= 10
+    return False
+
+
+def cpu_verdict(cpu_val, nested, win, rhel10, movable, node, node_flags, nnodes, models=None):
+    """The CPU type rules. Returns (cell text, findings [(severity, text)], info dict)."""
+    first, opts = parse_opts(cpu_val or "")
+    ct = opts.get("cputype") or first or ""
+    default = not ct
+    ct = ct or "kvm64"
+    vflags = [f.strip() for f in str(opts.get("flags") or "").split(";") if f.strip()]
+    base = ct
+    if ct.startswith("custom-"):
+        m = (models or {}).get(ct[7:]) or {}
+        vflags += [f.strip() for f in str(m.get("flags") or "").split(";") if f.strip()]
+        base = m.get("reported-model") or "kvm64"
+    level = None
+    if base in LEGACY_CPUS:
+        kind = "legacy"
+    elif base in ("host", "max"):
+        kind = "host"
+    elif base in CPU_LEVELS:
+        kind = "level"
+        level = CPU_LEVELS.index(base)
+        if level == 0 and "+aes" in vflags:
+            level = 1
+    else:
+        kind = "named"
+    nflag = kind == "host" or any(f in NESTED_FLAGS for f in vflags)
+    known = dict((n, f) for n, f in node_flags.items() if f is not None)
+    levels = dict((n, cpu_level(f)) for n, f in known.items())
+    common = min(levels.values()) if levels else None
+    best = CPU_LEVELS[common] if common is not None and common >= 0 else "x86-64-v2-AES"
+    if rhel10 and common is not None and common < 2:
+        best = "host"                              # no common level is good enough
+    elif rhel10 and CPU_LEVELS.index(best) < 2:
+        best = "x86-64-v3"
+    nsuf = ",flags=+nested-virt" if nested and best != "host" else ""
+    hint = best + nsuf
+    out = []
+    add = lambda sev, msg: out.append((sev, msg))
+
+    if kind == "legacy":
+        add(BAD, "CPU type %s%s lacks AES-NI/AVX etc. -> %s" % (
+            ct, " (default, not set)" if default else "", hint))
+    elif kind == "level":
+        if level == 0 and (common is None or common >= 1) and not rhel10:
+            add(OPT, "CPU type x86-64-v2 lacks AES-NI (TLS/SMB/encryption) -> %s" % hint)
+        lacking = sorted(n for n, l in levels.items() if l < level)
+        name = CPU_LEVELS[level]
+        if node in lacking:
+            add(BAD, "node %s does not support %s - the VM cannot start there -> %s" % (
+                node, name, hint))
+        elif lacking:
+            add(BAD if movable else OPT,
+                "%s not supported on node%s %s -> %s%s" % (
+                    name, "s" if len(lacking) > 1 else "", ", ".join(lacking), hint,
+                    "" if movable else " (only matters if the VM moves)"))
+        if rhel10 and level < 2:
+            add(BAD, "RHEL 10 family needs x86-64-v3 or newer -> %s" % hint)
+    elif kind == "host" and nnodes > 1:
+        same = nodes_same_cpu(node_flags)
+        if same is False:
+            add(BAD if movable else OPT,
+                "CPU type host, but the node CPUs differ (%s) -> live migration %s; %s" % (
+                    " · ".join("%s %s" % (n, short_level(levels[n])) for n in sorted(levels)),
+                    "fails" if movable else "would fail if the disks ever move",
+                    "use " + hint))
+        elif same is None:
+            add(OPT, "CPU type host: could not compare the CPUs of all nodes - live migration "
+                     "only between identical CPUs")
+    if kind == "host" and win and not nested:
+        add(OPT, "Windows with CPU type host may enable VBS (slower) -> %s, or tag 'nested' "
+                 "if Hyper-V/WSL2/VBS is wanted" % (best + nsuf))
+    if nested and not nflag and kind != "legacy":
+        keep = kind == "named" or (kind == "level" and level >= 1 and
+                                   not any(s == BAD for s, _ in out))
+        fix = (ct if keep else best) + ",flags=+nested-virt"
+        add(BAD, "tagged 'nested', but CPU type %s does not pass on the virtualisation "
+                 "extensions (vmx/svm) -> %s" % (ct, fix))
+    txt = trunc(ct.replace("x86-64-", "").replace("custom-", "c:"), 10) + \
+        ("*" if default else "") + ("+n" if nflag and kind != "host" else "")
+    return txt, out, {"kind": kind, "nested_flag": nflag, "common": common, "best": best}
+
+
 def _truthy(v):
     return str(v).lower() in ("1", "true")
 
@@ -1311,7 +1537,7 @@ CLUSTER_NODES = 1
 
 
 def gather(args, only_ids=None, progress=None):
-    global CLUSTER_NODES
+    global CLUSTER_NODES, NODE_CPUS, CPU_MODELS
     P = progress or Progress()
     t0 = time.time()
     local = local_node()
@@ -1347,7 +1573,8 @@ def gather(args, only_ids=None, progress=None):
     P.done("config", "%s · %d storages · %d jobs" % ("API" if from_api else "/etc/pve",
                                                     len(sto), len(jobs)))
     t1 = time.time()
-    CLUSTER_NODES = len(cluster_nodes()) or len({r.get("node") for r in res}) or 1
+    all_nodes = cluster_nodes() or sorted({r.get("node") for r in res if r.get("node")})
+    CLUSTER_NODES = len(all_nodes) or 1
     qemu = [r for r in res if r.get("type") == "qemu" and not r.get("template")]
     if only_ids is not None:
         qemu = [r for r in qemu if int(r["vmid"]) in only_ids]
@@ -1367,6 +1594,8 @@ def gather(args, only_ids=None, progress=None):
             if s.strip():
                 overrides[s.strip()] = kind
     probe = MediaProbe(storages, overrides, local, refresh=args.refresh)
+    cpus = CpuProbe(local, refresh=args.refresh)
+    CPU_MODELS = read_cpu_models()
 
     P.start("configs", "VM configs")
     vms = [VM(r) for r in qemu]
@@ -1414,12 +1643,14 @@ def gather(args, only_ids=None, progress=None):
               lambda i, t: "%d/%d storages" % (i, t) if i < t else "%d storages" % t)
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         f_media = [(p, ex.submit(media, p)) for p in pairs]
+        f_cpu = [(n, ex.submit(cpus.flags, n)) for n in (all_nodes or [local])]
         f_rt = [ex.submit(runtime, vm) for vm in vms]
         f_ksm = ex.submit(host_ksm_info) if local in nodes else None
         for f in f_rt:
             f.result()
         found = dict((p, f.result()) for p, f in f_media)
         probe.ksm = (local, f_ksm.result()) if f_ksm else None
+        NODE_CPUS = dict((n, f.result()) for n, f in f_cpu)
     cached = sum(1 for k in pairs if probe.notes.get(k, "").endswith("(cached)"))
     P.done("storage", "%d storages%s" % (len(pairs), " · %d cached" % cached if cached else ""))
     for vm in vms:
@@ -1427,6 +1658,7 @@ def gather(args, only_ids=None, progress=None):
             if node == vm.node:
                 vm.media[sid] = m
     probe.save_cache()
+    cpus.save_cache()
     t2 = time.time()
     probe.progress = P
     probe.stats = {"vms": len(qemu), "nodes": nodes, "total": t2 - t0, "cluster": t1 - t0,
@@ -1701,29 +1933,21 @@ def evaluate(vm, conf, storages, live_agent):
             add(BAD, "Windows 11 without TPM state - add TPM v2.0 (manual)")
     cells["fw"] = C(fw_txt, fw_sev)
 
-    # CPU type
-    cf, co = parse_opts(conf.get("cpu") or "")
-    ct = co.get("cputype") or cf or ""
-    default = not ct
-    ct = ct or "kvm64"
-    txt = trunc(ct.replace("x86-64-", ""), 10) + ("*" if default else "")
-    if ct in ("kvm64", "qemu64", "kvm32", "qemu32"):
-        cells["cpu"] = C(txt, BAD)
-        ck[0] = "cpu"
-        add(BAD, "CPU type %s%s lacks AES-NI/AVX etc. -> x86-64-v2-AES or newer (manual, "
-                 "pending until stop/start)" % (ct, " (default, not set)" if default else ""))
-    elif ct == "x86-64-v2":
-        cells["cpu"] = C(txt, OPT)
-        ck[0] = "cpu"
-        add(OPT, "CPU type x86-64-v2 -> x86-64-v2-AES (AES-NI for TLS/SMB/encryption)")
-    elif ct == "host" and (win or CLUSTER_NODES > 1):
-        cells["cpu"] = C(txt, OPT)
-        ck[0] = "cpu"
-        add(OPT, "CPU type host: " + "; ".join(
-            ([ "live migration only between identical CPUs"] if CLUSTER_NODES > 1 else []) +
-            (["Windows may enable VBS/nested virtualisation (slower)"] if win else [])))
-    else:
-        cells["cpu"] = C(txt, OK)
+    # CPU type (rules: see cpu_verdict)
+    vols = [d.storage for d in disks] + [
+        (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
+    local_disks = sorted(set(sid for sid in vols if sid and not storage_shared(
+        storages.get(sid) or {}) and not (vm.replication and (storages.get(
+            sid) or {}).get("type") == "zfspool")))
+    movable = vm.ha_active or not local_disks
+    txt, cpu_out, _ = cpu_verdict(conf.get("cpu"), vm.nested, win, is_rhel10(det, vm.tags),
+                                  movable, vm.node, NODE_CPUS or {vm.node: None},
+                                  CLUSTER_NODES, CPU_MODELS)
+    sev = BAD if any(s == BAD for s, _ in cpu_out) else OPT if cpu_out else OK
+    cells["cpu"] = C(txt, sev)
+    ck[0] = "cpu"
+    for s, msg in cpu_out:
+        add(s, msg)
 
     # SCSI controller
     short_hw = {"virtio-scsi-single": "single", "virtio-scsi-pci": "pci"}.get(hw, hw)
@@ -1933,11 +2157,6 @@ def evaluate(vm, conf, storages, live_agent):
 
     # HA
     ck[0] = "ha"
-    vols = [d.storage for d in disks] + [
-        (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
-    local_disks = sorted(set(sid for sid in vols if sid and not storage_shared(
-        storages.get(sid) or {}) and not (vm.replication and (storages.get(
-            sid) or {}).get("type") == "zfspool")))
     if vm.ha:
         want = vm.ha.get("state", "started")
         state = (vm.ha_status or {}).get("state", "")
@@ -2181,7 +2400,9 @@ def print_report(vms, args, probe):
     print("CDISBK = disk cache / discard / iothread / ssd / balloon / KSM  (letter = ok, "
           "✗ = must change, ~ = optional, · = n/a)")
     print("Q! = VM runs an outdated QEMU binary   +Nu = unused disks   CPU * = not set "
-          "(default kvm64)")
+          "(default kvm64), +n = nested virtualisation")
+    if CLUSTER_NODES > 1 and NODE_CPUS:
+        print("Node CPUs: %s" % node_cpu_summary())
     if probe and probe.ksm and probe.ksm[1]:
         node, k = probe.ksm
         print("KSM on %s: %s, %.1f GiB shared (ksmtuned: %s)" % (
@@ -2770,6 +2991,16 @@ def _ok_text(k, vm):
     return c.plain if c is not None else ""
 
 
+def node_cpu_summary():
+    lv = dict((n, cpu_level(f)) for n, f in NODE_CPUS.items() if f is not None)
+    parts = ["%s %s" % (n, short_level(lv[n]) if n in lv else "?") for n in sorted(NODE_CPUS)]
+    same = nodes_same_cpu(NODE_CPUS)
+    tail = {True: "identical", False: "differ", None: "not all known"}[same]
+    if lv:
+        tail += " · highest common level %s" % short_level(min(lv.values()))
+    return " · ".join(parts) + "  (" + tail + ")"
+
+
 def show_vm(vm, storages, probe):
     """One VM as a card: facts, every check with status and fix hint."""
     width = min(shutil.get_terminal_size((100, 20)).columns, 110)
@@ -2814,6 +3045,8 @@ def show_vm(vm, storages, probe):
     facts.append(("Boot", "%s · start at boot: %s · startup: %s" % (
         c.get("boot") or "(default)", "yes" if c.get("onboot") == "1" else "no",
         c.get("startup") or "–")))
+    if CLUSTER_NODES > 1 and NODE_CPUS:
+        facts.append(("Node CPUs", node_cpu_summary()))
     facts.append(("Backup", ", ".join(vm.backup_jobs) or "no job"))
     if vm.ha:
         st = vm.ha_status or {}
@@ -2885,6 +3118,8 @@ CONFIG_TEMPLATE = """\
 #nonprod = test, testing, training, dev, devel, development, staging, stage, lab, demo, sandbox, poc
 # ... and appliances (agent may be missing -> shown as "appliance" instead of an error)
 #appliance = appliance, noagent
+# ... and VMs that run VMs themselves (KVM, Hyper-V/WSL2): need vmx/svm in the CPU type
+#nested = nested
 
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
@@ -2952,7 +3187,7 @@ def load_config(path):
     if cp.has_section("tags"):
         t = cp["tags"]
         for key, target in (("prod", PROD_TAGS), ("nonprod", NONPROD_TAGS),
-                            ("appliance", AGENT_EXEMPT_TAGS)):
+                            ("appliance", AGENT_EXEMPT_TAGS), ("nested", NESTED_TAGS)):
             if key in t:
                 target.clear()
                 target.update(x.lower() for x in _list(t[key]))
