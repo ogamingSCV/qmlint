@@ -40,6 +40,10 @@ qmlint dc1 105                  # only some VMs (VMID, name, short hostname or u
 qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
 qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
 
+qmlint show dc1                 # one VM in detail: facts, every check, how to fix each finding
+qmlint explain                  # list of all checks
+qmlint explain discard          # what a check means, why it matters, how to fix it
+
 qmlint --fix                    # plan all safe fixes, apply after typing 'yes'
 qmlint --fix -i                 # ask y/N per change: needed changes first, then optional ones
 qmlint --fix --only             # pick fix categories from a menu (with affected VM counts)

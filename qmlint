@@ -153,9 +153,9 @@ CAT_DESC = {
 }
 
 # Check names usable in [checks] ignore = ... (config file)
-CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus", "ha",
+CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
               "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
-              "boot", "onboot", "backup"]
+              "boot", "onboot", "backup", "ha"]
 CELL_OF_CHECK = {"ha": "ha", "ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
                  "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
                  "boot": "boot", "onboot": "onboot", "backup": "backup"}
@@ -164,6 +164,135 @@ FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "bal
 FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", "ssd": "ssd",
                 "boot": "boot", "agent": "agent", "onboot": "onboot", "ostype": "ostype",
                 "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin"}
+# Texts for 'qmlint explain' and 'qmlint show': title, column, what, why, how to fix, --fix category
+CHECK_INFO = {
+    "agent": ("Guest agent", "Guest OS / agent",
+              "The QEMU guest agent option is enabled and the agent answers inside the guest.",
+              "Clean shutdowns, consistent backups (filesystem freeze), IP addresses and OS info in "
+              "the GUI. qmlint needs it for the OS type, OS tag and end-of-life checks. Enabled "
+              "without a running agent, shutdowns wait for the full timeout.",
+              "Enable it (Options -> QEMU Guest Agent, or 'qm set <id> --agent 1'), install "
+              "qemu-guest-agent (Linux) or the virtio-win guest tools (Windows), then a full "
+              "stop/start. Appliances without an agent: tag them 'appliance'.", "agent"),
+    "eol": ("Guest OS end of life", "Guest OS / agent",
+            "The guest OS reported by the agent is still supported by its vendor.",
+            "End-of-life systems get no security updates any more.",
+            "Plan an OS upgrade. Dates can be adjusted in [eol] of the config file.", None),
+    "qemu": ("Outdated QEMU", "Guest OS / agent (Q!)",
+             "The VM runs the QEMU version that is currently installed on the node.",
+             "After a pve-qemu-kvm update, running VMs keep the old binary until they are "
+             "restarted - bug and security fixes do not reach them.",
+             "Full stop/start, or live-migrate the VM to another node and back.", None),
+    "ostype": ("OS type", "OSType",
+               "The OS type in the VM options matches the OS the guest agent reports.",
+               "Proxmox enables guest-specific optimisations based on it (Hyper-V enlightenments "
+               "and machine version pinning for Windows).",
+               "'qm set <id> --ostype win11|win10|l26|other', applies after a full stop/start.",
+               "ostype"),
+    "tag": ("OS tag", "OS tag",
+            "The VM has exactly one OS tag (e.g. debian12, win2k22, rhel9) that matches the guest "
+            "OS reported by the agent; other tags are left alone.",
+            "Inventory and filtering by OS and major version, also for VMs that are stopped.",
+            "Fix the tag in the VM's tags. Naming rules: [tag_format] / [tag_windows] in the "
+            "config file.", "tag"),
+    "machine": ("Machine type", "Machine",
+                "q35 machine type; Windows VMs with a pinned machine version.",
+                "q35 brings a PCIe topology and modern devices. Pinning keeps the virtual "
+                "hardware identical across QEMU updates - Windows would otherwise see new devices.",
+                "i440fx -> q35 is a manual change: Linux NIC names change (fix "
+                "/etc/network/interfaces first), Windows detects new hardware. --fix only pins "
+                "unpinned Windows VMs to the version they are running.", "machinepin"),
+    "cpu": ("CPU type", "CPU",
+            "A CPU type with modern instruction sets: x86-64-v2-AES or newer, not the old kvm64 "
+            "default; 'host' only where it makes sense.",
+            "kvm64 lacks AES-NI and AVX (slow TLS, SMB and encryption). 'host' allows live "
+            "migration only between identical CPUs, and Windows may enable VBS with it (slower).",
+            "'qm set <id> --cpu x86-64-v2-AES' (or v3 if all nodes support it), then a full "
+            "stop/start.", None),
+    "fw": ("Firmware", "FW",
+           "UEFI VMs have an EFI disk; Windows 11 runs on UEFI with TPM 2.0.",
+           "Without an EFI disk, boot entries and Secure Boot settings are lost on every start. "
+           "Windows 11 needs UEFI and TPM.",
+           "Add an EFI disk / TPM state in Hardware. BIOS -> UEFI needs an MBR->GPT conversion "
+           "inside the guest (mbr2gpt on Windows).", None),
+    "scsihw": ("SCSI controller", "SCSI",
+               "The SCSI controller is VirtIO SCSI single.",
+               "One controller per disk, so every disk can get its own IO thread - the fastest "
+               "and most scalable option.",
+               "'qm set <id> --scsihw virtio-scsi-single'. Windows booting from SCSI on another "
+               "controller needs the vioscsi driver first.", "scsihw"),
+    "bus": ("Disk bus", "Disks",
+            "Disks are attached via SCSI (or VirtIO block), not SATA or IDE.",
+            "SATA/IDE are emulated and slow, and support neither IO threads nor proper "
+            "discard handling.",
+            "Linux: detach the disk and re-attach it as scsiN, fix the boot order. Windows: add "
+            "a small temporary SCSI disk, install the vioscsi driver, then switch the boot disk.",
+            None),
+    "unused": ("Unused disks", "Disks (+Nu)",
+               "No detached disks (unusedN) are left in the VM configuration.",
+               "Detached disks still use storage space and get forgotten.",
+               "Delete them in Hardware (or re-attach them if still needed).", None),
+    "cache": ("Disk cache", "CDISBK (C)",
+              "Disk cache mode 'none'; on Ceph RBD 'writeback' is accepted as well.",
+              "Host-side caching uses host RAM and can lose writes the guest has not flushed if "
+              "the host crashes; ZFS and SAN storage already have their own caches.",
+              "Set cache to 'No cache' on the disk, applies after a full stop/start.", "cache"),
+    "discard": ("Discard", "CDISBK (D)",
+                "discard=on, so TRIM/UNMAP from the guest reaches the storage.",
+                "Space freed inside the guest is returned to thin storage (ZFS, Ceph, LVM-thin, "
+                "thin SAN LUNs); backups get smaller.",
+                "Enable Discard on the disk, full stop/start, then trim once in the guest "
+                "(fstrim -av / Optimize-Volume -ReTrim).", "discard"),
+    "iothread": ("IO thread", "CDISBK (I)",
+                 "Each disk has its own IO thread (needs VirtIO SCSI single for SCSI disks).",
+                 "Disk IO no longer blocks the VM's main loop: lower latency under load.",
+                 "Enable IO thread on the disk, full stop/start.", "iothread"),
+    "ssd": ("SSD emulation", "CDISBK (S)",
+            "ssd=1 exactly when the storage behind the disk is SSD/NVMe.",
+            "The guest then uses TRIM instead of defragmentation and a suitable IO scheduler.",
+            "Toggle SSD emulation on the disk. Storages qmlint cannot detect (SAN, NFS): "
+            "'qmlint --init' or [storage] in the config file.", "ssd"),
+    "balloon": ("Balloon", "CDISBK (B)",
+                "The balloon device is enabled and its driver reports memory statistics.",
+                "Correct memory usage in the GUI; with a minimum memory set, the host can take "
+                "RAM back - only if the driver runs.",
+                "Linux: in-kernel. Windows: install the Balloon driver and the BLNSVR service "
+                "from virtio-win.", None),
+    "ksm": ("KSM", "CDISBK (K)",
+            "The VM allows KSM (kernel samepage merging).",
+            "Identical memory pages of VMs are shared, which saves RAM on busy hosts. "
+            "Disabling it for isolation reasons is fine.",
+            "Options -> allow-ksm.", None),
+    "cd": ("CD drive", "CD",
+           "No ISO image (or host drive) is left in a CD drive.",
+           "An ISO on non-shared storage blocks live migration and keeps the ISO in use.",
+           "Set the CD drive to 'Do not use any media'.", "cdrom"),
+    "nic": ("NIC model", "NIC",
+            "Network devices use the VirtIO model.",
+            "Paravirtualised: much faster and less CPU than emulated e1000/rtl8139.",
+            "Change the model to VirtIO. Windows sees a new adapter (needs the netkvm driver), "
+            "so re-enter static IPs.", None),
+    "boot": ("Boot order", "Boot dev",
+             "The boot order contains only the boot disk.",
+             "No PXE or CD timeouts on boot; after a disk bus change a missing boot disk is "
+             "noticed immediately.",
+             "Options -> Boot Order: only the boot disk.", "boot"),
+    "onboot": ("Start at boot", "OnB",
+               "prod-tagged VMs start at boot, test/dev VMs do not; HA VMs are started by HA.",
+               "After a host reboot exactly the right VMs come back.",
+               "Options -> Start at boot. Tag lists: [tags] in the config file.", "onboot"),
+    "backup": ("Backup", "Bkp",
+               "The VM is part of an enabled backup job and no disk is excluded (backup=0).",
+               "No backup, no restore.",
+               "Datacenter -> Backup: add the VM to a job (or 'all'); check excluded disks.",
+               None),
+    "ha": ("High availability", "HA",
+           "HA-managed VMs are healthy and can actually move: disks on shared storage or "
+           "replicated. prod VMs in clusters whose disks would allow HA are HA-managed.",
+           "HA with local disks gives a false sense of safety - the VM cannot start on another "
+           "node. HA errors need attention.",
+           "Datacenter -> HA (or 'ha-manager add vm:<id>'); replication for local ZFS.", None),
+}
 IGNORE = set()
 HIDE_ALWAYS = set()
 UPDATE_CFG = {"enabled": True, "proxy": None}
@@ -1453,11 +1582,13 @@ def iothread_applicable(d, hw):
 def evaluate(vm, conf, storages, live_agent):
     """Returns (cells, flags, findings) for one config view (current or next)."""
     cells, finds = {}, []
+    vm.keyed = []                       # (check, severity, message) for 'qmlint show'
     ck = [None]
 
     def add(sev, msg):
         if ck[0] not in IGNORE:
             finds.append((sev, msg))
+            vm.keyed.append((ck[0], sev, msg))
     fam, det, exempt = vm.family, vm.detected, vm.exempt
     disks, cds = drives(conf)
     hw = conf.get("scsihw") or "lsi"
@@ -1881,12 +2012,14 @@ def assess(vm, storages):
     if vm.error:
         vm.cells = {"os": C("ERROR: " + trunc(vm.error, 50), BAD)}
         vm.findings = [(BAD, vm.error)]
+        vm.keyed = []
         return
     c_cells, c_flags, _ = evaluate(vm, vm.cur, storages, live_agent=True)
     n_cells, n_flags, finds = evaluate(vm, vm.nxt, storages,
                                        live_agent=agent_enabled(vm.cur.get("agent")))
     vm.cells = merge_cells(c_cells, n_cells)
     vm.cells["opts"] = opts_cell(c_flags, n_flags)
+    vm.flags = n_flags
     vm.findings = finds
 
 
@@ -2562,6 +2695,170 @@ def run_fix(vms, storages, args, ids):
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
+# qmlint explain / qmlint show
+# --------------------------------------------------------------------------
+
+def _wrap(label, text, width, indent=10):
+    import textwrap
+    lines = textwrap.wrap(text, max(30, width - indent)) or [""]
+    out = [paint(label.ljust(indent), "bold") + lines[0]]
+    out += [" " * indent + l for l in lines[1:]]
+    return "\n".join(out)
+
+
+def explain(keys):
+    width = min(shutil.get_terminal_size((100, 20)).columns, 100)
+    if not keys:
+        print(paint("Checks", "bold") + "  (qmlint explain <check> for details)\n")
+        for k in CHECK_KEYS:
+            title, col, what = CHECK_INFO[k][:3]
+            print("  %-9s %-20s %s" % (k, title, trunc(what, max(20, width - 34))))
+        return 0
+    rc = 0
+    for k in keys:
+        k = k.lower()
+        if k not in CHECK_INFO:
+            print(paint("Unknown check '%s' - valid: %s" % (k, " ".join(CHECK_KEYS)), BAD))
+            rc = 2
+            continue
+        title, col, what, why, fix, cat = CHECK_INFO[k]
+        print(paint("%s" % k, "hdr") + paint(" - %s" % title, "bold") + paint("   column: %s" % col, NA))
+        print(_wrap("What", what, width))
+        print(_wrap("Why", why, width))
+        print(_wrap("Fix", fix, width))
+        print(_wrap("Auto", "qmlint --fix --only %s  (asks first)" % cat if cat
+                    else "not changed by qmlint (manual)", width))
+        print(_wrap("Ignore", "[checks] ignore = %s  in /etc/qmlint.conf" % k, width))
+        print()
+    return rc
+
+
+def _ok_text(k, vm):
+    """What a passed check looks like for this VM (for 'qmlint show')."""
+    det, cells = vm.detected, vm.cells
+    if k == "agent":
+        return {"up": "enabled, answering", "off": "–"}.get(
+            vm.agent_state, "enabled" + (" (VM stopped)" if vm.status != "running" else ""))
+    if k == "eol":
+        if not det:
+            return "unknown (needs the guest agent)"
+        return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
+            else det["label"]
+    if k == "qemu":
+        return {True: "outdated", False: "current"}.get(vm.qemu_outdated, "unknown")
+    if k == "unused":
+        return "none"
+    if k == "ksm":
+        return "allowed"
+    if k == "backup":
+        return ", ".join(vm.backup_jobs)
+    if k == "ha":
+        if not vm.ha:
+            return "not HA-managed"
+        return "HA-managed, %s" % (vm.ha_status or {}).get("state", vm.ha.get("state", "started"))
+    if k == "cd":
+        return "no ISO inserted" if drives(vm.nxt)[1] else "no CD drive"
+    if k == "onboot" and vm.ha_active:
+        return "started by HA"
+    if k == "boot":
+        return vm.nxt.get("boot", "")
+    if k in FLAG_OF_CHECK:
+        if (getattr(vm, "flags", {}).get(FLAG_OF_CHECK[k]) or (OK,))[0] == NA:
+            return "n/a"
+        return "ok on all disks" if drives(vm.nxt)[0] else "no disks"
+    c = cells.get(CELL_OF_CHECK.get(k, ""))
+    return c.plain if c is not None else ""
+
+
+def show_vm(vm, storages, probe):
+    """One VM as a card: facts, every check with status and fix hint."""
+    width = min(shutil.get_terminal_size((100, 20)).columns, 110)
+    c = vm.nxt
+    fam = {"windows": "Windows", "linux": "Linux", "bsd": "BSD", "other": "other"}[vm.family]
+    print(paint(vm.name, "bold") + "  " + paint("(VMID %d · %s · %s · %s)" % (
+        vm.vmid, vm.node, vm.status, fam), NA))
+    print("─" * min(width, 78))
+    if vm.error:
+        print(paint("✗ " + vm.error, BAD))
+        return
+    det = vm.detected
+    osline = det["label"] if det else {"off": "unknown (agent off)", "down": "unknown (no "
+                                       "agent connection)"}.get(vm.agent_state, "unknown")
+    if vm.agent_version:
+        osline += "  · agent %s" % vm.agent_version
+    facts = [("Guest OS", osline + "  · ostype %s" % (c.get("ostype") or "other")),
+             ("Tags", ", ".join(vm.tags) or "–")]
+    base, ver, _ = parse_machine(c.get("machine"))
+    facts.append(("Hardware", " · ".join(x for x in (
+        "%s %s" % (base, ver or "(latest)"), "UEFI" if c.get("bios") == "ovmf" else "BIOS",
+        "cpu %s" % (c.get("cpu") or "kvm64 (default)"),
+        "%s MB RAM" % (c.get("memory") or "?") + (" (balloon %s)" % c["balloon"]
+                                                   if c.get("balloon") else ""),
+        c.get("scsihw") or "lsi") if x)))
+    disks, cds = drives(c)
+    for i, d in enumerate(disks):
+        o = d.opts
+        facts.append(("Disks" if i == 0 else "", "%-7s %6s %s [%s]  cache=%s discard=%s "
+                      "iothread=%s ssd=%s%s" % (
+                          d.key, o.get("size", "?"), d.storage or d.vol,
+                          vm.media.get(d.storage, "?"), o.get("cache", "none"),
+                          o.get("discard", "ignore"), o.get("iothread", "0"), o.get("ssd", "0"),
+                          " backup=0" if o.get("backup") == "0" else "")))
+    for k in sorted(k for k in c if re.match(r"^unused\d+$", k)):
+        facts.append(("", "%-7s %s (not attached)" % (k, c[k])))
+    for i, (k, model) in enumerate(nics(c)):
+        bridge = parse_opts(c[k])[1].get("bridge", "?")
+        facts.append(("NICs" if i == 0 else "", "%s %s %s" % (k, model, bridge)))
+    for d in cds:
+        facts.append(("CD", "%s %s" % (d.key, d.vol or "none")))
+    facts.append(("Boot", "%s · start at boot: %s · startup: %s" % (
+        c.get("boot") or "(default)", "yes" if c.get("onboot") == "1" else "no",
+        c.get("startup") or "–")))
+    facts.append(("Backup", ", ".join(vm.backup_jobs) or "no job"))
+    if vm.ha:
+        st = vm.ha_status or {}
+        facts.append(("HA", " · ".join(["requested %s" % vm.ha.get("state", "started")] +
+                                       (["state %s on %s" % (st.get("state", "?"),
+                                                              st.get("node", "?"))] if st else [])
+                                       + vm.ha_rules)))
+    if vm.replication:
+        facts.append(("Replication", ", ".join(vm.replication)))
+    if vm.pend_keys:
+        facts.append(("Pending", paint(", ".join(sorted(vm.pend_keys)) +
+                                       "  (applies at the next full stop/start)", PEND)))
+    for label, text in facts:
+        print("%s %s" % (paint(label.ljust(11), "bold"), text))
+
+    fixable = set(i.cat for i in plan_items(vm, storages, set())[0])
+    print()
+    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   - ignored "
+                                          "by config", NA))
+    found = {}
+    for key, sev, msg in vm.keyed:
+        found.setdefault(key, []).append((sev, msg))
+    import textwrap
+    col = 27
+    for k in CHECK_KEYS:
+        title, cat = CHECK_INFO[k][0], CHECK_INFO[k][5]
+        if k in IGNORE:
+            print("  %s %-22s %s" % (paint("-", NA), title, paint("ignored by config", NA)))
+            continue
+        items = found.get(k) or [(OK, _ok_text(k, vm))]
+        for sev, msg in sorted(items, key=lambda x: -RANK[x[0]]):
+            sym = {BAD: "✗", OPT: "~"}.get(sev, "✓")
+            lines = textwrap.wrap(msg, max(30, width - col)) or [""]
+            print("  %s %-22s %s" % (paint(sym, sev), title,
+                                     lines[0] if sev in (BAD, OPT) else paint(lines[0], NA)))
+            for l in lines[1:]:
+                print(" " * col + l)
+            if sev in (BAD, OPT):
+                hint = ("→ qmlint --fix %s --only %s" % (vm.short, cat) if cat and cat in fixable
+                        else "→ manual, see: qmlint explain %s" % k)
+                print(" " * col + paint(hint, NA))
+    print()
+
+
+# --------------------------------------------------------------------------
 # Config file
 # --------------------------------------------------------------------------
 
@@ -2973,11 +3270,32 @@ def offer_update(upd, args, explicit=False):
 
 def main():
     global USE_COLOR, WIDE
+    command, i = None, 1
+    value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
+                  "--hdd-storage", "--name-width", "--workers"}
+    while i < len(sys.argv):              # first positional word may be a sub-command
+        a = sys.argv[i]
+        if a.startswith("-"):
+            i += 2 if a in value_opts else 1
+            continue
+        if a in ("show", "explain"):
+            command = sys.argv.pop(i)
+        break
+    if command == "explain":
+        rest, mode = sys.argv[1:], "auto"
+        if "--color" in rest and rest.index("--color") + 1 < len(rest):
+            i = rest.index("--color")
+            mode = rest[i + 1]
+            del rest[i:i + 2]
+        USE_COLOR = mode == "always" or (mode == "auto" and sys.stdout.isatty()
+                                         and os.environ.get("NO_COLOR") is None)
+        sys.exit(explain([a for a in rest if not a.startswith("-")]))
     ap = argparse.ArgumentParser(
-        prog="qmlint",
+        prog="qmlint" if not command else "qmlint " + command,
         description="Lint and fix Proxmox VE VMs against best practices.",
         epilog="Targets: VMID, full name, short hostname (dc1 -> dc1.domain.com) or "
-               "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES))
+               "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES) +
+               ". More: 'qmlint show <vm>' (one VM in detail), 'qmlint explain [check]'.")
     ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
     ap.add_argument("--fix", nargs="*", metavar="VM",
                     help="plan and apply safe fixes (all VMs, or the given ones)")
@@ -3117,11 +3435,20 @@ def main():
     print_collected(probe)
 
     targets = list(args.targets) + list(args.fix or [])
+    if command == "show" and args.fix is not None:
+        sys.exit("'qmlint show' only displays; use 'qmlint --fix <vm>' to change things.")
+    if command == "show" and not targets:
+        sys.exit("Usage: qmlint show <vm> [<vm> ...]")
     ids = resolve_targets(targets, vms) if targets else [v.vmid for v in vms]
     shown = [v for v in vms if v.vmid in ids]
     for v in shown:
         assess(v, storages)
-    print_report(shown, args, probe)
+    if command == "show":
+        print()
+        for v in sorted(shown, key=lambda v: ids.index(v.vmid)):
+            show_vm(v, storages, probe)
+    else:
+        print_report(shown, args, probe)
 
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))

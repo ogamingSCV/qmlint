@@ -105,6 +105,11 @@ if [[ -d "$(dirname "$COMPLETION")" && -w "$(dirname "$COMPLETION")" ]]; then
 # bash completion for qmlint (installed by setup.sh)
 _qmlint() {
   local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [[ "${COMP_WORDS[1]}" == "explain" && $COMP_CWORD -ge 2 ]]; then
+    COMPREPLY=( $(compgen -W "agent eol qemu ostype tag machine cpu fw scsihw bus unused cache
+      discard iothread ssd balloon ksm cd nic boot onboot backup ha" -- "$cur") )
+    return
+  fi
   case "$prev" in
     --only|--skip)
       COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin" -- "$cur") )
@@ -121,6 +126,7 @@ _qmlint() {
   local names
   names=$(grep -h '^name:' /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null \
           | sed 's/^name: *//; s/\..*//' | sort -u)
+  [[ $COMP_CWORD -eq 1 ]] && names="show explain $names"
   COMPREPLY=( $(compgen -W "$names" -- "$cur") )
 }
 complete -F _qmlint qmlint
