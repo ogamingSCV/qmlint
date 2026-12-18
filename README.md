@@ -18,9 +18,12 @@ curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.s
 ```
 
 Or copy `setup.sh` to the host and run `bash setup.sh`. The installer downloads the latest
-release, **verifies its signature**, installs `/usr/local/sbin/qmlint`, creates
-`/etc/qmlint.conf` (only if it does not exist yet) and adds bash completion. Running it again
-updates qmlint and keeps your config.
+release, **verifies its signature**, installs `/usr/local/sbin/qmlint` and adds bash
+completion. On the first install it runs a short onboarding (`qmlint --init`): it lists all
+storages that can hold VM disks, shows which ones it detected as SSD or HDD, and asks about
+the ones it cannot detect (SAN/FC/iSCSI LUNs, NFS, directories). The answers go into
+`/etc/qmlint.conf`. Running `setup.sh` again updates qmlint and keeps your config; run
+`qmlint --init` anytime to change the storage answers.
 
 Requirements: Proxmox VE 7+ (Python 3 and OpenSSH are part of every installation).
 

@@ -80,10 +80,19 @@ fi
 
 if [[ -e "$CONF" ]]; then
   ok "Keeping existing config $CONF"
+elif command -v pvesh >/dev/null 2>&1 && { : </dev/tty; } 2>/dev/null; then
+  echo
+  # first install: short onboarding (storage media); reads answers from the terminal,
+  # also when this script itself is piped from curl
+  "$DEST" --init --config "$CONF" </dev/tty || {
+    [[ -e "$CONF" ]] || { "$DEST" --print-config > "$CONF"; chmod 0644 "$CONF"; }
+    warn "Onboarding skipped - config template written to $CONF ('qmlint --init' to run it later)"
+  }
+  echo
 else
   "$DEST" --print-config > "$CONF"
   chmod 0644 "$CONF"
-  ok "Created config template $CONF (everything commented out = defaults)"
+  ok "Created config template $CONF - run 'qmlint --init' to declare SSD/HDD storages"
 fi
 
 if [[ -d "$(dirname "$COMPLETION")" ]]; then
