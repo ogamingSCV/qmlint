@@ -1,0 +1,2403 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+qmlint - lint and fix Proxmox VE virtual machines against best practices
+https://github.com/ogamingSCV/qmlint  (not affiliated with Proxmox Server Solutions GmbH)
+
+Run as root on any node of the cluster. Checks every QEMU VM in the cluster
+(templates and containers are skipped) against this baseline:
+
+  machine q35 (Windows: pinned version)   | SCSI controller virtio-scsi-single
+  disks on SCSI/VirtIO (not SATA/IDE)     | cache=none (Ceph RBD: none or writeback)
+  discard=on | iothread=1                 | ssd=1 only on SSD-backed storage
+  CD drive absent or empty                | VirtIO NIC
+  boot order = boot disk only             | QEMU guest agent enabled + connected
+  OS type and OS tag match the guest OS   | start at boot
+  included in a backup job                | UEFI with EFI disk (+TPM for Win 11)
+  guest OS not end of life
+
+Usage:
+  qmlint                     report for all VMs
+  qmlint dc1 105             report for selected VMs
+  qmlint -v                  report + details/findings per VM
+  qmlint --fix               apply safe fixes to all VMs (asks first)
+  qmlint --fix dc1 web01     only these VMs
+  qmlint --fix dc1 --now     also shut down + start running VMs
+  qmlint --fix --skip onboot,tag
+  qmlint --fix -i            ask y/N per change (needed first, then optional)
+  qmlint --fix --only discard,tag   only these fix categories, all VMs
+  qmlint --fix --only               pick categories from a menu
+
+VM selection: VMID, exact name, short hostname (dc1 -> dc1.domain.com) or a
+unique name prefix. Ambiguous matches are refused.
+
+--fix only changes safe settings: scsihw (only where no driver risk), cache,
+discard, iothread, ssd (by storage media), boot order, agent flag, onboot,
+ostype, OS tag, eject ISO, and pins unpinned Windows VMs to the machine
+version they are running right now. Disk bus, NIC model, machine type and
+firmware are only reported. On running VMs most changes become pending
+(next full stop/start); tags, onboot and CD changes apply immediately.
+
+Colors: green = compliant   yellow = optional   red = must change
+        magenta = pending change (old→new)   grey = n/a / unknown
+"""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import re
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+__version__ = "1.0.0"
+
+# Self-update: releases are signed with this SSH key (ssh-keygen -Y sign -n qmlint)
+REPO = "ogamingSCV/qmlint"
+RELEASE_BASE = os.environ.get("QMLINT_RELEASE_BASE",
+                              "https://github.com/%s/releases/latest/download/" % REPO)
+SIGN_NAMESPACE = "qmlint"
+SIGNER = "qmlint-release"
+RELEASE_KEYS = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtWPCDxZH0rBT0I0RttUvN+susQKR07FhXpFDLnvTQ7",
+]
+CONFIG_PATH = "/etc/qmlint.conf"
+
+# --------------------------------------------------------------------------
+# Policy defaults - change them per host in /etc/qmlint.conf, not here
+# --------------------------------------------------------------------------
+
+# Ceph RBD may use writeback, everything else must be cache=none
+CACHE_ALLOWED_BY_STORAGE_TYPE = {"rbd": {"none", "writeback"}}
+CACHE_ALLOWED_DEFAULT = {"none"}
+
+# Storage media override (beats auto-detection), e.g. for SAN/NFS storages:
+# {"san01": "ssd", "nas-nfs": "hdd"}. Also: --ssd-storage / --hdd-storage
+STORAGE_MEDIA = {}
+
+# Appliance tags: the agent must still be enabled, but if it does not answer the
+# VM shows "appliance" (green) instead of an error, and OS type/tag checks are
+# skipped. If the agent answers, the VM is checked like any other.
+AGENT_EXEMPT_TAGS = {"appliance", "noagent"}
+
+# Start at boot by tag: prod -> must be on (red if off); test/dev/... -> should be
+# off (green if off, yellow if on). Without such a tag: on recommended (yellow if off).
+PROD_TAGS = {"prod", "production", "prd", "live"}
+NONPROD_TAGS = {"test", "testing", "training", "dev", "devel", "development", "staging",
+                "stage", "lab", "demo", "sandbox", "poc"}
+
+# OS tag expected per guest OS (guest agent "id" -> format)
+TAG_RULES = {
+    "debian": "debian{major}", "ubuntu": "ubuntu{major}",
+    "centos": "centos{major}", "rhel": "rhel{major}", "rocky": "rocky{major}",
+    "almalinux": "alma{major}", "ol": "ol{major}", "fedora": "fedora{major}",
+    "sles": "sles{major}", "opensuse-leap": "opensuse{major}",
+    "freebsd": "freebsd{major}", "openbsd": "openbsd{major}",
+    "netbsd": "netbsd{major}",
+}
+WIN_TAGS = {
+    "Windows 10": "win10", "Windows 11": "win11", "Server 2012": "win2k12",
+    "Server 2012 R2": "win2k12r2", "Server 2016": "win2k16", "Server 2019": "win2k19",
+    "Server 2022": "win2k22", "Server 2025": "win2k25",
+}
+# Shorter names in the Guest OS column (prefix match on the agent's OS name)
+SHORT_OS_NAMES = [
+    ("Red Hat Enterprise Linux", "RHEL"), ("Rocky Linux", "Rocky"), ("AlmaLinux", "Alma"),
+    ("Oracle Linux", "OL"), ("SUSE Linux Enterprise Server", "SLES"),
+    ("SLES", "SLES"), ("openSUSE Leap", "openSUSE"), ("CentOS Stream", "CentOS Stream"),
+    ("CentOS Linux", "CentOS"), ("Debian", "Debian"), ("Ubuntu", "Ubuntu"),
+]
+
+# Which existing tags count as "OS tags" (only these are compared/replaced)
+OS_TAG_RE = re.compile(
+    r"^(win(\d{1,2}|2k\d{1,2}(r2)?)|windows[\w.-]*|deb(ian)?\d*|ubuntu[\d.]*|"
+    r"centos\d*|rhel\d*|rocky\d*|alma(linux)?\d*|ol\d+|oracle[\w.-]*|sles\d*|"
+    r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
+    r"opnsense[\w.-]*|pfsense[\w.-]*)$")
+
+# End of vendor support (Debian: end of LTS; Windows Server: end of extended
+# support). Verify dates before relying on them.
+EOL_DATES = {
+    ("debian", "9"): "2022-06-30", ("debian", "10"): "2024-06-30",
+    ("debian", "11"): "2026-08-31", ("debian", "12"): "2028-06-30",
+    ("debian", "13"): "2030-06-30",
+    ("centos", "7"): "2024-06-30", ("centos", "8"): "2021-12-31",
+    ("windows", "Windows 10"): "2025-10-14",
+    ("windows", "Server 2012"): "2023-10-10", ("windows", "Server 2012 R2"): "2023-10-10",
+    ("windows", "Server 2016"): "2027-01-12", ("windows", "Server 2019"): "2029-01-09",
+    ("windows", "Server 2022"): "2031-10-14", ("windows", "Server 2025"): "2034-10-10",
+}
+EOL_WARN_DAYS = 180
+
+CAT_DESC = {
+    "scsihw": "SCSI controller -> virtio-scsi-single", "cache": "disk cache -> none",
+    "discard": "discard=on", "iothread": "iothread=1", "ssd": "ssd flag by storage media",
+    "boot": "boot order = boot disk only", "agent": "enable guest agent option",
+    "onboot": "start at boot (prod/test tags)", "ostype": "OS type from guest agent",
+    "tag": "OS tag from guest agent", "cdrom": "eject ISOs",
+    "machinepin": "pin Windows machine version",
+}
+
+# Check names usable in [checks] ignore = ... (config file)
+CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
+              "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
+              "boot", "onboot", "backup"]
+CELL_OF_CHECK = {"ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
+                 "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
+                 "boot": "boot", "onboot": "onboot", "backup": "backup"}
+FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "balloon": "B",
+                 "ksm": "K"}
+FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", "ssd": "ssd",
+                "boot": "boot", "agent": "agent", "onboot": "onboot", "ostype": "ostype",
+                "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin"}
+IGNORE = set()
+HIDE_ALWAYS = set()
+UPDATE_CFG = {"enabled": True, "proxy": None}
+
+FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
+                  "onboot", "ostype", "tag", "cdrom", "machinepin"]
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+
+NA, OK, OPT, BAD, PEND, PLAIN = "na", "ok", "opt", "bad", "pend", "plain"
+RANK = {NA: 0, PLAIN: 0, OK: 1, PEND: 1, OPT: 2, BAD: 3}
+# Only the 8 base colors (no 90-97 "bright" codes): Solarized maps bright black to
+# the background and the other bright colors to grey tones, so they become unreadable.
+ANSI = {OK: "32", OPT: "33", BAD: "31", PEND: "35", NA: "34",
+        "hdr": "1;36", "bold": "1", "warn": "1;31"}
+USE_COLOR = True
+WIDE = False
+
+
+def paint(text, style):
+    if not USE_COLOR or not text or style not in ANSI:
+        return text
+    return "\033[%sm%s\033[0m" % (ANSI[style], text)
+
+
+def worst(sevs):
+    sevs = list(sevs)
+    return max(sevs, key=lambda s: RANK.get(s, 0)) if sevs else NA
+
+
+def trunc(s, n):
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+class Cell(object):
+    def __init__(self, segs):
+        self.segs = segs  # list of (text, severity)
+
+    @property
+    def plain(self):
+        return "".join(t for t, _ in self.segs)
+
+    @property
+    def sev(self):
+        return worst(s for t, s in self.segs if t.strip())
+
+    def render(self, width):
+        out = "".join(paint(t, s) for t, s in self.segs)
+        return out + " " * max(0, width - len(self.plain))
+
+
+def C(text, sev=OK):
+    return Cell([(text, sev)])
+
+
+def joined(items, sep=","):
+    segs = []
+    for i, (t, s) in enumerate(items):
+        if i:
+            segs.append((sep, NA))
+        segs.append((t, s))
+    return Cell(segs)
+
+
+# --------------------------------------------------------------------------
+# pvesh wrapper
+# --------------------------------------------------------------------------
+
+class PveshError(Exception):
+    pass
+
+
+def pvesh(method, path, params=None, timeout=60):
+    cmd = ["pvesh", method, path, "--output-format", "json"]
+    for k, v in (params or {}).items():
+        cmd += ["--" + k, str(v)]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PveshError("timeout after %ss: pvesh %s %s" % (timeout, method, path))
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip().splitlines()
+        raise PveshError(msg[-1] if msg else "pvesh exit code %d" % r.returncode)
+    out = r.stdout.strip()
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return out
+
+
+# --------------------------------------------------------------------------
+# Config parsing
+# --------------------------------------------------------------------------
+
+DISK_RE = re.compile(r"^(ide|sata|scsi|virtio)(\d+)$")
+NET_RE = re.compile(r"^net(\d+)$")
+BUS_ORDER = {"scsi": 0, "virtio": 1, "sata": 2, "ide": 3}
+NIC_MODELS = {"virtio", "e1000", "e1000e", "e1000-82540em", "e1000-82544gc",
+              "e1000-82545em", "i82551", "i82557b", "i82559er", "ne2k_isa",
+              "ne2k_pci", "pcnet", "rtl8139", "vmxnet3"}
+WIN_OSTYPES = {"wxp", "w2k", "w2k3", "w2k8", "wvista", "win7", "win8", "win10", "win11"}
+BSD_IDS = {"freebsd", "openbsd", "netbsd", "dragonfly"}
+
+
+def parse_opts(s):
+    """'vol,key=val,flag' -> (first_token_or_None, dict)"""
+    first, opts = None, {}
+    for i, p in enumerate((s or "").split(",")):
+        if not p:
+            continue
+        if "=" in p:
+            k, v = p.split("=", 1)
+            opts[k] = v
+        elif i == 0:
+            first = p
+        else:
+            opts[p] = ""
+    if first is None and "file" in opts:
+        first = opts.pop("file")
+    return first, opts
+
+
+def build_opts(first, opts):
+    parts = [first] if first else []
+    parts += [k if v == "" else "%s=%s" % (k, v) for k, v in opts.items()]
+    return ",".join(parts)
+
+
+def parse_tags(s):
+    return [t for t in re.split(r"[;,\s]+", s or "") if t]
+
+
+def os_tags(tags):
+    return [t for t in tags if OS_TAG_RE.match(t.lower())]
+
+
+def tag_family(t):
+    t = t.lower()
+    if t.startswith("win"):
+        return "windows"
+    if re.match(r"(free|open|net)bsd|opnsense|pfsense", t):
+        return "bsd"
+    return "linux"
+
+
+class Drive(object):
+    def __init__(self, key, bus, idx, vol, opts):
+        self.key, self.bus, self.idx, self.vol, self.opts = key, bus, idx, vol, opts
+
+    @property
+    def storage(self):
+        return self.vol.split(":", 1)[0] if ":" in self.vol else None
+
+
+def drives(conf):
+    disks, cds = [], []
+    for k, v in conf.items():
+        m = DISK_RE.match(k)
+        if not m:
+            continue
+        vol, opts = parse_opts(v)
+        d = Drive(k, m.group(1), int(m.group(2)), vol or "", opts)
+        (cds if opts.get("media") == "cdrom" else disks).append(d)
+    key = lambda d: (BUS_ORDER[d.bus], d.idx)
+    return sorted(disks, key=key), sorted(cds, key=key)
+
+
+def nics(conf):
+    out = []
+    for k in sorted((k for k in conf if NET_RE.match(k)), key=lambda k: int(k[3:])):
+        first, opts = parse_opts(conf[k])
+        model = opts.get("model") or next((x for x in opts if x in NIC_MODELS), first or "?")
+        out.append((k, model))
+    return out
+
+
+def parse_machine(val):
+    if not val:
+        return "i440fx", None, {}
+    first, opts = parse_opts(val)
+    t = opts.pop("type", None) or first or ""
+    base = "q35" if "q35" in t else "i440fx"
+    m = re.search(r"(\d+\.\d+(?:\+pve\d+)?)", t)
+    return base, (m.group(1) if m else None), opts
+
+
+def parse_boot(val):
+    """Returns list for 'order=' syntax, None for legacy/unset."""
+    if not val:
+        return None
+    first, opts = parse_opts(val)
+    if "order" in opts:
+        return [e for e in opts["order"].split(";") if e]
+    return None
+
+
+def agent_enabled(val):
+    if not val:
+        return False
+    first, opts = parse_opts(val)
+    return str(opts.get("enabled", first)) == "1"
+
+
+def _date(s):
+    return datetime.date(*map(int, s.split("-"))) if s else None
+
+
+# --------------------------------------------------------------------------
+# Guest OS detection (QEMU guest agent)
+# --------------------------------------------------------------------------
+
+def detect_os(info):
+    if not info:
+        return None
+    oid = (info.get("id") or "").lower()
+    names = " ".join(str(info.get(k, "")) for k in ("name", "pretty-name", "version"))
+    if oid == "mswindows" or "windows" in names.lower():
+        m = re.match(r"\d+", str(info.get("kernel-release") or ""))
+        build = int(m.group()) if m else 0
+        variant = (str(info.get("variant-id") or info.get("variant") or "")).lower()
+        server = "server" in variant or "server" in names.lower()
+        pretty = info.get("pretty-name") or info.get("name") or "Windows"
+        if server:
+            label = {14393: "Server 2016", 17763: "Server 2019", 20348: "Server 2022",
+                     26100: "Server 2025", 9600: "Server 2012 R2",
+                     9200: "Server 2012"}.get(build, pretty)
+        else:
+            label = ("Windows 11" if build >= 22000 else
+                     "Windows 10" if build >= 10240 else pretty)
+        ostype = ("win11" if build >= 20348 else "win10" if build >= 10240 else
+                  "win8" if build >= 9200 else "win7" if build >= 7600 else
+                  "w2k8" if build >= 6000 else None)
+        return {"family": "windows", "label": label, "ostype": ostype,
+                "eol": _date(EOL_DATES.get(("windows", label))), "tag": WIN_TAGS.get(label)}
+    nm = (info.get("name") or "").replace(" GNU/Linux", "").strip()
+    for long_name, short_name in SHORT_OS_NAMES:
+        if nm.startswith(long_name):
+            nm = short_name
+            break
+    if not oid:
+        oid = (nm.split() or ["linux"])[0].lower()
+    ver = str(info.get("version-id") or "")
+    if not ver:
+        m = re.match(r"[\d.]+", str(info.get("kernel-release") or ""))
+        ver = m.group().strip(".") if m and oid in BSD_IDS else ""
+    nums = re.findall(r"\d+", ver)
+    major, minor = (nums + ["", ""])[:2]
+    fam = "bsd" if oid in BSD_IDS else "linux"
+    rule = TAG_RULES.get(oid)
+    return {"family": fam, "label": ("%s %s" % (nm or oid, ver)).strip(),
+            "ostype": "l26" if fam == "linux" else "other",
+            "eol": _date(EOL_DATES.get((oid, major))),
+            "tag": rule.format(major=major, minor=minor) if rule and major else None}
+
+
+# --------------------------------------------------------------------------
+# Storage media detection (SSD / HDD)
+# --------------------------------------------------------------------------
+
+def _leaves(node, skip=("logs", "cache", "spares", "spare", "special", "dedup")):
+    kids = node.get("children") or []
+    if not kids:
+        return [node.get("name", "")]
+    out = []
+    for c in kids:
+        if c.get("name") in skip:
+            continue
+        out += _leaves(c, skip)
+    return out
+
+
+def _kind(disk):
+    t = str((disk or {}).get("type", "")).lower()
+    return "ssd" if t in ("ssd", "nvme") else "hdd" if t == "hdd" else "unknown"
+
+
+def _classify(kinds):
+    kinds = list(kinds)
+    if not kinds:
+        return "unknown"
+    if "hdd" in kinds:
+        return "hdd"
+    return "ssd" if all(k == "ssd" for k in kinds) else "unknown"
+
+
+def _run(cmd, timeout=20):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       universal_newlines=True, timeout=timeout)
+    if r.returncode != 0:
+        raise OSError("%s failed" % cmd[0])
+    return r.stdout
+
+
+def _local_kind(dev):
+    """ssd/hdd of the physical disk below dev (partition, LUKS, ...); SAN/mpath = unknown."""
+    lines = [l.split() for l in _run(["lsblk", "-nso", "ROTA,TYPE", dev]).splitlines()]
+    if any(len(l) > 1 and l[1] == "mpath" for l in lines):
+        return "unknown"
+    for l in lines:
+        if len(l) > 1 and l[1] == "disk":
+            return "hdd" if l[0] == "1" else "ssd"
+    return "unknown"
+
+
+def _local_zpool_leaves(pool):
+    leaves, skip = [], False
+    for line in _run(["zpool", "list", "-vHPL", pool]).splitlines():
+        f = line.split()
+        if not f:
+            continue
+        if f[0] in ("logs", "cache", "spare", "spares", "special", "dedup"):
+            skip = True
+        elif f[0].startswith("/dev/") and not skip:
+            leaves.append(f[0])
+    return leaves
+
+
+def _local_vg_pvs(vg):
+    out = _run(["pvs", "--noheadings", "-o", "pv_name,vg_name", "--separator", "|"])
+    return [a.strip() for a, b in (l.split("|", 1) for l in out.splitlines() if "|" in l)
+            if b.strip() == vg]
+
+
+class MediaProbe(object):
+    def __init__(self, storages, overrides, local=None):
+        self.storages, self.overrides, self.local = storages, overrides, local
+        self.ksm = None
+        self._disks, self._lvm, self._ceph, self._cache = {}, {}, {}, {}
+        self.notes = {}
+        self._locks, self._lock = {}, threading.Lock()
+
+    def _key_lock(self, key):
+        with self._lock:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def _get(self, store, node, path, params=None):
+        with self._key_lock(path):
+            return self._get_unlocked(store, node, path, params)
+
+    def _get_unlocked(self, store, node, path, params=None):
+        if node not in store:
+            try:
+                store[node] = pvesh("get", path, params)
+            except PveshError:
+                store[node] = None
+        return store[node]
+
+    def _match(self, node, name):
+        disks = self._get(self._disks, node, "/nodes/%s/disks/list" % node,
+                          {"skipsmart": 1}) or []
+        n = re.sub(r"-part\d+$", "", os.path.basename(name))
+        for d in disks:
+            dev = os.path.basename(d.get("devpath") or "")
+            bid = os.path.basename(d.get("by_id_link") or "")
+            serial, wwn = d.get("serial") or "", d.get("wwn") or ""
+            if n in (dev, bid) or (dev and re.match(re.escape(dev) + r"p?\d+$", n)):
+                return d
+            if (len(serial) >= 6 and serial in n) or (wwn and wwn.lower() in n.lower()):
+                return d
+        return None
+
+    def _local(self, cfg):
+        """Fast path on the local node: zpool/pvs + lsblk instead of pvesh."""
+        key = ("local", cfg.get("storage"))
+        if key not in self._cache:
+            try:
+                if cfg.get("type") == "zfspool":
+                    pool = (cfg.get("pool") or "").split("/")[0]
+                    devs, how = _local_zpool_leaves(pool), "zpool %s" % pool
+                else:
+                    devs, how = _local_vg_pvs(cfg.get("vgname")), "VG %s" % cfg.get("vgname")
+                self._cache[key] = (_classify(_local_kind(d) for d in devs), how)
+            except (OSError, subprocess.SubprocessError):
+                self._cache[key] = None
+        return self._cache[key]
+
+    def media(self, node, sid):
+        key = (node, sid)
+        if key in self._cache:
+            return self._cache[key]
+        res, how = "unknown", ""
+        cfg = self.storages.get(sid) or {}
+        t = cfg.get("type")
+        if sid in self.overrides:
+            res, how = self.overrides[sid], "override"
+        elif t in ("zfspool", "lvm", "lvmthin") and node == self.local and self._local(cfg):
+            res, how = self._local(cfg)
+        elif t == "zfspool":
+            pool = (cfg.get("pool") or "").split("/")[0]
+            try:
+                tree = pvesh("get", "/nodes/%s/disks/zfs/%s" % (node, pool))
+                res = _classify(_kind(self._match(node, l)) for l in _leaves(tree or {}))
+                how = "zpool " + pool
+            except PveshError:
+                how = "zpool %s not readable" % pool
+        elif t in ("lvm", "lvmthin"):
+            tree = self._get(self._lvm, node, "/nodes/%s/disks/lvm" % node) or {}
+            vg = next((c for c in tree.get("children") or []
+                       if c.get("name") == cfg.get("vgname")), None)
+            if vg:
+                res = _classify(_kind(self._match(node, l)) for l in _leaves(vg))
+            how = "VG %s" % cfg.get("vgname")
+        elif t == "rbd" and not cfg.get("monhost"):
+            tree = self._get(self._ceph, node, "/nodes/%s/ceph/osd" % node) or {}
+            classes = []
+
+            def walk(n):
+                if n.get("type") == "osd":
+                    classes.append(str(n.get("device_class", "")).lower())
+                for c in n.get("children") or []:
+                    walk(c)
+            walk(tree.get("root") or {})
+            res = _classify("ssd" if c in ("ssd", "nvme") else "hdd" if c == "hdd"
+                            else "unknown" for c in classes)
+            how = "Ceph OSD classes"
+        else:
+            how = "type %s: set STORAGE_MEDIA or --ssd-storage/--hdd-storage" % t
+        self._cache[key] = res
+        self.notes[key] = how
+        return res
+
+
+# --------------------------------------------------------------------------
+# Data gathering
+# --------------------------------------------------------------------------
+
+class VM(object):
+    def __init__(self, res):
+        self.vmid = int(res["vmid"])
+        self.name = res.get("name") or "VM %d" % self.vmid
+        self.node = res.get("node", "?")
+        self.status = res.get("status", "?")
+        self.pool = res.get("pool")
+        self.cur, self.nxt, self.pend_keys = {}, {}, set()
+        self._running_machine = None
+        self.qemu_outdated = None     # running QEMU binary older than installed
+        self.balloon_active = None    # balloon driver reports stats
+        self.agent_version = None
+        self.agent_state = "n/a"  # up / down / off / n/a
+        self.detected = None
+        self.backup_jobs = []
+        self.media = {}
+        self.error = None
+
+    @property
+    def tags(self):
+        return parse_tags(self.nxt.get("tags"))
+
+    @property
+    def running_machine(self):
+        """Fetched on demand (only needed to pin Windows machine versions)."""
+        if self._running_machine is None and self.status == "running":
+            try:
+                st = pvesh("get", "/nodes/%s/qemu/%d/status/current" % (self.node, self.vmid))
+                self._running_machine = (st or {}).get("running-machine") or ""
+            except PveshError:
+                self._running_machine = ""
+        return self._running_machine or None
+
+    @property
+    def env(self):
+        tags = set(t.lower() for t in self.tags)
+        if tags & PROD_TAGS:
+            return "prod"
+        if tags & NONPROD_TAGS:
+            return "nonprod"
+        return None
+
+    @property
+    def appliance(self):
+        return bool(set(t.lower() for t in self.tags) & AGENT_EXEMPT_TAGS)
+
+    @property
+    def exempt(self):
+        """Appliance whose agent is not reachable -> skip OS type / tag checks."""
+        return self.appliance and self.agent_state != "up"
+
+    @property
+    def family(self):
+        if self.detected:
+            return self.detected["family"]
+        ot = os_tags(self.tags)
+        if ot:
+            return tag_family(ot[0])
+        ostype = self.nxt.get("ostype") or "other"
+        if ostype in WIN_OSTYPES:
+            return "windows"
+        if ostype in ("l26", "l24"):
+            return "linux"
+        return "other"
+
+    @property
+    def short(self):
+        return self.name.split(".")[0]
+
+
+PVE_DIR = os.environ.get("QMLINT_PVE_DIR", "/etc/pve")          # test override
+RUN_DIR = os.environ.get("QMLINT_RUN_DIR", "/var/run/qemu-server")  # test override
+QGA_SOCK = RUN_DIR + "/%d.qga"
+QMP_SOCK = RUN_DIR + "/%d.qmp"
+
+
+def local_node():
+    try:
+        return os.path.basename(os.readlink(os.path.join(PVE_DIR, "local")))
+    except OSError:
+        return socket.gethostname().split(".")[0]
+
+
+def read_conf_file(node, vmid):
+    """Read current + [PENDING] config straight from pmxcfs (no pvesh process)."""
+    path = os.path.join(PVE_DIR, "nodes", node, "qemu-server", "%d.conf" % vmid)
+    cur, pend, deletes, section = {}, {}, set(), None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            m = re.match(r"^\[(.+)\]\s*$", line)
+            if m:
+                section = m.group(1)
+                continue
+            if section not in (None, "PENDING"):
+                continue  # snapshot sections
+            k, sep, v = line.partition(":")
+            if not sep:
+                continue
+            k, v = k.strip(), v.strip()
+            if section == "PENDING":
+                if k == "delete":
+                    deletes |= set(x.lstrip("!") for x in re.split(r"[,;\s]+", v) if x)
+                else:
+                    pend[k] = v
+            else:
+                cur[k] = v
+    return cur, pend, deletes
+
+
+def read_conf_api(node, vmid):
+    cur, pend, deletes = {}, {}, set()
+    for it in pvesh("get", "/nodes/%s/qemu/%d/pending" % (node, vmid)) or []:
+        k = it.get("key")
+        if k in (None, "digest"):
+            continue
+        if "value" in it:
+            cur[k] = str(it["value"])
+        if it.get("delete"):
+            deletes.add(k)
+        elif "pending" in it:
+            pend[k] = str(it["pending"])
+    return cur, pend, deletes
+
+
+class QgaError(Exception):
+    pass
+
+
+def qga_call(vmid, command, timeout=1.5):
+    """Talk to the guest agent socket directly (local node only)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(QGA_SOCK % vmid)
+        f = s.makefile("rb")
+        sync = random.randint(1, 2 ** 31 - 1)
+        s.sendall((json.dumps({"execute": "guest-sync", "arguments": {"id": sync}}) + "\n")
+                  .encode())
+        while True:  # skip stale replies until our sync id comes back
+            line = f.readline()
+            if not line:
+                raise OSError("agent socket closed")
+            try:
+                r = json.loads(line.decode("utf-8", "replace").strip().lstrip("\xff"))
+            except ValueError:
+                continue
+            if r.get("return") == sync:
+                break
+        s.sendall((json.dumps({"execute": command}) + "\n").encode())
+        line = f.readline()
+        if not line:
+            raise OSError("agent socket closed")
+        r = json.loads(line.decode("utf-8", "replace"))
+        if "error" in r:
+            raise QgaError((r["error"] or {}).get("desc", "error"))
+        return r.get("return")
+    finally:
+        s.close()
+
+
+def query_agent(vm, ctx):
+    base = "/nodes/%s/qemu/%d" % (vm.node, vm.vmid)
+    if vm.node == ctx["local"] and os.path.exists(QGA_SOCK % vm.vmid):
+        try:
+            vm.detected = detect_os(qga_call(vm.vmid, "guest-get-osinfo"))
+            vm.agent_state = "up"
+        except QgaError:      # agent answers, but has no osinfo (e.g. BSD)
+            vm.agent_state = "up"
+        except (OSError, ValueError, socket.timeout):
+            vm.agent_state = "down"
+        if vm.agent_state == "up":
+            try:
+                vm.agent_version = (qga_call(vm.vmid, "guest-info") or {}).get("version")
+            except (QgaError, OSError, ValueError, socket.timeout):
+                pass
+        return
+    try:
+        info = pvesh("get", base + "/agent/get-osinfo", timeout=15)
+        vm.detected = detect_os((info or {}).get("result"))
+        vm.agent_state = "up"
+    except PveshError:
+        try:  # osinfo may be unsupported (e.g. BSD) - is the agent there at all?
+            pvesh("create", base + "/agent/ping", timeout=15)
+            vm.agent_state = "up"
+        except PveshError:
+            vm.agent_state = "down"
+
+
+def qmp_call(vmid, command, arguments=None, timeout=1.5):
+    """Minimal QMP client for the VM's monitor socket (local node only)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(QMP_SOCK % vmid)
+        f = s.makefile("rb")
+
+        def wait():
+            while True:
+                line = f.readline()
+                if not line:
+                    raise OSError("QMP socket closed")
+                r = json.loads(line.decode("utf-8", "replace"))
+                if "return" in r:
+                    return r["return"]
+                if "error" in r:
+                    raise QgaError((r["error"] or {}).get("desc", "error"))
+        f.readline()  # greeting
+        s.sendall(b'{"execute": "qmp_capabilities"}\n')
+        wait()
+        msg = {"execute": command}
+        if arguments:
+            msg["arguments"] = arguments
+        s.sendall((json.dumps(msg) + "\n").encode())
+        return wait()
+    finally:
+        s.close()
+
+
+def local_qemu_outdated(vmid):
+    """The QEMU binary was replaced by an update while the VM kept running."""
+    try:
+        with open(os.path.join(RUN_DIR, "%d.pid" % vmid)) as f:
+            pid = int(f.read().strip())
+        return os.readlink("/proc/%d/exe" % pid).endswith(" (deleted)")
+    except (OSError, ValueError):
+        return None
+
+
+_node_qemu = {}
+_node_qemu_lock = threading.Lock()
+
+
+def node_qemu_version(node):
+    with _node_qemu_lock:
+        if node not in _node_qemu:
+            ver = None
+            try:
+                for p in pvesh("get", "/nodes/%s/apt/versions" % node) or []:
+                    if p.get("Package") == "pve-qemu-kvm":
+                        ver = str(p.get("Version", "")).split("-")[0]
+            except PveshError:
+                pass
+            _node_qemu[node] = ver
+        return _node_qemu[node]
+
+
+def load_conf(vm, ctx):
+    try:
+        try:
+            cur, pend, deletes = read_conf_file(vm.node, vm.vmid)
+        except (OSError, IOError):
+            cur, pend, deletes = read_conf_api(vm.node, vm.vmid)
+        vm.cur = cur
+        vm.nxt = dict((k, v) for k, v in cur.items() if k not in deletes)
+        vm.nxt.update(pend)
+        vm.pend_keys = set(pend) | deletes
+    except PveshError as e:
+        vm.error = str(e)
+    vm.backup_jobs = backup_jobs_for(vm, ctx["jobs"])
+
+
+def load_runtime(vm, ctx):
+    if vm.error or vm.status != "running":
+        return
+    balloon_dev = vm.cur.get("balloon") != "0"
+    if vm.node == ctx["local"]:
+        vm.qemu_outdated = local_qemu_outdated(vm.vmid)
+        if balloon_dev:
+            try:
+                st = qmp_call(vm.vmid, "qom-get", {"path": "/machine/peripheral/balloon0",
+                                                   "property": "guest-stats"})
+                vm.balloon_active = bool((st or {}).get("last-update"))
+            except (QgaError, OSError, ValueError, socket.timeout):
+                vm.balloon_active = None
+    else:
+        try:
+            st = pvesh("get", "/nodes/%s/qemu/%d/status/current" % (vm.node, vm.vmid)) or {}
+            vm._running_machine = st.get("running-machine") or ""
+            inst, run = node_qemu_version(vm.node), str(st.get("running-qemu") or "")
+            if inst and run:
+                vm.qemu_outdated = run.split("-")[0] != inst
+            if balloon_dev:
+                vm.balloon_active = "free_mem" in (st.get("ballooninfo") or {})
+        except PveshError:
+            pass
+    if not agent_enabled(vm.cur.get("agent")):
+        vm.agent_state = "off"
+    elif not ctx["no_agent"]:
+        query_agent(vm, ctx)
+
+
+def host_ksm_info():
+    try:
+        base = "/sys/kernel/mm/ksm/"
+        run = open(base + "run").read().strip()
+        shared = int(open(base + "pages_sharing").read().strip()) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return None
+    try:
+        tuned = subprocess.run(["systemctl", "is-active", "ksmtuned"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True,
+                               timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        tuned = "?"
+    return {"running": run == "1", "shared": shared, "ksmtuned": tuned}
+
+
+def _truthy(v):
+    return str(v).lower() in ("1", "true")
+
+
+def backup_jobs_for(vm, jobs):
+    hits = []
+    for j in jobs:
+        if "enabled" in j and not _truthy(j["enabled"]):
+            continue
+        if j.get("node") and j["node"] != vm.node:
+            continue
+        excl = set(str(j.get("exclude") or "").replace(" ", "").split(",")) - {""}
+        ids = set(str(j.get("vmid") or "").replace(" ", "").split(",")) - {""}
+        sid = str(vm.vmid)
+        if _truthy(j.get("all", 0)):
+            if sid not in excl:
+                hits.append(j.get("id", "?"))
+        elif sid in ids or (j.get("pool") and j.get("pool") == vm.pool):
+            hits.append(j.get("id", "?"))
+    return hits
+
+
+CLUSTER_NODES = 1
+
+
+def gather(args, only_ids=None):
+    global CLUSTER_NODES
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_res = ex.submit(pvesh, "get", "/cluster/resources", {"type": "vm"})
+        f_sto = ex.submit(pvesh, "get", "/storage")
+        f_job = ex.submit(pvesh, "get", "/cluster/backup")
+        res, sto, jobs = f_res.result() or [], f_sto.result() or [], f_job.result() or []
+    t1 = time.time()
+    CLUSTER_NODES = len({r.get("node") for r in res}) or 1
+    qemu = [r for r in res if r.get("type") == "qemu" and not r.get("template")]
+    if only_ids is not None:
+        qemu = [r for r in qemu if int(r["vmid"]) in only_ids]
+    storages = dict((s["storage"], s) for s in sto)
+    local = local_node()
+    ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
+    nodes = sorted({r.get("node") for r in qemu})
+    sys.stderr.write("Querying %d VMs on %d node(s)%s ...\n" % (
+        len(qemu), len(nodes), "" if args.no_agent else " (incl. guest agent)"))
+
+    overrides = dict(STORAGE_MEDIA)
+    for opt, kind in ((args.ssd_storage, "ssd"), (args.hdd_storage, "hdd")):
+        for s in (opt or "").split(","):
+            if s.strip():
+                overrides[s.strip()] = kind
+    probe = MediaProbe(storages, overrides, local)
+
+    vms = [VM(r) for r in qemu]
+    for vm in vms:                      # plain file reads, fast
+        load_conf(vm, ctx)
+    pairs = sorted(set((vm.node, d.storage) for vm in vms for conf in (vm.cur, vm.nxt)
+                       for d in drives(conf)[0] if d.storage))
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:   # all slow work in parallel
+        f_media = [(p, ex.submit(probe.media, *p)) for p in pairs]
+        f_rt = [ex.submit(load_runtime, vm, ctx) for vm in vms]
+        f_ksm = ex.submit(host_ksm_info) if local in nodes else None
+        for f in f_rt:
+            f.result()
+        media = dict((p, f.result()) for p, f in f_media)
+        probe.ksm = (local, f_ksm.result()) if f_ksm else None
+    for vm in vms:
+        for (node, sid), m in media.items():
+            if node == vm.node:
+                vm.media[sid] = m
+    t2 = time.time()
+    sys.stderr.write("Collected in %.1fs (API %.1fs, VMs/agents/storage %.1fs)\n"
+                     % (t2 - t0, t1 - t0, t2 - t1))
+    return vms, storages, probe
+
+
+# --------------------------------------------------------------------------
+# Evaluation
+# --------------------------------------------------------------------------
+
+def cache_allowed(d, storages):
+    t = (storages.get(d.storage) or {}).get("type")
+    return CACHE_ALLOWED_BY_STORAGE_TYPE.get(t, CACHE_ALLOWED_DEFAULT)
+
+
+def ssd_applicable(d):
+    return d.bus in ("scsi", "sata", "ide")
+
+
+def iothread_applicable(d, hw):
+    return d.bus == "virtio" or (d.bus == "scsi" and hw == "virtio-scsi-single")
+
+
+def evaluate(vm, conf, storages, live_agent):
+    """Returns (cells, flags, findings) for one config view (current or next)."""
+    cells, finds = {}, []
+    ck = [None]
+
+    def add(sev, msg):
+        if ck[0] not in IGNORE:
+            finds.append((sev, msg))
+    fam, det, exempt = vm.family, vm.detected, vm.exempt
+    disks, cds = drives(conf)
+    hw = conf.get("scsihw") or "lsi"
+    win = fam == "windows"
+
+    # Guest OS / agent
+    if not agent_enabled(conf.get("agent")):
+        cells["os"] = C("agent off", BAD)
+        ck[0] = "agent"
+        add(BAD, "guest agent not enabled in VM options -> enable%s" % (
+            " (appliance: enable anyway, shown as 'appliance' if it does not answer)"
+            if vm.appliance else " + install agent in guest"))
+    elif vm.status != "running":
+        cells["os"] = C("stopped", NA)
+    elif not live_agent:
+        cells["os"] = C("on", OK)  # agent being enabled (pending)
+    elif vm.agent_state == "down" and vm.appliance:
+        cells["os"] = C("appliance", OK)
+    elif vm.agent_state == "down":
+        cells["os"] = C("no agent conn", BAD)
+        ck[0] = "agent"
+        add(BAD, "agent enabled, but no connection -> install/start the agent in the guest "
+                 "(shutdowns wait for the timeout!)")
+    elif vm.agent_state == "up" and det:
+        lbl, eol = det["label"], det.get("eol")
+        today = datetime.date.today()
+        if eol and eol < today:
+            cells["os"] = C(lbl + " EOL", BAD)
+            ck[0] = "eol"
+            add(BAD, "%s is end of life since %s - plan an OS upgrade" % (lbl, eol))
+        elif eol and (eol - today).days <= EOL_WARN_DAYS:
+            cells["os"] = C(lbl + " eol " + eol.strftime("%m/%y"), OPT)
+            ck[0] = "eol"
+            add(OPT, "%s reaches end of life on %s" % (lbl, eol))
+        else:
+            cells["os"] = C(lbl, OK)
+    elif vm.agent_state == "up":
+        cells["os"] = C("agent ok, no info", OK)
+    else:
+        cells["os"] = C("not queried", NA)
+
+    if vm.qemu_outdated:
+        cells["os"] = Cell(cells["os"].segs + [(" Q!", OPT)])
+        ck[0] = "qemu"
+        add(OPT, "runs an outdated QEMU binary (package updated since VM start) -> full "
+                 "stop/start or live migration")
+
+    # OS type
+    ot = conf.get("ostype") or "other"
+    exp = det["ostype"] if det else None
+    if exp and ot != exp:
+        cells["ostype"] = C(ot, BAD)
+        ck[0] = "ostype"
+        add(BAD, "OS type '%s' does not match %s -> '%s'" % (ot, det["label"], exp))
+    elif not det and ot == "other" and not exempt and fam != "bsd":
+        cells["ostype"] = C(ot, OPT)
+        ck[0] = "ostype"
+        add(OPT, "OS type 'other' - set win10/win11/l26 (cannot verify without agent)")
+    else:
+        cells["ostype"] = C(ot, OK if det else PLAIN)
+
+    # OS tag
+    otags = os_tags(parse_tags(conf.get("tags")))
+    txt = ",".join(otags) or "–"
+    exp_tag = det.get("tag") if det else None
+    if exp_tag and not exempt:
+        if otags == [exp_tag]:
+            cells["tag"] = C(txt, OK)
+        elif not otags:
+            cells["tag"] = C("–", OPT)
+            ck[0] = "tag"
+            add(OPT, "OS tag missing -> '%s'" % exp_tag)
+        else:
+            cells["tag"] = C(txt, BAD)
+            ck[0] = "tag"
+            add(BAD, "OS tag '%s' does not match %s -> '%s'" % (txt, det["label"], exp_tag))
+    else:
+        cells["tag"] = C(txt, PLAIN if otags else NA)
+
+    # Machine
+    base, ver, _ = parse_machine(conf.get("machine"))
+    txt = base + (" " + re.sub(r"\+pve\d+", "", ver) if ver else "")
+    if base == "i440fx":
+        cells["machine"] = C(txt, OPT)
+        ck[0] = "machine"
+        add(OPT, "machine i440fx - q35 optional (Linux: NIC name changes, Windows: new "
+                 "hardware/IP reconfig)" + ("; pin the version" if win and not ver else ""))
+    elif win and not ver:
+        cells["machine"] = C(txt, OPT)
+        ck[0] = "machine"
+        add(OPT, "Windows with unpinned machine version - pin it (--fix pins the running version)")
+    else:
+        cells["machine"] = C(txt, OK)
+
+    # Firmware
+    uefi = conf.get("bios") == "ovmf"
+    fw_txt, fw_sev = ("UEFI" if uefi else "BIOS") + ("+TPM" if "tpmstate0" in conf else ""), OK
+    if uefi and "efidisk0" not in conf:
+        fw_sev = BAD
+        ck[0] = "fw"
+        add(BAD, "UEFI without EFI disk - add efidisk0 (boot entries are not persistent)")
+    if det and det["label"] == "Windows 11":
+        if not uefi:
+            fw_sev = BAD
+            ck[0] = "fw"
+            add(BAD, "Windows 11 on SeaBIOS - needs UEFI (MBR->GPT conversion, manual)")
+        if "tpmstate0" not in conf:
+            fw_sev = BAD
+            ck[0] = "fw"
+            add(BAD, "Windows 11 without TPM state - add TPM v2.0 (manual)")
+    cells["fw"] = C(fw_txt, fw_sev)
+
+    # CPU type
+    cf, co = parse_opts(conf.get("cpu") or "")
+    ct = co.get("cputype") or cf or ""
+    default = not ct
+    ct = ct or "kvm64"
+    txt = trunc(ct.replace("x86-64-", ""), 10) + ("*" if default else "")
+    if ct in ("kvm64", "qemu64", "kvm32", "qemu32"):
+        cells["cpu"] = C(txt, BAD)
+        ck[0] = "cpu"
+        add(BAD, "CPU type %s%s lacks AES-NI/AVX etc. -> x86-64-v2-AES or newer (manual, "
+                 "pending until stop/start)" % (ct, " (default, not set)" if default else ""))
+    elif ct == "x86-64-v2":
+        cells["cpu"] = C(txt, OPT)
+        ck[0] = "cpu"
+        add(OPT, "CPU type x86-64-v2 -> x86-64-v2-AES (AES-NI for TLS/SMB/encryption)")
+    elif ct == "host" and (win or CLUSTER_NODES > 1):
+        cells["cpu"] = C(txt, OPT)
+        ck[0] = "cpu"
+        add(OPT, "CPU type host: " + "; ".join(
+            ([ "live migration only between identical CPUs"] if CLUSTER_NODES > 1 else []) +
+            (["Windows may enable VBS/nested virtualisation (slower)"] if win else [])))
+    else:
+        cells["cpu"] = C(txt, OK)
+
+    # SCSI controller
+    short_hw = {"virtio-scsi-single": "single", "virtio-scsi-pci": "pci"}.get(hw, hw)
+    if hw == "virtio-scsi-single":
+        cells["scsihw"] = C(short_hw, OK)
+    else:
+        cells["scsihw"] = C(short_hw, BAD)
+        risky = win and hw != "virtio-scsi-pci" and any(d.bus == "scsi" for d in disks)
+        ck[0] = "scsihw"
+        add(BAD, "SCSI controller %s -> virtio-scsi-single%s" % (
+            hw, " (install vioscsi driver first, change manually)" if risky else ""))
+
+    # Disks / bus
+    items = []
+    for bus in ("scsi", "virtio", "sata", "ide"):
+        on_bus = [d for d in disks if d.bus == bus]
+        if not on_bus:
+            continue
+        if WIDE or len(on_bus) == 1:
+            t = ",".join(d.key for d in on_bus)
+        else:
+            t = "%s×%d" % (bus, len(on_bus))
+        if bus in ("sata", "ide"):
+            items.append((t, BAD))
+            ck[0] = "bus"
+            add(BAD, "%s on %s -> move to SCSI%s (manual)" % (
+                ",".join(d.key for d in on_bus), bus.upper(),
+                ", install vioscsi driver first" if win else ""))
+        else:
+            items.append((t, OK))
+    unused = sorted((k for k in conf if re.match(r"^unused\d+$", k)), key=lambda k: int(k[6:]))
+    if unused:
+        items.append(("+%du" % len(unused), OPT))
+        ck[0] = "unused"
+        add(OPT, "unused (detached) disks still use space: %s -> delete or reattach" %
+            ", ".join("%s=%s" % (k, conf[k]) for k in unused))
+    cells["disks"] = joined(items, " ") if items else C("–", NA)
+
+    # Disk options: C=cache D=discard I=iothread S=ssd  -> flags (sev, signature)
+    flags = {}
+    it = [(OK if d.opts.get("cache", "none") in cache_allowed(d, storages) else BAD,
+           d.key + d.opts.get("cache", "none")) for d in disks]
+    flags["C"] = (worst(s for s, _ in it), tuple(v for _, v in it))
+    bad = ["%s (%s)" % (d.key, d.opts.get("cache")) for (s, _), d in zip(it, disks) if s == BAD]
+    if bad:
+        ck[0] = "cache"
+        add(BAD, "cache not allowed on this storage: %s -> none" % ", ".join(bad))
+
+    it = [(OK if d.opts.get("discard") == "on" else BAD, d.key + d.opts.get("discard", ""))
+          for d in disks]
+    flags["D"] = (worst(s for s, _ in it), tuple(v for _, v in it))
+    bad = [d.key for (s, _), d in zip(it, disks) if s == BAD]
+    if bad:
+        ck[0] = "discard"
+        add(BAD, "discard not enabled: " + ", ".join(bad))
+
+    app = [d for d in disks if iothread_applicable(d, hw)]
+    it = [(OK if d.opts.get("iothread") == "1" else BAD, d.key + d.opts.get("iothread", ""))
+          for d in app]
+    flags["I"] = (worst(s for s, _ in it), tuple(v for _, v in it))
+    bad = [d.key for (s, _), d in zip(it, app) if s == BAD]
+    if bad:
+        ck[0] = "iothread"
+        add(BAD, "iothread not enabled: " + ", ".join(bad))
+
+    it, miss, extra = [], [], []
+    for d in disks:
+        if not ssd_applicable(d):
+            continue
+        m, has = vm.media.get(d.storage, "unknown"), d.opts.get("ssd") == "1"
+        if m == "ssd":
+            s = OK if has else OPT
+            if not has:
+                miss.append(d.key)
+        elif m == "hdd":
+            s = OPT if has else OK
+            if has:
+                extra.append(d.key)
+        else:
+            s = NA
+        it.append((s, d.key + ("1" if has else "0")))
+    flags["S"] = (worst(s for s, _ in it), tuple(v for _, v in it))
+    if miss:
+        ck[0] = "ssd"
+        add(OPT, "SSD-backed storage, ssd=1 missing: " + ", ".join(miss))
+    if extra:
+        ck[0] = "ssd"
+        add(OPT, "HDD-backed storage, ssd=1 should be removed: " + ", ".join(extra))
+
+    # B = balloon device + driver, K = KSM allowed
+    bal = conf.get("balloon")
+    mem_m = re.search(r"\d+", conf.get("memory") or "")
+    if bal == "0":
+        flags["B"] = (OPT, "0")
+        ck[0] = "balloon"
+        add(OPT, "balloon device disabled -> enable it (memory statistics; balloon=min "
+                 "below memory only if you want ballooning)")
+    else:
+        ranged = bool(bal and mem_m and bal.isdigit() and int(bal) < int(mem_m.group()))
+        sev = OK
+        if vm.status == "running" and vm.cur.get("balloon") != "0" and vm.balloon_active is False:
+            sev = BAD if ranged else OPT
+            ck[0] = "balloon"
+            add(sev, "balloon driver not active in guest%s -> install it%s" % (
+                " (ballooning configured, cannot reclaim RAM)" if ranged else "",
+                " (virtio-win: Balloon driver + BLNSVR service)" if win else ""))
+        flags["B"] = (sev, bal or "default")
+    if conf.get("allow-ksm") == "0":
+        flags["K"] = (OPT, "0")
+        ck[0] = "ksm"
+        add(OPT, "KSM disabled for this VM (fine if intentional, e.g. isolation)")
+    else:
+        flags["K"] = (OK, "1")
+
+    # CD drives
+    items = []
+    for d in cds:
+        if d.vol in ("none", ""):
+            items.append(("empty", OK))
+        elif "cloudinit" in d.vol:
+            items.append(("ci", OK))
+        elif d.vol == "cdrom":
+            items.append(("host", OPT))
+            ck[0] = "cd"
+            add(OPT, "%s: host CD drive passed through -> set to none" % d.key)
+        else:
+            items.append(("ISO", OPT))
+            ck[0] = "cd"
+            add(OPT, "%s: ISO %s inserted -> eject" % (d.key, d.vol))
+    cells["cd"] = joined(items) if items else C("–", OK)
+
+    # NICs
+    nl = nics(conf)
+    for k, model in nl:
+        if model != "virtio":
+            ck[0] = "nic"
+            add(BAD, "%s: model %s -> virtio (manual%s)" % (
+                k, model, "; Windows sees a new adapter, re-set IP" if win else ""))
+    models = [m for _, m in nl]
+    if not models:
+        cells["nic"] = C("–", NA)
+    elif len(set(models)) == 1:
+        cells["nic"] = C(models[0] + ("×%d" % len(models) if len(models) > 1 else ""),
+                         OK if models[0] == "virtio" else BAD)
+    else:
+        cells["nic"] = joined([(m, OK if m == "virtio" else BAD) for m in models])
+
+    # Boot order
+    order = parse_boot(conf.get("boot"))
+    dkeys = {d.key for d in disks}
+    if order is None:
+        cells["boot"] = C("legacy:" + (conf.get("boot") or "default"), BAD)
+        ck[0] = "boot"
+        add(BAD, "legacy/default boot setting -> order=<boot disk>")
+    elif not order:
+        cells["boot"] = C("(none)", BAD)
+        ck[0] = "boot"
+        add(BAD, "boot order empty (disk dropped out after a bus change?)")
+    elif len(order) != 1 or order[0] not in dkeys:
+        cells["boot"] = C(";".join(order), BAD)
+        missing = [e for e in order if e not in conf]
+        ck[0] = "boot"
+        add(BAD, "boot order '%s' -> boot disk only%s" % (
+            ";".join(order), (" (missing: %s)" % ",".join(missing)) if missing else ""))
+    else:
+        cells["boot"] = C(order[0], OK)
+
+    # Startup order (info only)
+    first, so = parse_opts(conf.get("startup") or "")
+    if first and "order" not in so:
+        so["order"] = first
+    cells["startup"] = C(so["order"], PLAIN) if so.get("order") else C("–", NA)
+
+    # Start at boot (policy depends on prod / non-prod tags)
+    on = conf.get("onboot") == "1"
+    env = vm.env
+    if env == "nonprod":
+        cells["onboot"] = C("yes" if on else "no", OPT if on else OK)
+        if on:
+            ck[0] = "onboot"
+            add(OPT, "start at boot enabled on a test/dev VM -> turn off")
+    elif on:
+        cells["onboot"] = C("yes", OK)
+    elif env == "prod":
+        cells["onboot"] = C("no", BAD)
+        ck[0] = "onboot"
+        add(BAD, "start at boot disabled on a prod VM -> turn on")
+    else:
+        cells["onboot"] = C("no", OPT)
+        ck[0] = "onboot"
+        add(OPT, "start at boot disabled")
+
+    # Backup
+    excl = [d.key for d in disks if d.opts.get("backup") == "0"]
+    if not vm.backup_jobs:
+        cells["backup"] = C("✗", BAD)
+        ck[0] = "backup"
+        add(BAD, "not included in any enabled backup job")
+    elif excl:
+        cells["backup"] = C("✓-%d" % len(excl), OPT)
+        ck[0] = "backup"
+        add(OPT, "disks excluded from backup (backup=0): " + ", ".join(excl))
+    else:
+        cells["backup"] = C("✓", OK)
+
+    for k in IGNORE:            # ignored checks: shown, but neutral
+        c = CELL_OF_CHECK.get(k)
+        if c in cells:
+            cells[c] = Cell([(t, PLAIN if sv in (OK, OPT, BAD) else sv)
+                             for t, sv in cells[c].segs])
+        f = FLAG_OF_CHECK.get(k)
+        if f in flags:
+            flags[f] = (NA, flags[f][1])
+    return cells, flags, finds
+
+
+def merge_cells(cur, nxt):
+    """Show old→new in magenta where a pending change exists."""
+    out = {}
+    for k, n in nxt.items():
+        c = cur.get(k)
+        if c is None or c.plain == n.plain:
+            out[k] = n
+        elif n.sev in (OK, NA, PLAIN):
+            out[k] = C("%s→%s" % (c.plain, n.plain), PEND)
+        else:
+            out[k] = Cell([(c.plain + "→", PEND)] + n.segs)
+    return out
+
+
+OPT_LETTERS = "CDISBK"
+
+
+def opts_cell(cflags, nflags):
+    segs = []
+    for L in OPT_LETTERS:
+        _, csig = cflags[L]
+        ns, nsig = nflags[L]
+        ch = {OK: L, BAD: "✗", OPT: "~"}.get(ns, "·")
+        if csig != nsig:
+            segs.append((L if ns in (OK, NA) else ch, PEND if ns in (OK, NA) else ns))
+        else:
+            segs.append((ch, ns))
+    return Cell(segs)
+
+
+def assess(vm, storages):
+    if vm.error:
+        vm.cells = {"os": C("ERROR: " + trunc(vm.error, 50), BAD)}
+        vm.findings = [(BAD, vm.error)]
+        return
+    c_cells, c_flags, _ = evaluate(vm, vm.cur, storages, live_agent=True)
+    n_cells, n_flags, finds = evaluate(vm, vm.nxt, storages,
+                                       live_agent=agent_enabled(vm.cur.get("agent")))
+    vm.cells = merge_cells(c_cells, n_cells)
+    vm.cells["opts"] = opts_cell(c_flags, n_flags)
+    vm.findings = finds
+
+
+# --------------------------------------------------------------------------
+# Table output
+# --------------------------------------------------------------------------
+
+COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
+           ("os", "Guest OS / agent"), ("ostype", "OSType"), ("tag", "OS tag"),
+           ("machine", "Machine"), ("cpu", "CPU"), ("fw", "FW"), ("scsihw", "SCSI"),
+           ("disks", "Disks"), ("opts", "CDISBK"), ("cd", "CD"), ("nic", "NIC"), ("boot", "Boot dev"),
+           ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"),
+           ("pending", "P"), ("result", "Result")]
+GROUPS = [("windows", "Windows"), ("linux", "Linux"), ("bsd", "BSD / appliances"),
+          ("other", "Other / unknown")]
+BOOT_WIDTH = 18
+# columns dropped (in this order) when the table is wider than the terminal
+HIDE_ORDER = ["startup", "fw", "cd", "nic", "cpu", "machine"]
+
+
+def row_for(vm, args):
+    r = dict(vm.cells)
+    r["id"] = C(str(vm.vmid), NA if vm.error else "bold")
+    if WIDE:
+        r["name"] = C(vm.name, "bold")
+        r["node"] = C(vm.node, PLAIN)
+    else:
+        r["name"] = C(trunc(vm.name if args.fqdn else vm.short, args.name_width), "bold")
+        r["node"] = C(vm.node.split(".")[0], PLAIN)
+    r["state"] = C("▶", OK) if vm.status == "running" else C("■", NA)
+    b = r.get("boot")
+    if b is not None and not WIDE and len(b.plain) > BOOT_WIDTH:
+        r["boot"] = C(trunc(b.plain, BOOT_WIDTH), b.sev)
+    r["pending"] = C("⟳", PEND) if vm.pend_keys else C("", NA)
+    nbad = sum(1 for s, _ in vm.findings if s == BAD)
+    nopt = sum(1 for s, _ in vm.findings if s == OPT)
+    if nbad:
+        r["result"] = C("✗%d" % nbad + (" ~%d" % nopt if nopt else ""), BAD)
+    elif nopt:
+        r["result"] = C("~%d" % nopt, OPT)
+    else:
+        r["result"] = C("✓ OK", OK)
+    return r
+
+
+def print_details(vm, probe):
+    print(paint("%d %s" % (vm.vmid, vm.name), "bold") +
+          "  [%s, %s, %s]" % (vm.node, vm.status, vm.family))
+    if vm.error:
+        print("   " + paint("✗ " + vm.error, BAD))
+        return
+    disks, cds = drives(vm.nxt)
+    for d in disks:
+        m = vm.media.get(d.storage, "?")
+        o = d.opts
+        print("   %-7s %6s %s [%s]  cache=%s discard=%s iothread=%s ssd=%s%s" % (
+            d.key, o.get("size", "?"), d.storage or d.vol, m, o.get("cache", "none"),
+            o.get("discard", "ignore"), o.get("iothread", "0"), o.get("ssd", "0"),
+            " backup=0" if o.get("backup") == "0" else ""))
+    unused = sorted(k for k in vm.nxt if re.match(r"^unused\d+$", k))
+    for k in unused:
+        print("   %-7s %s  (not attached)" % (k, vm.nxt[k]))
+    extra = ["cpu: %s" % (vm.nxt.get("cpu") or "kvm64 (default)"),
+             "memory: %s" % (vm.nxt.get("memory") or "default"),
+             "balloon: %s" % ({"0": "off"}.get(vm.nxt.get("balloon"), vm.nxt.get("balloon") or "on"))]
+    if vm.balloon_active is not None:
+        extra.append("balloon driver: %s" % ("active" if vm.balloon_active else "NOT active"))
+    if vm.agent_version:
+        extra.append("agent %s" % vm.agent_version)
+    if vm.qemu_outdated is not None:
+        extra.append("QEMU binary: %s" % ("OUTDATED" if vm.qemu_outdated else "current"))
+    print("   " + "   ".join(extra))
+    boot = vm.nxt.get("boot") or "(default)"
+    tags = vm.nxt.get("tags") or "–"
+    print("   boot: %s   startup: %s   tags: %s" % (
+        boot, vm.nxt.get("startup") or "–", tags))
+    for s, msg in sorted(vm.findings, key=lambda f: -RANK[f[0]]):
+        print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
+    if vm.pend_keys:
+        print("   " + paint("⟳ pending: " + ", ".join(sorted(vm.pend_keys)), PEND))
+
+
+def print_report(vms, args, probe):
+    groups = []
+    for fam, title in GROUPS:
+        g = sorted((v for v in vms if v.family == fam), key=lambda v: v.name.lower())
+        if g:
+            groups.append((title, g, [row_for(v, args) for v in g]))
+    if not groups:
+        print("No VMs found.")
+        return
+
+    if args.verbose:
+        print()
+        used = sorted({(v.node, s) for v in vms for s in v.media})
+        if used:
+            print(paint("Storage media:", "bold"))
+            for node, sid in used:
+                m = probe.media(node, sid)
+                print("   %-20s %-6s %s" % ("%s@%s" % (sid, node),
+                                            paint(m, OK if m != "unknown" else OPT),
+                                            probe.notes.get((node, sid), "")))
+            print()
+        for _, g, _ in groups:
+            for v in g:
+                print_details(v, probe)
+        print()
+
+    cols = [c for c in COLUMNS if c[0] not in HIDE_ALWAYS]
+    widths = {}
+    for key, hdr in cols:
+        widths[key] = max([len(hdr)] + [len(r.get(key, C("")).plain)
+                                         for _, _, rows in groups for r in rows])
+    total = lambda: sum(widths[k] for k, _ in cols) + 2 * (len(cols) - 1)
+    hidden = []
+    if not args.wide and sys.stdout.isatty():
+        term = shutil.get_terminal_size((200, 40)).columns
+        for k in HIDE_ORDER:
+            if total() <= term:
+                break
+            if any(c == k for c, _ in cols):
+                cols = [c for c in cols if c[0] != k]
+                hidden.append(dict(COLUMNS)[k])
+    total = total()
+    print()
+    print("  ".join(paint(h.ljust(widths[k]), "bold") for k, h in cols))
+    for title, g, rows in groups:
+        label = "── %s (%d) " % (title, len(g))
+        print(paint(label + "─" * max(0, total - len(label)), "hdr"))
+        for r in rows:
+            print("  ".join(r.get(k, C("")).render(widths[k]) for k, _ in cols).rstrip())
+
+    nbad = sum(1 for v in vms if any(s == BAD for s, _ in v.findings))
+    nopt = sum(1 for v in vms if not any(s == BAD for s, _ in v.findings)
+               and any(s == OPT for s, _ in v.findings))
+    npend = sum(1 for v in vms if v.pend_keys)
+    print("─" * total)
+    print("%d VMs:  %s   %s   %s   %s" % (
+        len(vms), paint("✓ %d compliant" % (len(vms) - nbad - nopt), OK),
+        paint("~ %d optional only" % nopt, OPT), paint("✗ %d need changes" % nbad, BAD),
+        paint("⟳ %d pending reboot" % npend, PEND)))
+    print("CDISBK = disk cache / discard / iothread / ssd / balloon / KSM  (letter = ok, "
+          "✗ = must change, ~ = optional, · = n/a)")
+    print("Q! = VM runs an outdated QEMU binary   +Nu = unused disks   CPU * = not set "
+          "(default kvm64)")
+    if probe and probe.ksm and probe.ksm[1]:
+        node, k = probe.ksm
+        print("KSM on %s: %s, %.1f GiB shared (ksmtuned: %s)" % (
+            node, "running" if k["running"] else "idle", k["shared"] / 2.0 ** 30, k["ksmtuned"]))
+    print("Legend: %s  %s  %s  %s  %s%s" % (
+        paint("compliant", OK), paint("optional", OPT), paint("must change", BAD),
+        paint("old→new pending (full stop/start)", PEND), paint("n/a / unknown", NA),
+        "" if args.verbose else "     Details: -v"))
+    if hidden:
+        print(paint("Hidden (terminal too narrow): %s  -> --wide or a wider terminal"
+                    % ", ".join(hidden), OPT))
+
+
+# --------------------------------------------------------------------------
+# Target selection
+# --------------------------------------------------------------------------
+
+def resolve_targets(targets, vms):
+    ids = []
+    for t in targets:
+        tl = t.lower()
+        if t.isdigit() and any(v.vmid == int(t) for v in vms):
+            ids.append(int(t))
+            continue
+        for cand in ([v for v in vms if v.name.lower() == tl],
+                     [v for v in vms if v.short.lower() == tl],
+                     [v for v in vms if v.name.lower().startswith(tl)]):
+            if len(cand) == 1:
+                ids.append(cand[0].vmid)
+                if cand[0].name.lower() != tl:
+                    sys.stderr.write("  %s -> %d %s\n" % (t, cand[0].vmid, cand[0].name))
+                break
+            if len(cand) > 1:
+                sys.exit("'%s' is ambiguous: %s" % (
+                    t, ", ".join("%d %s" % (v.vmid, v.name) for v in cand)))
+        else:
+            sys.exit("No VM matches '%s'" % t)
+    return list(dict.fromkeys(ids))
+
+
+# --------------------------------------------------------------------------
+# Fix planning / applying
+# --------------------------------------------------------------------------
+
+WHY = {
+    "scsihw": "VirtIO SCSI single gives every disk its own controller, so iothread works "
+              "per disk (best performance)",
+    "cache": "host-side caching uses host RAM and can lose unflushed writes on a host "
+             "crash; cache=none is the recommendation for this storage",
+    "discard": "passes the guest's TRIM/UNMAP to the storage so freed space is reclaimed",
+    "iothread": "runs the disk's I/O in its own thread: lower latency, does not block "
+                "the VM's main loop",
+    "ssd_on": "the storage is SSD-backed: the guest then treats the disk as SSD "
+              "(TRIM instead of defrag, matching I/O scheduler)",
+    "ssd_off": "the storage is HDD-backed: reporting an SSD makes the guest optimise "
+               "for the wrong medium",
+    "boot": "boot disk only: no PXE/CD timeouts on boot, a missing disk is noticed "
+            "immediately",
+    "agent": "clean shutdown, consistent backups (fs-freeze) and IP display in the GUI",
+    "onboot": "the VM starts automatically after a host reboot",
+    "onboot_prod": "tagged prod: must start automatically after a host reboot",
+    "onboot_off": "tagged test/dev: should not start automatically after a host reboot "
+                  "(saves resources, faster host start)",
+    "ostype": "enables the matching guest optimisations (Windows: Hyper-V "
+              "enlightenments, machine version pinning)",
+    "tag": "the OS tag does not match the guest OS reported by the agent",
+    "tag_missing": "no OS tag set yet",
+    "machinepin": "pins the version the VM runs now, so QEMU upgrades never change the "
+                  "virtual hardware (Windows would see new devices)",
+    "cdrom": "an attached ISO keeps its storage in use and can block migration",
+}
+# categories whose change applies immediately on a running VM
+IMMEDIATE = {"onboot", "tag", "cdrom"}
+
+
+class FixItem(object):
+    def __init__(self, vm, cat, sev, change, why, op, depends=None, note=None):
+        self.vm, self.cat, self.sev, self.change, self.why = vm, cat, sev, change, why
+        self.op, self.depends, self.note = op, depends, note
+
+
+def _set_op(key, value):
+    def op(conf):
+        conf[key] = value
+    return op
+
+
+def _disk_op(key, fn):
+    def op(conf):
+        vol, o = parse_opts(conf[key])
+        fn(o)
+        conf[key] = build_opts(vol, o)
+    return op
+
+
+def plan_items(vm, storages, skip):
+    """All fixable changes for one VM as separate items (+ warnings for manual work)."""
+    conf = vm.nxt
+    items, warns = [], []
+    add = lambda *a, **kw: items.append(FixItem(vm, *a, **kw))
+    disks, cds = drives(conf)
+    hw = conf.get("scsihw") or "lsi"
+    has_scsi = any(d.bus == "scsi" for d in disks)
+
+    hw_item = None
+    if "scsihw" not in skip and hw != "virtio-scsi-single":
+        if hw == "virtio-scsi-pci" or not has_scsi or vm.family == "linux":
+            hw_item = FixItem(vm, "scsihw", BAD, "scsihw: %s → virtio-scsi-single" % hw,
+                              WHY["scsihw"], _set_op("scsihw", "virtio-scsi-single"))
+            items.append(hw_item)
+        else:
+            warns.append("scsihw %s left as is: boot disk is on SCSI with %s - install the "
+                         "vioscsi driver first, then change manually" % (hw, hw))
+    hw_after = "virtio-scsi-single" if hw_item else hw
+
+    for d in disks:
+        o = d.opts
+        c = o.get("cache", "none")
+        if "cache" not in skip and c not in cache_allowed(d, storages):
+            add("cache", BAD, "%s: cache %s → none" % (d.key, c), WHY["cache"],
+                _disk_op(d.key, lambda x: x.pop("cache", None)))
+        if "discard" not in skip and o.get("discard") != "on":
+            add("discard", BAD, "%s: discard=on" % d.key, WHY["discard"],
+                _disk_op(d.key, lambda x: x.__setitem__("discard", "on")))
+        if ("iothread" not in skip and o.get("iothread") != "1"
+                and iothread_applicable(d, hw_after)):
+            dep = hw_item if (d.bus == "scsi" and hw != "virtio-scsi-single") else None
+            add("iothread", BAD, "%s: iothread=1" % d.key, WHY["iothread"],
+                _disk_op(d.key, lambda x: x.__setitem__("iothread", "1")), depends=dep)
+        if "ssd" not in skip and ssd_applicable(d):
+            m = vm.media.get(d.storage, "unknown")
+            if m == "ssd" and o.get("ssd") != "1":
+                add("ssd", OPT, "%s: ssd=1" % d.key, WHY["ssd_on"],
+                    _disk_op(d.key, lambda x: x.__setitem__("ssd", "1")))
+            elif m == "hdd" and "ssd" in o:
+                add("ssd", OPT, "%s: remove ssd flag" % d.key, WHY["ssd_off"],
+                    _disk_op(d.key, lambda x: x.pop("ssd", None)))
+
+    if "boot" not in skip:
+        order = parse_boot(conf.get("boot"))
+        dkeys = [d.key for d in disks]
+        if not (order is not None and len(order) == 1 and order[0] in dkeys):
+            target = next((e for e in (order or []) if e in dkeys), None)
+            if not target and conf.get("bootdisk") in dkeys:
+                target = conf["bootdisk"]
+            if not target and len(dkeys) == 1:
+                target = dkeys[0]
+            if target:
+                add("boot", BAD, "boot: %s → order=%s" % (conf.get("boot") or "(default)", target),
+                    WHY["boot"], _set_op("boot", "order=" + target))
+            else:
+                warns.append("boot order left as is: boot disk not determinable, set it manually")
+
+    if "agent" not in skip and not agent_enabled(conf.get("agent")):
+        first, o = parse_opts(conf.get("agent") or "")
+        if "enabled" in o:
+            o["enabled"] = "1"
+        else:
+            first = "1"
+        add("agent", BAD, "agent: off → on", WHY["agent"], _set_op("agent", build_opts(first, o)),
+            note="install qemu-guest-agent (Linux) / virtio-win guest tools (Windows), "
+                 "otherwise shutdowns wait for the timeout")
+
+    det = vm.detected
+    if "ostype" not in skip and det and det.get("ostype") and not vm.exempt:
+        ot = conf.get("ostype") or "other"
+        if ot != det["ostype"]:
+            add("ostype", BAD, "ostype: %s → %s (%s)" % (ot, det["ostype"], det["label"]),
+                WHY["ostype"], _set_op("ostype", det["ostype"]))
+
+    if "tag" not in skip and det and det.get("tag") and not vm.exempt:
+        tags = parse_tags(conf.get("tags"))
+        otags = os_tags(tags)
+        if otags != [det["tag"]]:
+            new, placed = [], False
+            for t in tags:
+                if t in otags:
+                    if not placed:
+                        new.append(det["tag"])
+                        placed = True
+                else:
+                    new.append(t)
+            if not placed:
+                new.append(det["tag"])
+            add("tag", BAD if otags else OPT,
+                "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
+                WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
+
+    if "machinepin" not in skip and vm.family == "windows":
+        base, ver, mopts = parse_machine(conf.get("machine"))
+        if not ver and "machine" not in vm.pend_keys:
+            if vm.running_machine:
+                add("machinepin", OPT, "machine: %s (unpinned) → %s" % (base, vm.running_machine),
+                    WHY["machinepin"], _set_op("machine", build_opts(vm.running_machine, mopts)))
+            else:
+                warns.append("machine version not pinned and VM is stopped - start it once and "
+                             "re-run to pin the running version")
+
+    if "onboot" not in skip:
+        on = conf.get("onboot") == "1"
+        if vm.env == "nonprod" and on:
+            add("onboot", OPT, "onboot: yes → no", WHY["onboot_off"], _set_op("onboot", "0"))
+        elif vm.env != "nonprod" and not on:
+            add("onboot", BAD if vm.env == "prod" else OPT, "onboot: no → yes",
+                WHY["onboot_prod"] if vm.env == "prod" else WHY["onboot"],
+                _set_op("onboot", "1"))
+
+    if "cdrom" not in skip:
+        for d in cds:
+            if d.vol not in ("none", "") and "cloudinit" not in d.vol:
+                add("cdrom", OPT, "%s: eject %s" % (d.key, d.vol), WHY["cdrom"],
+                    _set_op(d.key, "none,media=cdrom"))
+
+    return items, warns
+
+
+def compute_changes(vm, items):
+    conf = dict(vm.nxt)
+    for it in items:
+        it.op(conf)
+    return dict((k, v) for k, v in conf.items() if vm.nxt.get(k) != v)
+
+
+def ask_key(prompt):
+    """Single keypress: y = yes, q = quit, anything else (Enter) = no."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    if not sys.stdin.isatty():
+        ch = (sys.stdin.readline().strip().lower() or "n")[0]
+    else:
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            ch = sys.stdin.read(1).lower()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        if ch == "\x03":
+            print()
+            raise KeyboardInterrupt
+    ans = "y" if ch == "y" else "q" if ch == "q" else "n"
+    print(paint({"y": "yes", "n": "no", "q": "quit"}[ans],
+                {"y": OK, "n": NA, "q": OPT}[ans]))
+    return ans
+
+
+def interactive_select(items):
+    needed = [i for i in items if i.sev == BAD]
+    optional = [i for i in items if i.sev != BAD]
+    total, n, accepted = len(items), 0, []
+    print()
+    print("Walking through %d change(s): %d needed, then %d optional.  "
+          "y = apply, Enter/n = skip, q = stop asking" % (total, len(needed), len(optional)))
+    for title, sev, lst in (("Needed changes", BAD, needed), ("Optional changes", OPT, optional)):
+        if not lst:
+            continue
+        print()
+        print(paint("═══ %s (%d) ═══" % (title, len(lst)), "hdr"))
+        for it in lst:
+            n += 1
+            v = it.vm
+            head = "[%d/%d] %d %s" % (n, total, v.vmid, v.name)
+            if it.depends is not None and it.depends not in accepted:
+                print()
+                print(paint(head, "bold") + "  %s  " % it.change +
+                      paint("(skipped: needs '%s')" % it.depends.change, NA))
+                continue
+            print()
+            print(paint(head, "bold") + "  [%s, %s]  " % (v.node.split(".")[0], v.status) +
+                  paint("NEEDED" if sev == BAD else "OPTIONAL", sev))
+            print("   change: " + paint(it.change, sev))
+            print("   why:    " + it.why)
+            if it.note:
+                print("   " + paint("note:   " + it.note, OPT))
+            if v.status == "running" and it.cat not in IMMEDIATE:
+                print("   " + paint("pending until the next full stop/start", PEND))
+            k = ask_key("   Apply? [y/N/q] ")
+            if k == "q":
+                print("Stopped asking - continuing with the %d accepted change(s)." % len(accepted))
+                return accepted
+            if k == "y":
+                accepted.append(it)
+    return accepted
+
+
+def confirm(prompt):
+    try:
+        ans = input(prompt)
+    except EOFError:
+        ans = ""
+    return ans.strip() == "yes"
+
+
+def wait_status(vm, want, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            st = (pvesh("get", "/nodes/%s/qemu/%d/status/current" % (vm.node, vm.vmid)) or {})
+            if st.get("status") == want:
+                return True
+        except PveshError:
+            pass
+        time.sleep(3)
+    return False
+
+
+def power_cycle(vm, timeout):
+    base = "/nodes/%s/qemu/%d" % (vm.node, vm.vmid)
+    print("  %d %s: shutdown (timeout %ss) ..." % (vm.vmid, vm.name, timeout))
+    try:
+        pvesh("create", base + "/status/shutdown", {"timeout": timeout}, timeout=timeout + 60)
+    except PveshError as e:
+        print(paint("    shutdown failed: %s - VM left running, changes stay pending" % e, BAD))
+        return False
+    if not wait_status(vm, "stopped", timeout + 30):
+        print(paint("    VM did not stop - not forced, changes stay pending", BAD))
+        return False
+    print("    stopped, starting ...")
+    try:
+        pvesh("create", base + "/status/start", timeout=180)
+    except PveshError as e:
+        print(paint("    START FAILED: %s - check the VM now!" % e, BAD))
+        return False
+    if not wait_status(vm, "running", 120):
+        print(paint("    VM not running after start - check the VM now!", BAD))
+        return False
+    print(paint("    running again", OK))
+    return True
+
+
+def _cats(value, opt):
+    cats = set(c.strip().lower() for c in (value or "").split(",") if c.strip())
+    bad = cats - set(FIX_CATEGORIES)
+    if bad:
+        sys.exit("Unknown %s value(s): %s (valid: %s)" % (
+            opt, ", ".join(sorted(bad)), ",".join(FIX_CATEGORIES)))
+    return cats
+
+
+def _warn_cat(w):
+    return ("scsihw" if w.startswith("scsihw") else "boot" if w.startswith("boot") else
+            "machinepin" if w.startswith("machine") else None)
+
+
+def choose_categories(sel, storages, skip):
+    """Menu: which fix categories, with the number of affected VMs/changes."""
+    count = dict((c, [0, 0]) for c in FIX_CATEGORIES)
+    for v in sel:
+        items, _ = plan_items(v, storages, skip)
+        seen = set()
+        for it in items:
+            count[it.cat][1] += 1
+            if it.cat not in seen:
+                count[it.cat][0] += 1
+                seen.add(it.cat)
+    avail = [c for c in FIX_CATEGORIES if count[c][1]]
+    if not avail:
+        return set()
+    print()
+    print(paint("═══ Fix categories ═══", "hdr"))
+    for n, c in enumerate(avail, 1):
+        print("  %2d) %-11s %-38s %3d VM(s), %3d change(s)" % (
+            n, c, CAT_DESC.get(c, ""), count[c][0], count[c][1]))
+    try:
+        ans = input("Select numbers or names, comma-separated (Enter aborts): ").strip()
+    except EOFError:
+        ans = ""
+    chosen = set()
+    for part in (p.strip().lower() for p in ans.split(",") if p.strip()):
+        if part.isdigit() and 1 <= int(part) <= len(avail):
+            chosen.add(avail[int(part) - 1])
+        elif part in avail:
+            chosen.add(part)
+        else:
+            sys.exit("Invalid selection: %s" % part)
+    return chosen
+
+
+def run_fix(vms, storages, args, ids):
+    skip = _cats(args.skip, "--skip") | set(FIX_OF_CHECK[k] for k in IGNORE if k in FIX_OF_CHECK)
+    sel = sorted((v for v in vms if v.vmid in ids and not v.error), key=lambda v: v.name.lower())
+
+    only = None
+    if args.only == "?":
+        only = choose_categories(sel, storages, skip)
+        if not only:
+            print("Nothing selected, nothing changed.")
+            return
+    elif args.only:
+        only = _cats(args.only, "--only")
+    if only is not None:
+        skip |= set(FIX_CATEGORIES) - only
+        print("Only: " + ", ".join(c for c in FIX_CATEGORIES if c in only))
+
+    planned = []
+    for v in sel:
+        items, warns = plan_items(v, storages, skip)
+        if only is not None:
+            warns = [w for w in warns if _warn_cat(w) in only]
+        planned.append((v, items, warns))
+
+    if args.interactive:
+        manual = [(v, w) for v, _, warns in planned for w in warns]
+        if manual:
+            print()
+            print(paint("═══ Not fixable automatically ═══", "hdr"))
+            for v, w in manual:
+                print("   %d %s: %s" % (v.vmid, v.short, paint(w, OPT)))
+        accepted = interactive_select([i for _, items, _ in planned for i in items])
+        chosen = dict((v.vmid, [i for i in accepted if i.vm is v]) for v, _, _ in planned)
+    else:
+        chosen = dict((v.vmid, items) for v, items, _ in planned)
+
+    plans, lazy = [], set()
+    for v, items, warns in planned:
+        its = chosen.get(v.vmid, [])
+        notes = [i.note for i in its if i.note]
+        plans.append((v, compute_changes(v, its), [i.change for i in its],
+                      [] if args.interactive else warns + notes))
+        if any(i.cat not in IMMEDIATE for i in its):
+            lazy.add(v.vmid)
+
+    todo = [p for p in plans if p[1]]
+    restart = [p[0] for p in plans if args.now and p[0].status == "running"
+               and (p[0].vmid in lazy or p[0].pend_keys)]
+
+    print()
+    print(paint("═══ %s ═══" % ("Selected changes" if args.interactive else "Fix plan"), "hdr"))
+    for v, changes, desc, warns in plans:
+        if not changes and not warns and v not in restart:
+            continue
+        print(paint("%d %s" % (v.vmid, v.name), "bold") + "  [%s, %s]" % (v.node, v.status))
+        if v.pend_keys:
+            print("   " + paint("⟳ already pending: " + ", ".join(sorted(v.pend_keys)), PEND))
+        for d in desc:
+            print("   + " + d)
+        for w in warns:
+            print("   " + paint("! " + w, OPT))
+        if v.vmid in lazy and v.status == "running" and not args.now:
+            print("   " + paint("→ VM is running: most changes become pending until a full "
+                                "stop/start", PEND))
+        if v in restart:
+            print("   " + paint("→ --now: VM will be SHUT DOWN and STARTED (separate "
+                                "confirmation)", "warn"))
+    if not todo and not restart:
+        print("Nothing to change for the selected VM(s).")
+        return
+    print()
+    nchg = sum(len(p[2]) for p in todo)
+    print("Summary: %d VM(s) with %d change(s)   (manual items like disk bus, NIC model, "
+          "machine type, firmware are not touched)" % (len(todo), nchg))
+
+    if not confirm("Type 'yes' to apply these changes (anything else aborts): "):
+        print("Aborted, nothing changed.")
+        return
+
+    changed_ids = []
+    for v, changes, desc, warns in todo:
+        try:
+            pvesh("set", "/nodes/%s/qemu/%d/config" % (v.node, v.vmid), changes)
+            print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))
+            changed_ids.append(v.vmid)
+        except PveshError as e:
+            print(paint("  ✗ %d %s: %s" % (v.vmid, v.name, e), BAD))
+
+    if args.now and restart:
+        really = []
+        for v in restart:
+            try:
+                p = pvesh("get", "/nodes/%s/qemu/%d/pending" % (v.node, v.vmid)) or []
+                if any("pending" in i or i.get("delete") for i in p):
+                    really.append(v)
+            except PveshError:
+                really.append(v)
+        if really:
+            print()
+            print(paint("!!! WARNING: --now will SHUT DOWN and START these running VMs "
+                        "(service downtime) !!!", "warn"))
+            for v in really:
+                print(paint("    %d %s on %s" % (v.vmid, v.name, v.node), "warn"))
+            print("    Clean shutdown via ACPI/guest agent, timeout %ss, never forced. "
+                  "If a VM does not stop, it stays running with pending changes."
+                  % args.shutdown_timeout)
+            if confirm("Type 'yes' to shut down and restart these VMs now: "):
+                for v in really:
+                    power_cycle(v, args.shutdown_timeout)
+                    changed_ids.append(v.vmid)
+            else:
+                print("Restart skipped, changes stay pending until the next full stop/start.")
+
+    if changed_ids:
+        print()
+        print(paint("═══ State after changes ═══", "hdr"))
+        vms2, st2, probe2 = gather(args, only_ids=set(changed_ids))
+        for v in vms2:
+            assess(v, st2)
+        print_report(vms2, args, probe2)
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------
+# Config file
+# --------------------------------------------------------------------------
+
+CONFIG_TEMPLATE = """\
+# /etc/qmlint.conf - host/customer specific settings for qmlint.
+# Never overwritten by updates. Everything is optional; remove the '#' to use a line.
+
+[update]
+# Check GitHub for a new signed release on every run (installs only after you confirm).
+#enabled = yes
+# Proxy for the update check (otherwise the https_proxy environment variable is used)
+#proxy = http://proxy.example.local:3128
+
+[storage]
+# Storage media for storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS, dir).
+# Used for the ssd=1 check.  <storage id> = ssd | hdd
+#san01 = ssd
+#nas-backup = hdd
+
+[tags]
+# VM tags that mean production (start at boot required) ...
+#prod = prod, production, prd, live
+# ... non-production (start at boot should be off) ...
+#nonprod = test, testing, training, dev, devel, development, staging, stage, lab, demo, sandbox, poc
+# ... and appliances (agent may be missing -> shown as "appliance" instead of an error)
+#appliance = appliance, noagent
+
+[checks]
+# Checks to ignore on this host (shown neutral, not counted, never fixed):
+#   agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
+#   iothread ssd balloon ksm cd nic boot onboot backup
+#ignore = ssd, ksm
+# Storage types on which cache=writeback is accepted besides cache=none
+#cache_writeback = rbd
+
+[tag_format]
+# OS tag naming per guest agent OS id ({major} / {minor} = version numbers)
+#debian = debian{major}
+#ubuntu = ubuntu{major}
+#rhel = rhel{major}
+
+[tag_windows]
+# OS tag naming for Windows versions
+#Server 2019 = win2k19
+#Windows 11 = win11
+
+[eol]
+# Additional / changed end-of-life dates:  <os id>:<major> = YYYY-MM-DD
+# Windows: windows:<label>, e.g. windows:Server 2016 = 2027-01-12
+#debian:12 = 2028-06-30
+
+[display]
+# Columns that are always hidden on this host:
+#   startup fw cd nic cpu machine node tag ostype
+#hide = startup
+#name_width = 24
+"""
+
+
+def _list(v):
+    return [x.strip() for x in re.split(r"[,\s]+", v or "") if x.strip()]
+
+
+def load_config(path):
+    """Apply /etc/qmlint.conf on top of the built-in defaults."""
+    if not os.path.exists(path):
+        return False
+    cp = configparser.ConfigParser(interpolation=None, delimiters=("=",),
+                                   inline_comment_prefixes=("#", ";"))
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+    except configparser.Error as e:
+        sys.exit("Config error in %s: %s" % (path, e))
+    warn = lambda m: sys.stderr.write(paint("%s: %s\n" % (path, m), OPT))
+
+    if cp.has_section("update"):
+        u = cp["update"]
+        try:
+            UPDATE_CFG["enabled"] = u.getboolean("enabled", True)
+        except ValueError:
+            warn("[update] enabled must be yes/no")
+        UPDATE_CFG["proxy"] = (u.get("proxy") or "").strip() or None
+    if cp.has_section("storage"):
+        for k, v in cp["storage"].items():
+            v = v.strip().lower()
+            if v in ("ssd", "hdd", "unknown"):
+                STORAGE_MEDIA[k] = v
+            else:
+                warn("[storage] %s: use ssd or hdd" % k)
+    if cp.has_section("tags"):
+        t = cp["tags"]
+        for key, target in (("prod", PROD_TAGS), ("nonprod", NONPROD_TAGS),
+                            ("appliance", AGENT_EXEMPT_TAGS)):
+            if key in t:
+                target.clear()
+                target.update(x.lower() for x in _list(t[key]))
+    if cp.has_section("checks"):
+        c = cp["checks"]
+        for k in _list(c.get("ignore")):
+            if k.lower() in CHECK_KEYS:
+                IGNORE.add(k.lower())
+            else:
+                warn("[checks] unknown check '%s' (valid: %s)" % (k, " ".join(CHECK_KEYS)))
+        if "cache_writeback" in c:
+            CACHE_ALLOWED_BY_STORAGE_TYPE.clear()
+            for t in _list(c["cache_writeback"]):
+                CACHE_ALLOWED_BY_STORAGE_TYPE[t] = {"none", "writeback"}
+    if cp.has_section("tag_format"):
+        for k, v in cp["tag_format"].items():
+            TAG_RULES[k.lower()] = v.strip()
+    if cp.has_section("tag_windows"):
+        for k, v in cp["tag_windows"].items():
+            WIN_TAGS[k.strip()] = v.strip()
+    if cp.has_section("eol"):
+        for k, v in cp["eol"].items():
+            fam, _, ver = k.partition(":")
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()) or not ver:
+                warn("[eol] %s = %s: use <os>:<version> = YYYY-MM-DD" % (k, v))
+                continue
+            EOL_DATES[(fam.strip().lower(), ver.strip())] = v.strip()
+    if cp.has_section("display"):
+        d = cp["display"]
+        valid = set(k for k, _ in COLUMNS)
+        for col in _list(d.get("hide")):
+            if col.lower() in valid:
+                HIDE_ALWAYS.add(col.lower())
+            else:
+                warn("[display] unknown column '%s'" % col)
+        if d.get("name_width", "").strip().isdigit():
+            UPDATE_CFG["name_width"] = int(d["name_width"])
+    return True
+
+
+# --------------------------------------------------------------------------
+# Signed self-update
+# --------------------------------------------------------------------------
+
+class UpdateError(Exception):
+    pass
+
+
+def _vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def verify_signature(data, sig):
+    """ssh-keygen -Y verify against the release keys embedded in this script."""
+    if not shutil.which("ssh-keygen"):
+        raise UpdateError("ssh-keygen not found, cannot verify the signature")
+    tmp = tempfile.mkdtemp(prefix="qmlint-verify.")
+    try:
+        allowed, sigf = os.path.join(tmp, "allowed_signers"), os.path.join(tmp, "qmlint.sig")
+        with open(allowed, "w") as f:
+            for key in RELEASE_KEYS:
+                f.write('%s namespaces="%s" %s\n' % (SIGNER, SIGN_NAMESPACE, key))
+        with open(sigf, "wb") as f:
+            f.write(sig)
+        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", SIGNER,
+                            "-n", SIGN_NAMESPACE, "-s", sigf], input=data,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout).decode("utf-8", "replace").strip()
+            raise UpdateError("signature verification FAILED: " + msg)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Updater(object):
+    def __init__(self, proxy=None):
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        self.opener = urllib.request.build_opener(*handlers)
+        self.opener.addheaders = [("User-Agent", "qmlint/" + __version__)]
+        self.latest, self.error, self._thread = None, None, None
+
+    def _fetch(self, name, timeout, limit=10 * 2 ** 20):
+        with self.opener.open(RELEASE_BASE + name, timeout=timeout) as r:
+            data = r.read(limit + 1)
+        if len(data) > limit:
+            raise UpdateError("%s is larger than expected" % name)
+        return data
+
+    def start(self):
+        def run():
+            try:
+                self.latest = self._fetch("VERSION", 3, 64).decode("ascii", "replace").strip()
+            except Exception as e:  # offline, proxy, DNS ... -> just no update check
+                self.error = str(e)
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        return self
+
+    def newer(self, wait=3.0):
+        if self._thread:
+            self._thread.join(wait)
+        v = self.latest or ""
+        if re.match(r"^\d+\.\d+\.\d+$", v) and _vtuple(v) > _vtuple(__version__):
+            return v
+        return None
+
+    def install(self, target):
+        data = self._fetch("qmlint", 60)
+        sig = self._fetch("qmlint.sig", 30, 64 * 1024)
+        m = re.search(rb'^__version__ = "(\d+\.\d+\.\d+)"', data, re.M)
+        if not m:
+            raise UpdateError("downloaded file has no version - refusing")
+        newv = m.group(1).decode()
+        verify_signature(data, sig)
+        if _vtuple(newv) <= _vtuple(__version__):
+            raise UpdateError("downloaded version %s is not newer than %s - refusing"
+                              % (newv, __version__))
+        compile(data, "qmlint", "exec")
+        d = os.path.dirname(target)
+        if not os.access(d, os.W_OK):
+            raise UpdateError("no write permission for %s" % d)
+        fd, tmp = tempfile.mkstemp(prefix=".qmlint.", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, target)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return newv
+
+
+def self_path():
+    return os.path.realpath(sys.argv[0] if os.path.exists(sys.argv[0]) else __file__)
+
+
+def offer_update(upd, args, explicit=False):
+    """Ask before installing; never installs silently."""
+    if upd is None:
+        return
+    new = upd.newer(wait=10.0 if explicit else 3.0)
+    if not new:
+        if explicit:
+            print("qmlint %s - %s" % (__version__, "up to date" if upd.latest else
+                                      "update check failed: %s" % (upd.error or "timeout")))
+        return
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and args.fix is None
+    if not (interactive or (explicit and args.yes)):
+        sys.stderr.write(paint("qmlint %s is available (installed: %s) - run 'qmlint --update'\n"
+                               % (new, __version__), OPT))
+        return
+    print()
+    if not args.yes and ask_key("qmlint %s → %s available. Update now? [y/N] "
+                                % (__version__, new)) != "y":
+        return
+    try:
+        v = upd.install(self_path())
+        print(paint("✓ Updated to qmlint %s (signature verified). Active from the next run."
+                    % v, OK))
+    except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
+        print(paint("✗ Update failed, nothing changed: %s" % e, BAD))
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def main():
+    global USE_COLOR, WIDE
+    ap = argparse.ArgumentParser(
+        prog="qmlint",
+        description="Lint and fix Proxmox VE VMs against best practices.",
+        epilog="Targets: VMID, full name, short hostname (dc1 -> dc1.domain.com) or "
+               "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES))
+    ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
+    ap.add_argument("--fix", nargs="*", metavar="VM",
+                    help="plan and apply safe fixes (all VMs, or the given ones)")
+    ap.add_argument("--now", action="store_true",
+                    help="with --fix: shut down + start running VMs so changes take effect")
+    ap.add_argument("-i", "--interactive", action="store_true",
+                    help="with --fix: ask y/N for every single change (needed first, "
+                         "then optional)")
+    ap.add_argument("--only", nargs="?", const="?", metavar="CATS",
+                    help="with --fix: only these fix categories (comma list); without a "
+                         "value: pick from a menu with affected VM counts")
+    ap.add_argument("--skip", metavar="CATS", help="comma list of fix categories to leave out")
+    ap.add_argument("--shutdown-timeout", type=int, default=300, metavar="SEC")
+    ap.add_argument("--ssd-storage", metavar="IDS", help="treat these storages as SSD-backed")
+    ap.add_argument("--hdd-storage", metavar="IDS", help="treat these storages as HDD-backed")
+    ap.add_argument("-v", "--verbose", action="store_true", help="details + findings per VM")
+    ap.add_argument("--no-agent", action="store_true", help="skip guest agent queries (faster)")
+    ap.add_argument("--fqdn", action="store_true", help="show full VM names")
+    ap.add_argument("--wide", action="store_true",
+                    help="show everything unshortened: FQDN, full boot order, all disk "
+                         "names, no columns hidden to fit the terminal")
+    ap.add_argument("--color", choices=["auto", "always", "never"], default="auto")
+    ap.add_argument("--name-width", type=int, default=24, metavar="N")
+    ap.add_argument("--workers", type=int, default=8, help="parallel pvesh calls (default 8)")
+    ap.add_argument("--config", default=CONFIG_PATH, metavar="FILE",
+                    help="config file (default %s)" % CONFIG_PATH)
+    ap.add_argument("--print-config", action="store_true",
+                    help="print a commented config template and exit")
+    ap.add_argument("--update", action="store_true",
+                    help="check for a new signed release and offer to install it")
+    ap.add_argument("--yes", action="store_true",
+                    help="with --update: install without asking (for scripted rollouts)")
+    ap.add_argument("--no-update-check", action="store_true",
+                    help="skip the background update check")
+    ap.add_argument("-V", "--version", action="version", version="qmlint " + __version__)
+    args = ap.parse_args()
+
+    if args.print_config:
+        sys.stdout.write(CONFIG_TEMPLATE)
+        return
+    USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
+                                           and os.environ.get("NO_COLOR") is None)
+    load_config(args.config)
+    if "name_width" in UPDATE_CFG and args.name_width == 24:
+        args.name_width = UPDATE_CFG["name_width"]
+
+    USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
+                                           and os.environ.get("NO_COLOR") is None)
+    WIDE = args.wide
+    if args.now and args.fix is None:
+        ap.error("--now requires --fix")
+    if args.only and args.fix is None:
+        ap.error("--only requires --fix")
+    if args.interactive and args.fix is None:
+        ap.error("--interactive requires --fix")
+    if args.update:
+        USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
+        offer_update(Updater(UPDATE_CFG["proxy"]).start(), args, explicit=True)
+        return
+    upd = None
+    if UPDATE_CFG["enabled"] and not args.no_update_check:
+        upd = Updater(UPDATE_CFG["proxy"]).start()   # runs in the background
+    if not shutil.which("pvesh"):
+        sys.exit("pvesh not found - run this on a Proxmox VE node.")
+
+    try:
+        vms, storages, probe = gather(args)
+    except PveshError as e:
+        sys.exit("pvesh failed: %s (run as root on a cluster node)" % e)
+
+    targets = list(args.targets) + list(args.fix or [])
+    ids = resolve_targets(targets, vms) if targets else [v.vmid for v in vms]
+    shown = [v for v in vms if v.vmid in ids]
+    for v in shown:
+        assess(v, storages)
+    print_report(shown, args, probe)
+
+    if args.fix is not None:
+        run_fix(shown, storages, args, set(ids))
+    offer_update(upd, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nInterrupted.")

@@ -1,0 +1,116 @@
+# qmlint
+
+Linter and fixer for Proxmox VE VMs: checks disk, controller, agent, boot and backup settings
+against best practices and fixes them safely.
+
+One colour-coded table for all VMs in the cluster, grouped by OS, with every setting that
+should be changed (red), could be changed (yellow) or is already fine (green) - plus guided,
+confirm-first fixes.
+
+> Not affiliated with or endorsed by Proxmox Server Solutions GmbH.
+
+## Install
+
+On a Proxmox VE node, as root:
+
+```bash
+curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.sh | bash
+```
+
+Or copy `setup.sh` to the host and run `bash setup.sh`. The installer downloads the latest
+release, **verifies its signature**, installs `/usr/local/sbin/qmlint`, creates
+`/etc/qmlint.conf` (only if it does not exist yet) and adds bash completion. Running it again
+updates qmlint and keeps your config.
+
+Requirements: Proxmox VE 7+ (Python 3 and OpenSSH are part of every installation).
+
+## Usage
+
+```bash
+qmlint                          # report for all VMs of the cluster
+qmlint -v                       # + details and findings per VM
+qmlint dc1 105                  # only some VMs (VMID, name, short hostname or unique prefix)
+qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
+
+qmlint --fix                    # plan all safe fixes, apply after typing 'yes'
+qmlint --fix -i                 # ask y/N per change: needed changes first, then optional ones
+qmlint --fix --only             # pick fix categories from a menu (with affected VM counts)
+qmlint --fix --only discard,tag # one category (or several) for all VMs in one go
+qmlint --fix dc1 --now          # also shut down + start the VM so pending changes apply
+```
+
+`--fix` only changes safe settings (cache, discard, iothread, ssd, boot order, guest agent
+option, start at boot, OS type, OS tag, ISO eject, SCSI controller where no driver is at
+risk, machine version pinning for Windows). Disk bus, NIC model, machine type, CPU type and
+firmware are reported but never changed automatically. On running VMs most changes become
+*pending* and apply at the next full stop/start (`--now` does that for you, with a separate
+confirmation and without ever forcing a stop).
+
+### What is checked
+
+| Column | Check |
+|---|---|
+| Guest OS / agent | agent enabled + reachable, OS detected via agent, end of life, `Q!` = VM runs an outdated QEMU binary |
+| OSType / OS tag | match the OS reported by the guest agent (tags like `debian12`, `win2k22`, `rhel9`) |
+| Machine / CPU / FW | q35, pinned version for Windows, CPU type, UEFI + EFI disk (+ TPM for Windows 11) |
+| SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
+| CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
+| CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
+| Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags), included in a backup job |
+
+## Configuration
+
+`/etc/qmlint.conf` holds everything specific to a host or customer and is never touched by
+updates. Print the commented template with `qmlint --print-config`. Examples:
+
+```ini
+[storage]
+san01 = ssd                 # media qmlint cannot detect (SAN, NFS, iSCSI)
+
+[tags]
+nonprod = test, dev, schulung
+
+[checks]
+ignore = ssd, ksm           # checks this host does not care about
+
+[update]
+proxy = http://proxy.example.local:3128
+```
+
+## Updates
+
+Every run checks in the background (3 s timeout, no delay when offline) whether a newer
+release exists and **asks before installing it**: `Update 1.2.0 → 1.3.0 available. Update now? [y/N]`.
+`qmlint --update` checks right away; `qmlint --update --yes` installs without asking (for
+scripted rollouts). Turn the check off with `enabled = no` in `[update]` or `--no-update-check`.
+
+An update is only installed if
+
+- its SSH signature is valid for the release key built into qmlint (`ssh-keygen -Y verify`,
+  namespace `qmlint`),
+- its version is higher than the installed one (no downgrades),
+- it is valid Python.
+
+The file is replaced atomically; the new version is used from the next run.
+
+## Releasing (maintainer)
+
+On the Mac, with SSH commit signing configured (e.g. 1Password) and the GitHub CLI
+(`brew install gh && gh auth login`):
+
+```bash
+./release.sh patch            # 1.4.2 -> 1.4.3
+./release.sh minor            # 1.4.2 -> 1.5.0
+./release.sh 1.0.0            # explicit version, e.g. the first release
+```
+
+The script bumps `__version__`, signs `qmlint` with the git signing key, verifies the
+signature, commits, tags, pushes and publishes a GitHub release with `qmlint`, `qmlint.sig`,
+`VERSION` and `setup.sh`. If anything fails before the commit, the version bump is reverted.
+
+If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qmlint` and
+`setup.sh` and release once while the old key is still trusted.
+
+## License
+
+MIT - see [LICENSE](LICENSE).

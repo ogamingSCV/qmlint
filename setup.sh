@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# qmlint installer for Proxmox VE hosts - installs or updates to the latest signed release.
+#
+#   curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.sh | bash
+# or copy it over and run it:
+#   scp setup.sh root@pve:/tmp/ && ssh root@pve bash /tmp/setup.sh
+#
+# Safe to run again: updates qmlint, keeps an existing /etc/qmlint.conf.
+set -euo pipefail
+
+REPO="ogamingSCV/qmlint"
+BASE="${QMLINT_RELEASE_BASE:-https://github.com/$REPO/releases/latest/download/}"
+DEST="${QMLINT_DEST:-/usr/local/sbin/qmlint}"
+CONF="${QMLINT_CONF:-/etc/qmlint.conf}"
+COMPLETION="/etc/bash_completion.d/qmlint"
+SIGNER="qmlint-release"
+NAMESPACE="qmlint"
+RELEASE_KEYS=(
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtWPCDxZH0rBT0I0RttUvN+susQKR07FhXpFDLnvTQ7"
+)
+
+if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G= Y= R= B= N=; fi
+info() { echo "${B}==>${N} $*"; }
+ok()   { echo "${G}✓${N} $*"; }
+warn() { echo "${Y}!${N} $*"; }
+die()  { echo "${R}✗ $*${N}" >&2; exit 1; }
+
+FORCE=0
+[[ "${1:-}" == "--force" ]] && FORCE=1
+
+[[ $EUID -eq 0 ]] || die "Please run as root."
+if ! command -v pvesh >/dev/null 2>&1; then
+  [[ $FORCE -eq 1 ]] || die "pvesh not found - this is not a Proxmox VE host (use --force to install anyway)."
+  warn "pvesh not found - installing anyway (--force)."
+fi
+for c in python3 ssh-keygen; do
+  command -v "$c" >/dev/null 2>&1 || die "$c is missing (apt install ${c/ssh-keygen/openssh-client})."
+done
+
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 10 -o "$2" "$BASE$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 10 -O "$2" "$BASE$1"
+  else
+    die "Neither curl nor wget found."
+  fi
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+info "Downloading the latest release of $REPO ..."
+fetch qmlint "$tmp/qmlint" || die "Download failed (no internet? set https_proxy=http://proxy:port)."
+fetch qmlint.sig "$tmp/qmlint.sig" || die "Signature download failed."
+
+info "Verifying signature ..."
+for k in "${RELEASE_KEYS[@]}"; do
+  echo "$SIGNER namespaces=\"$NAMESPACE\" $k"
+done > "$tmp/allowed_signers"
+if ! ssh-keygen -Y verify -f "$tmp/allowed_signers" -I "$SIGNER" -n "$NAMESPACE" \
+     -s "$tmp/qmlint.sig" < "$tmp/qmlint" >/dev/null 2>&1; then
+  die "Signature verification FAILED - not installing."
+fi
+python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$tmp/qmlint" \
+  || die "Downloaded file is not valid Python - not installing."
+new=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$tmp/qmlint")
+ok "Signature valid (qmlint $new)"
+
+old=""
+[[ -x "$DEST" ]] && old=$("$DEST" --version 2>/dev/null | awk '{print $2}') || true
+install -d "$(dirname "$DEST")"
+install -m 0755 "$tmp/qmlint" "$DEST.new"
+mv -f "$DEST.new" "$DEST"
+if [[ -n "$old" && "$old" != "$new" ]]; then
+  ok "Updated $DEST: $old -> $new"
+else
+  ok "Installed $DEST ($new)"
+fi
+
+if [[ -e "$CONF" ]]; then
+  ok "Keeping existing config $CONF"
+else
+  "$DEST" --print-config > "$CONF"
+  chmod 0644 "$CONF"
+  ok "Created config template $CONF (everything commented out = defaults)"
+fi
+
+if [[ -d "$(dirname "$COMPLETION")" ]]; then
+  cat > "$COMPLETION" <<'EOF'
+# bash completion for qmlint (installed by setup.sh)
+_qmlint() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  case "$prev" in
+    --only|--skip)
+      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin" -- "$cur") )
+      return ;;
+    --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
+    --config) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
+  esac
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "--fix --only --skip --now -i --interactive -v --verbose --wide --fqdn
+      --no-agent --color --config --update --yes --version --print-config --no-update-check
+      --ssd-storage --hdd-storage --shutdown-timeout --name-width --workers --help" -- "$cur") )
+    return
+  fi
+  local names
+  names=$(grep -h '^name:' /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null \
+          | sed 's/^name: *//; s/\..*//' | sort -u)
+  COMPREPLY=( $(compgen -W "$names" -- "$cur") )
+}
+complete -F _qmlint qmlint
+EOF
+  ok "Bash completion installed (new shells: 'qmlint dc<TAB>')"
+fi
+
+for legacy in /root/pve-vm-compliance.py /usr/local/bin/pve-vm-compliance.py; do
+  [[ -e "$legacy" ]] && warn "Old version found: $legacy - you can delete it."
+done
+
+echo
+echo "Run ${B}qmlint${N} (report), ${B}qmlint -v${N} (details), ${B}qmlint --fix -i${N} (guided fixes)."
+echo "Settings for this host: $CONF"
