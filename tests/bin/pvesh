@@ -82,7 +82,13 @@ def log(method, path, params):
 
 
 def main():
+    if os.environ.get("QMLINT_TEST_PVESH_DELAY"):          # simulate perl start-up cost
+        import time
+        time.sleep(float(os.environ["QMLINT_TEST_PVESH_DELAY"]))
     method, path, params = parse(sys.argv)
+    if os.environ.get("QMLINT_TEST_READLOG"):
+        with open(os.environ["QMLINT_TEST_READLOG"], "a") as f:
+            f.write("%s %s\n" % (method, path))
     with open(STATE) as f:
         state = json.load(f)
     api = state["api"]

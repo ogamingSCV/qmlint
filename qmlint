@@ -492,13 +492,50 @@ def _local_vg_pvs(vg):
             if b.strip() == vg]
 
 
+CACHE_DIR = os.environ.get("QMLINT_CACHE_DIR", "/var/cache/qmlint")
+MEDIA_CACHE_TTL = 24 * 3600
+CACHED_MEDIA_TYPES = ("zfspool", "lvm", "lvmthin", "rbd")
+
+
+def _storage_sig(cfg):
+    """Changes when the storage definition changes -> cached media is re-detected."""
+    return json.dumps(cfg, sort_keys=True, default=str)
+
+
 class MediaProbe(object):
-    def __init__(self, storages, overrides, local=None):
+    def __init__(self, storages, overrides, local=None, refresh=False):
         self.storages, self.overrides, self.local = storages, overrides, local
         self.ksm = None
+        self.stats = None
         self._disks, self._lvm, self._ceph, self._cache = {}, {}, {}, {}
         self.notes = {}
         self._locks, self._lock = {}, threading.Lock()
+        self._file = os.path.join(CACHE_DIR, "media.json")
+        self._persist, self._new = {}, {}
+        if not refresh:
+            try:
+                with open(self._file) as f:
+                    self._persist = json.load(f).get("entries", {})
+            except (OSError, ValueError, AttributeError):
+                self._persist = {}
+
+    def save_cache(self):
+        """Write newly detected media (best effort, never fails the run)."""
+        if not self._new:
+            return
+        entries = dict(self._persist)
+        entries.update(self._new)
+        now = time.time()
+        entries = dict((k, v) for k, v in entries.items()
+                       if now - v.get("ts", 0) < MEDIA_CACHE_TTL)
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".media.", dir=CACHE_DIR)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"version": 1, "entries": entries}, f, indent=1)
+            os.replace(tmp, self._file)
+        except OSError:
+            pass
 
     def _key_lock(self, key):
         with self._lock:
@@ -552,8 +589,15 @@ class MediaProbe(object):
         res, how = "unknown", ""
         cfg = self.storages.get(sid) or {}
         t = cfg.get("type")
+        ckey, sig = "%s|%s" % (node, sid), _storage_sig(cfg)
+        hit = self._persist.get(ckey)
         if sid in self.overrides:
             res, how = self.overrides[sid], "override"
+        elif (t in CACHED_MEDIA_TYPES and hit and hit.get("sig") == sig
+              and time.time() - hit.get("ts", 0) < MEDIA_CACHE_TTL):
+            self._cache[key] = hit["media"]
+            self.notes[key] = hit.get("how", "") + " (cached)"
+            return hit["media"]
         elif t in ("zfspool", "lvm", "lvmthin") and node == self.local and self._local(cfg):
             res, how = self._local(cfg)
         elif t == "zfspool":
@@ -588,6 +632,8 @@ class MediaProbe(object):
             how = "type %s: set STORAGE_MEDIA or --ssd-storage/--hdd-storage" % t
         self._cache[key] = res
         self.notes[key] = how
+        if t in CACHED_MEDIA_TYPES and sid not in self.overrides and "not readable" not in how:
+            self._new[ckey] = {"media": res, "how": how, "sig": sig, "ts": time.time()}
         return res
 
 
@@ -598,6 +644,7 @@ class MediaProbe(object):
 class VM(object):
     def __init__(self, res):
         self.vmid = int(res["vmid"])
+        self.name_from_api = bool(res.get("name"))
         self.name = res.get("name") or "VM %d" % self.vmid
         self.node = res.get("node", "?")
         self.status = res.get("status", "?")
@@ -678,6 +725,143 @@ def local_node():
         return socket.gethostname().split(".")[0]
 
 
+def _pve_text(name):
+    with open(os.path.join(PVE_DIR, name), encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def parse_section_config(text):
+    """Proxmox section config format (storage.cfg, jobs.cfg):
+    'type: id' lines, followed by indented 'key value' lines."""
+    out, cur = [], None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            m = re.match(r"^([\w-]+):\s*(\S+)\s*$", line)
+            cur = {"_type": m.group(1), "_id": m.group(2)} if m else None
+            if cur is not None:
+                out.append(cur)
+            elif line.strip():
+                raise ValueError("unexpected line: %s" % line)
+            continue
+        if cur is None:
+            continue
+        k, _, v = line.strip().partition(" ")
+        cur[k] = v.strip() if v.strip() else "1"     # bare keys are flags ('sparse')
+    return out
+
+
+def read_storages():
+    """Same shape as 'pvesh get /storage', from /etc/pve/storage.cfg."""
+    out = []
+    for sec in parse_section_config(_pve_text("storage.cfg")):
+        d = dict((k, v) for k, v in sec.items() if not k.startswith("_"))
+        d.update(storage=sec["_id"], type=sec["_type"])
+        out.append(d)
+    if not out:
+        raise ValueError("no storages in storage.cfg")
+    return out
+
+
+def read_backup_jobs():
+    """Same shape as 'pvesh get /cluster/backup', from jobs.cfg (or legacy vzdump.cron)."""
+    jobs = []
+    try:
+        for sec in parse_section_config(_pve_text("jobs.cfg")):
+            if sec["_type"] == "vzdump":
+                d = dict((k, v) for k, v in sec.items() if not k.startswith("_"))
+                d["id"] = sec["_id"]
+                jobs.append(d)
+    except FileNotFoundError:
+        pass
+    try:
+        cron = _pve_text("vzdump.cron")
+    except FileNotFoundError:
+        cron = ""
+    for n, line in enumerate(cron.splitlines()):
+        if line.lstrip().startswith("#") or " vzdump " not in line:
+            continue
+        args = line.split(" vzdump ", 1)[1].split()
+        job, ids, i = {"id": "cron-%d" % n}, [], 0
+        while i < len(args):
+            a = args[i]
+            if a.startswith("--"):
+                has_val = i + 1 < len(args) and not args[i + 1].startswith("--")
+                job[a[2:]] = args[i + 1] if has_val else "1"
+                i += 2 if has_val else 1
+            else:
+                ids.append(a)
+                i += 1
+        if ids:
+            job["vmid"] = ",".join(ids)
+        jobs.append(job)
+    return jobs
+
+
+def read_pools():
+    """vmid -> pool, from /etc/pve/user.cfg."""
+    pools = {}
+    for line in _pve_text("user.cfg").splitlines():
+        if line.startswith("pool:"):
+            parts = line.split(":")
+            if len(parts) > 3:
+                for vmid in parts[3].split(","):
+                    if vmid.strip().isdigit():
+                        pools[int(vmid)] = parts[1]
+    return pools
+
+
+def cluster_nodes():
+    try:
+        d = os.path.join(PVE_DIR, "nodes")
+        return sorted(n for n in os.listdir(d) if os.path.isdir(os.path.join(d, n)))
+    except OSError:
+        return []
+
+
+def local_vm_status(vmid):
+    """'running'/'stopped' from the QEMU pid file, None if this cannot be checked here."""
+    if not os.path.isdir("/proc/self"):
+        return None
+    try:
+        with open(os.path.join(RUN_DIR, "%d.pid" % vmid)) as f:
+            pid = int(f.read().strip())
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            argv = f.read().split(b"\0")
+        exe = os.path.basename(os.readlink("/proc/%d/exe" % pid))
+    except (OSError, ValueError):
+        return "stopped"
+    vid = str(vmid).encode()
+    if any(argv[i] == b"-id" and argv[i + 1] == vid for i in range(len(argv) - 1)) \
+            or "qemu" in exe or "kvm" in exe:
+        return "running"
+    return "stopped"
+
+
+def local_resources(local):
+    """VM list with status without pvesh - only when every VM lives on this node."""
+    if not os.path.isdir("/proc/self"):
+        return None
+    try:
+        ids = json.loads(_pve_text(".vmlist")).get("ids", {})
+    except (OSError, ValueError, AttributeError):
+        return None
+    if any(v.get("node") != local for v in ids.values()):
+        return None                               # other nodes: need the cluster API
+    try:
+        pools = read_pools()
+    except OSError:
+        pools = {}
+    res = []
+    for vmid, v in ids.items():
+        vmid = int(vmid)
+        status = local_vm_status(vmid) if v.get("type") == "qemu" else None
+        res.append({"vmid": vmid, "node": v.get("node"), "type": v.get("type"),
+                    "status": status or "unknown", "pool": pools.get(vmid)})
+    return res
+
+
 def read_conf_file(node, vmid):
     """Read current + [PENDING] config straight from pmxcfs (no pvesh process)."""
     path = os.path.join(PVE_DIR, "nodes", node, "qemu-server", "%d.conf" % vmid)
@@ -726,7 +910,7 @@ class QgaError(Exception):
     pass
 
 
-def qga_call(vmid, command, timeout=1.5):
+def qga_call(vmid, command, timeout=0.8):
     """Talk to the guest agent socket directly (local node only)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -786,7 +970,7 @@ def query_agent(vm, ctx):
             vm.agent_state = "down"
 
 
-def qmp_call(vmid, command, arguments=None, timeout=1.5):
+def qmp_call(vmid, command, arguments=None, timeout=1.0):
     """Minimal QMP client for the VM's monitor socket (local node only)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -933,18 +1117,39 @@ CLUSTER_NODES = 1
 def gather(args, only_ids=None):
     global CLUSTER_NODES
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_res = ex.submit(pvesh, "get", "/cluster/resources", {"type": "vm"})
-        f_sto = ex.submit(pvesh, "get", "/storage")
-        f_job = ex.submit(pvesh, "get", "/cluster/backup")
-        res, sto, jobs = f_res.result() or [], f_sto.result() or [], f_job.result() or []
+    local = local_node()
+    # Phase 1: VM list, storages, backup jobs - from /etc/pve where possible,
+    # pvesh only for what the files cannot answer (status of VMs on other nodes).
+    res = local_resources(local)
+    try:
+        sto = read_storages()
+    except (OSError, ValueError):
+        sto = None
+    jobs = None
+    if sto is not None:          # /etc/pve usable: a missing jobs.cfg really means "no jobs"
+        try:
+            jobs = read_backup_jobs()
+        except (OSError, ValueError, KeyError):
+            jobs = None
+    calls = {}
+    if res is None:
+        calls["res"] = ("/cluster/resources", {"type": "vm"})
+    if sto is None:
+        calls["sto"] = ("/storage", None)
+    if jobs is None:
+        calls["jobs"] = ("/cluster/backup", None)
+    if calls:
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = dict((k, ex.submit(pvesh, "get", path, params))
+                        for k, (path, params) in calls.items())
+            got = dict((k, f.result() or []) for k, f in futs.items())
+        res, sto, jobs = got.get("res", res), got.get("sto", sto), got.get("jobs", jobs)
     t1 = time.time()
-    CLUSTER_NODES = len({r.get("node") for r in res}) or 1
+    CLUSTER_NODES = len(cluster_nodes()) or len({r.get("node") for r in res}) or 1
     qemu = [r for r in res if r.get("type") == "qemu" and not r.get("template")]
     if only_ids is not None:
         qemu = [r for r in qemu if int(r["vmid"]) in only_ids]
     storages = dict((s["storage"], s) for s in sto)
-    local = local_node()
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
     nodes = sorted({r.get("node") for r in qemu})
 
@@ -953,11 +1158,15 @@ def gather(args, only_ids=None):
         for s in (opt or "").split(","):
             if s.strip():
                 overrides[s.strip()] = kind
-    probe = MediaProbe(storages, overrides, local)
+    probe = MediaProbe(storages, overrides, local, refresh=args.refresh)
 
     vms = [VM(r) for r in qemu]
     for vm in vms:                      # plain file reads, fast
         load_conf(vm, ctx)
+        if "name" in vm.cur and not vm.name_from_api:
+            vm.name = vm.cur["name"]
+    vms = [vm for vm in vms if vm.cur.get("template") != "1"]
+    qemu = vms
     pairs = sorted(set((vm.node, d.storage) for vm in vms for conf in (vm.cur, vm.nxt)
                        for d in drives(conf)[0] if d.storage))
     with ThreadPoolExecutor(max_workers=args.workers) as ex:   # all slow work in parallel
@@ -972,16 +1181,19 @@ def gather(args, only_ids=None):
         for (node, sid), m in media.items():
             if node == vm.node:
                 vm.media[sid] = m
+    probe.save_cache()
     t2 = time.time()
-    probe.stats = (len(qemu), len(nodes), t2 - t0, t1 - t0, t2 - t1, args.no_agent)
+    probe.stats = (len(qemu), len(nodes), t2 - t0, t1 - t0, t2 - t1, args.no_agent,
+                   len(calls))
     return vms, storages, probe
 
 
 def print_collected(probe):
-    n, nodes, total, api, rt, no_agent = probe.stats
-    sys.stderr.write("Collected %d VMs on %d node(s)%s in %.1fs (API %.1fs, VMs/agents/storage "
-                     "%.1fs)\n" % (n, nodes, "" if no_agent else " incl. guest agent", total,
-                                   api, rt))
+    n, nodes, total, api, rt, no_agent, ncalls = probe.stats
+    sys.stderr.write("Collected %d VMs on %d node(s)%s in %.1fs (cluster %.1fs%s, VMs/agents/"
+                     "storage %.1fs)\n" % (n, nodes, "" if no_agent else " incl. guest agent",
+                                           total, api, ", no API call" if not ncalls else "",
+                                           rt))
 
 
 # --------------------------------------------------------------------------
@@ -2227,9 +2439,12 @@ def read_key(prompt, valid, default):
 def image_storages():
     """Storages on this node that can hold VM disks, with auto-detected media."""
     local = local_node()
-    sto = pvesh("get", "/storage") or []
+    try:
+        sto = read_storages()
+    except (OSError, ValueError):
+        sto = pvesh("get", "/storage") or []
     storages = dict((x["storage"], x) for x in sto)
-    probe = MediaProbe(storages, {}, local)
+    probe = MediaProbe(storages, {}, local, refresh=True)     # always detect fresh here
     out = []
     for x in sorted(sto, key=lambda x: x["storage"]):
         content = set(str(x.get("content", "")).split(","))
@@ -2240,6 +2455,7 @@ def image_storages():
         media = probe.media(local, sid)
         out.append((sid, x.get("type", "?"), _truthy(x.get("shared", 0)), media,
                     probe.notes.get((local, sid), "")))
+    probe.save_cache()
     return out
 
 
@@ -2484,6 +2700,8 @@ def main():
     ap.add_argument("--hdd-storage", metavar="IDS", help="treat these storages as HDD-backed")
     ap.add_argument("-v", "--verbose", action="store_true", help="details + findings per VM")
     ap.add_argument("--no-agent", action="store_true", help="skip guest agent queries (faster)")
+    ap.add_argument("--refresh", action="store_true",
+                    help="re-detect storage media instead of using the 24 h cache")
     ap.add_argument("--fqdn", action="store_true", help="show full VM names")
     ap.add_argument("--wide", action="store_true",
                     help="show everything unshortened: FQDN, full boot order, all disk "

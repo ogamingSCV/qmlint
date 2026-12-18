@@ -73,6 +73,8 @@ class TestReport(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "needs /proc")
     def test_outdated_qemu_local(self):
+        if not self.c.outdated_qemu:
+            self.skipTest("cannot simulate a deleted QEMU binary on this system")
         self.assertIn("Q!", row(self.out, 106))
         self.assertIn("runs an outdated QEMU binary", details(self.out, 106))
 

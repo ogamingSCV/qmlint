@@ -243,6 +243,67 @@ API = {
         {"type": "osd", "device_class": "ssd"}]}]}},
 }
 
+# /etc/pve files that qmlint reads directly (same content as the API answers above)
+STORAGE_CFG = """\
+dir: local
+\tpath /var/lib/vz
+\tcontent iso,vztmpl,backup
+
+zfspool: local-zfs
+\tpool rpool/data
+\tsparse
+\tcontent images,rootdir
+
+zfspool: hddpool
+\tpool tank
+\tcontent images
+
+lvmthin: local-lvm
+\tthinpool data
+\tvgname pve
+\tcontent images,rootdir
+
+rbd: ceph
+\tpool vms
+\tcontent images
+\tkrbd 0
+
+lvm: san01
+\tvgname vg_san01
+\tcontent images
+\tshared 1
+
+nfs: nas
+\texport /export/vms
+\tpath /mnt/pve/nas
+\tserver 10.0.0.5
+\tcontent images,backup
+"""
+
+JOBS_CFG = """\
+vzdump: backup-daily
+\tschedule 21:00
+\tall 1
+\tenabled 1
+\texclude 108
+\tmode snapshot
+\tstorage nas
+
+vzdump: backup-off
+\tschedule sun 02:00
+\tenabled 0
+\tvmid 108
+
+realm-sync: sync-ldap
+\tschedule daily
+\trealm ldap
+"""
+
+USER_CFG = """\
+user:root@pam:1:0::::::
+pool:infra:Infrastructure:101,102::
+"""
+
 # Local disk layout for the fake zpool / pvs / lsblk on pve1
 LOCAL = {
     "zpool": {"rpool": ["/dev/nvme0n1p3"], "tank": ["/dev/sdb", "/dev/sdc"]},
@@ -271,25 +332,44 @@ def resources():
 class Cluster(object):
     """A built fixture with running fake sockets. Use as context manager."""
 
-    def __init__(self):
+    def __init__(self, single=False, files=True):
+        """single: only node pve1 (no pvesh needed at all); files: write storage.cfg etc."""
+        self.single = single
+        self.vms = dict((k, v) for k, v in VMS.items() if not single or v[0] == "pve1")
         self.dir = tempfile.mkdtemp(prefix="qmlint-test.")
         self.pve = os.path.join(self.dir, "pve")
         self.run = os.path.join(self.dir, "run")
         self.state = os.path.join(self.dir, "state.json")
         self.log = os.path.join(self.dir, "pvesh.log")
+        self.readlog = os.path.join(self.dir, "pvesh-all.log")
+        self.cache = os.path.join(self.dir, "cache")
         self._procs = []
         self._servers = []
         os.makedirs(self.run)
-        for vmid, (node, status, conf) in VMS.items():
+        for vmid, (node, status, conf) in self.vms.items():
             d = os.path.join(self.pve, "nodes", node, "qemu-server")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
                 f.write(conf)
+        os.makedirs(os.path.join(self.pve, "nodes", "pve1", "lxc"), exist_ok=True)
         os.symlink("nodes/pve1", os.path.join(self.pve, "local"))
-        state = {"api": API, "resources": resources(), "local": LOCAL}
+        vmlist = dict((str(k), {"node": v[0], "type": "qemu", "version": 1})
+                      for k, v in self.vms.items())
+        vmlist["300"] = {"node": "pve1", "type": "lxc", "version": 1}
+        self.write(".vmlist", json.dumps({"version": 1, "ids": vmlist}))
+        if files:
+            self.write("storage.cfg", STORAGE_CFG)
+            self.write("jobs.cfg", JOBS_CFG)
+            self.write("user.cfg", USER_CFG)
+        res = [r for r in resources() if r["vmid"] in self.vms or r["type"] == "lxc"]
+        state = {"api": API, "resources": res, "local": LOCAL}
         with open(self.state, "w") as f:
             json.dump(state, f)
         self._start_fakes()
+
+    def write(self, name, text):
+        with open(os.path.join(self.pve, name), "w") as f:
+            f.write(text)
 
     def _start_fakes(self):
         import fakes  # tests/fakes.py
@@ -297,13 +377,21 @@ class Cluster(object):
             self._servers.append(fakes.serve_qga(os.path.join(self.run, "%d.qga" % vmid), mode))
         for vmid, active in QMP_LOCAL.items():
             self._servers.append(fakes.serve_qmp(os.path.join(self.run, "%d.qmp" % vmid), active))
-        # pid files: current QEMU = our own python, outdated = a deleted binary copy
-        for vmid, (node, status, _) in VMS.items():
-            if node != "pve1" or status != "running":
+        # pid files: a process looking like QEMU ('-id <vmid>' in its command line);
+        # an outdated QEMU is a deleted binary copy. Stopped VMs get a stale pid file.
+        self.outdated_qemu = False          # could a deleted-binary QEMU be simulated here?
+        for vmid, (node, status, _) in self.vms.items():
+            if node != "pve1":
                 continue
-            pid = os.getpid()
-            if vmid in OUTDATED_QEMU_LOCAL and sys.platform.startswith("linux"):
-                pid = fakes.spawn_deleted_binary(self.dir)
+            pid = None
+            if status != "running":
+                pid = 999999
+            elif vmid in OUTDATED_QEMU_LOCAL and sys.platform.startswith("linux"):
+                pid = fakes.spawn_deleted_binary(self.dir, vmid)
+                self.outdated_qemu = pid is not None
+            if pid is None:
+                pid = fakes.spawn_qemu_like(vmid)
+            if pid != 999999:
                 self._procs.append(pid)
             with open(os.path.join(self.run, "%d.pid" % vmid), "w") as f:
                 f.write(str(pid))
@@ -317,6 +405,8 @@ class Cluster(object):
             "QMLINT_RUN_DIR": self.run,
             "QMLINT_TEST_STATE": self.state,
             "QMLINT_TEST_LOG": self.log,
+            "QMLINT_TEST_READLOG": self.readlog,
+            "QMLINT_CACHE_DIR": self.cache,
             "PYTHONDONTWRITEBYTECODE": "1",
             "NO_COLOR": "1",
             "COLUMNS": "400",
@@ -330,6 +420,13 @@ class Cluster(object):
             return []
         with open(self.log) as f:
             return [json.loads(l) for l in f if l.strip()]
+
+    def api_calls(self):
+        """All pvesh invocations (reads and writes) as 'method path'."""
+        if not os.path.exists(self.readlog):
+            return []
+        with open(self.readlog) as f:
+            return [l.strip() for l in f if l.strip()]
 
     def conf(self, vmid):
         node = VMS[vmid][0]

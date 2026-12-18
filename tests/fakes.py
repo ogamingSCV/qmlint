@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 
 
@@ -83,11 +84,34 @@ def serve_qmp(path, balloon_active):
     return _Server(path, handler)
 
 
-def spawn_deleted_binary(tmpdir):
-    """Start a process whose executable was deleted afterwards (= QEMU after an update)."""
-    exe = os.path.join(tmpdir, "qemu-system-x86_64")
-    shutil.copy(shutil.which("sleep"), exe)
-    os.chmod(exe, 0o755)
-    p = subprocess.Popen([exe, "3600"])
+def spawn_qemu_like(vmid):
+    """A sleeping process whose command line contains '-id <vmid>' like a QEMU process."""
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)",
+                          "kvm", "-id", str(vmid)])
+    return p.pid
+
+
+def spawn_deleted_binary(tmpdir, vmid):
+    """A QEMU-like process whose executable was deleted afterwards (= QEMU after an update).
+
+    Uses a copy of the Python interpreter (coreutils like 'sleep' may refuse to run under
+    another name). Returns the pid, or None if such a process cannot be started here.
+    """
+    import sysconfig
+    import time
+    d = os.path.join(tmpdir, "qemu-bin")
+    os.makedirs(d, exist_ok=True)
+    exe = os.path.join(d, "qemu-system-x86_64")
+    shutil.copy2(os.path.realpath(sys.executable), exe)
+    env = dict(os.environ, PYTHONHOME=sys.base_prefix)
+    libdir = sysconfig.get_config_var("LIBDIR")
+    if libdir:
+        env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"]
+                                           if env.get("LD_LIBRARY_PATH") else "")
+    p = subprocess.Popen([exe, "-c", "import time; time.sleep(3600)", "kvm", "-id", str(vmid)],
+                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)          # let it start before the binary disappears
     os.unlink(exe)
+    if p.poll() is not None:
+        return None
     return p.pid

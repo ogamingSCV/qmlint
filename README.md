@@ -7,6 +7,10 @@ One colour-coded table for all VMs in the cluster, grouped by OS, with every set
 should be changed (red), could be changed (yellow) or is already fine (green) - plus guided,
 confirm-first fixes.
 
+Fast: VM configs, storages and backup jobs are read straight from `/etc/pve`, guest agents
+and QEMU through their local sockets. On a single-node host a run needs no `pvesh` call at
+all (typically under a second); in a cluster one call fetches the status of the other nodes.
+
 > Not affiliated with or endorsed by Proxmox Server Solutions GmbH.
 
 ## Install
@@ -34,6 +38,7 @@ qmlint                          # report for all VMs of the cluster
 qmlint -v                       # + details and findings per VM
 qmlint dc1 105                  # only some VMs (VMID, name, short hostname or unique prefix)
 qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
+qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
 
 qmlint --fix                    # plan all safe fixes, apply after typing 'yes'
 qmlint --fix -i                 # ask y/N per change: needed changes first, then optional ones

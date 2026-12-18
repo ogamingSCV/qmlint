@@ -1,0 +1,123 @@
+"""Fewer pvesh calls (reading /etc/pve), storage media cache, agent timeout."""
+
+import os
+import sys
+import tempfile
+import unittest
+
+from fixture import Cluster
+from helpers import details, load_qmlint, row, run
+
+LINUX = sys.platform.startswith("linux")
+
+
+def api_reads(cluster):
+    return [c for c in cluster.api_calls() if c.startswith("get ")]
+
+
+class TestPveFiles(unittest.TestCase):
+    def setUp(self):
+        self.q = load_qmlint()
+        self.tmp = tempfile.mkdtemp()
+        self.q.PVE_DIR = self.tmp
+
+    def write(self, name, text):
+        with open(os.path.join(self.tmp, name), "w") as f:
+            f.write(text)
+
+    def test_section_config_flags_and_values(self):
+        secs = self.q.parse_section_config("zfspool: local-zfs\n\tpool rpool/data\n\tsparse\n"
+                                           "\tcontent images,rootdir\n\n# comment\ndir: x\n")
+        self.assertEqual(secs[0], {"_type": "zfspool", "_id": "local-zfs", "pool": "rpool/data",
+                                   "sparse": "1", "content": "images,rootdir"})
+        self.assertEqual(secs[1]["_id"], "x")
+        with self.assertRaises(ValueError):
+            self.q.parse_section_config("garbage line\n")
+
+    def test_backup_jobs_from_jobs_cfg_and_cron(self):
+        self.write("jobs.cfg", "vzdump: a\n\tall 1\n\texclude 108\n\nrealm-sync: s\n"
+                               "\tschedule daily\n\nvzdump: b\n\tpool infra\n\tenabled 0\n")
+        self.write("vzdump.cron", "PATH=/usr/bin\n0 1 * * 6 root vzdump 100 101 --mode snapshot "
+                                  "--quiet --storage nas\n")
+        jobs = self.q.read_backup_jobs()
+        self.assertEqual([j["id"] for j in jobs], ["a", "b", "cron-1"])
+        self.assertEqual(jobs[0]["exclude"], "108")
+        self.assertEqual(jobs[2]["vmid"], "100,101")
+        self.assertEqual(jobs[2]["quiet"], "1")
+        self.assertEqual(jobs[2]["storage"], "nas")
+
+    def test_no_job_files_means_no_jobs(self):
+        self.assertEqual(self.q.read_backup_jobs(), [])
+
+    def test_pools(self):
+        self.write("user.cfg", "user:root@pam:1:0::::::\npool:infra:Infra:101,102::\n"
+                               "pool:empty::::\n")
+        self.assertEqual(self.q.read_pools(), {101: "infra", 102: "infra"})
+
+    def test_agent_timeout_short(self):
+        import inspect
+        self.assertLessEqual(inspect.signature(self.q.qga_call).parameters["timeout"].default, 0.8)
+
+
+class TestApiCalls(unittest.TestCase):
+    def test_multi_node_only_resources_from_api(self):
+        with Cluster() as c:
+            p = run(c)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            reads = api_reads(c)
+            self.assertEqual(reads.count("get /cluster/resources"), 1)
+            self.assertNotIn("get /storage", reads)
+            self.assertNotIn("get /cluster/backup", reads)
+            self.assertFalse([r for r in reads if "/nodes/pve1/" in r], reads)   # local: no API
+
+    @unittest.skipUnless(LINUX, "needs /proc")
+    def test_single_node_without_any_api_call(self):
+        with Cluster(single=True) as c:
+            p = run(c, "-v")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(api_reads(c), [])
+            self.assertIn("no API call", p.stderr)
+            self.assertIn("Collected 7 VMs on 1 node(s)", p.stderr)
+            self.assertIn("stopped", row(p.stdout, 108))           # stale pid file
+            self.assertIn("Server 2019", row(p.stdout, 102))       # running, agent asked
+            self.assertIsNone(row(p.stdout, 900))                  # template from config
+            self.assertIn("not included in any enabled backup job", details(p.stdout, 108))
+
+    def test_falls_back_to_api_without_files(self):
+        with Cluster(files=False) as c:
+            p = run(c, "-v")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            reads = api_reads(c)
+            self.assertIn("get /storage", reads)
+            self.assertIn("get /cluster/backup", reads)
+            self.assertIn("not included in any enabled backup job", details(p.stdout, 108))
+
+
+class TestMediaCache(unittest.TestCase):
+    def test_cache_reused_refreshed_and_invalidated(self):
+        with Cluster() as c:
+            p = run(c, "-v")
+            self.assertIn("local-zfs@pve1       ssd    zpool rpool\n", p.stdout)
+            self.assertTrue(os.path.exists(os.path.join(c.cache, "media.json")))
+            p = run(c, "-v")
+            self.assertIn("zpool rpool (cached)", p.stdout)
+            self.assertIn("Ceph OSD classes (cached)", p.stdout)
+            p = run(c, "-v", "--refresh")
+            self.assertNotIn("(cached)", p.stdout)
+            # changing a storage definition invalidates only that entry
+            with open(os.path.join(c.pve, "storage.cfg")) as f:
+                text = f.read().replace("\tpool tank\n", "\tpool tank\n\tblocksize 16k\n")
+            with open(os.path.join(c.pve, "storage.cfg"), "w") as f:
+                f.write(text)
+            p = run(c, "-v")
+            self.assertIn("hddpool@pve1         hdd    zpool tank\n", p.stdout)
+            self.assertIn("zpool rpool (cached)", p.stdout)
+
+    def test_unwritable_cache_does_not_fail(self):
+        with Cluster() as c:
+            p = run(c, env={"QMLINT_CACHE_DIR": "/proc/qmlint-no-such-dir"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
