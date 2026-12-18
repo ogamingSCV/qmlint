@@ -150,3 +150,32 @@ def run_pty(cmd, env, answers, timeout=60):
     except ChildProcessError:
         pass
     return out.decode("utf-8", "replace").replace("\r", "")
+
+
+def screen(raw):
+    """What a terminal would show after 'raw' (handles CR, LF, cursor up, clear line)."""
+    lines, row, col, i = [""], 0, 0, 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\x1b":
+            m = re.match(r"\x1b\[([0-9;?]*)([A-Za-z])", raw[i:])
+            if m:
+                arg, cmd = m.groups()
+                if cmd == "A":
+                    row = max(0, row - int(arg or 1))
+                elif cmd == "K":
+                    lines[row] = "" if arg == "2" else lines[row][:col]
+                i += len(m.group(0))
+                continue
+        if ch == "\r":
+            col = 0
+        elif ch == "\n":
+            row, col = row + 1, 0
+            while len(lines) <= row:
+                lines.append("")
+        else:
+            line = lines[row].ljust(col)
+            lines[row] = line[:col] + ch + line[col + 1:]
+            col += 1
+        i += 1
+    return "\n".join(l.rstrip() for l in lines).strip("\n")

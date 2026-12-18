@@ -77,7 +77,7 @@ class TestApiCalls(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(api_reads(c), [])
             self.assertIn("no API call", p.stderr)
-            self.assertIn("Collected 7 VMs on 1 node(s)", p.stderr)
+            self.assertIn("Collected 7 VMs on 1 node in", p.stderr)
             self.assertIn("stopped", row(p.stdout, 108))           # stale pid file
             self.assertIn("Server 2019", row(p.stdout, 102))       # running, agent asked
             self.assertIsNone(row(p.stdout, 900))                  # template from config

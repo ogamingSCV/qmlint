@@ -24,7 +24,7 @@ class TestReport(unittest.TestCase):
 
     def test_runs_and_counts(self):
         self.assertEqual(self.rc, 0, self.err)
-        self.assertIn("Collected 9 VMs on 2 node(s)", self.err)
+        self.assertIn("Collected 9 VMs on 2 nodes", self.err)
         self.assertIn("── Windows (3)", self.out)
         self.assertIn("── Linux (4)", self.out)
         self.assertIn("── BSD / appliances (2)", self.out)

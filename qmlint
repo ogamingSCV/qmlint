@@ -69,7 +69,7 @@ RELEASE_BASE = os.environ.get("QMLINT_RELEASE_BASE",
 VERSION_URL = os.environ.get("QMLINT_VERSION_URL") or (
     RELEASE_BASE + "VERSION" if os.environ.get("QMLINT_RELEASE_BASE")
     else "https://raw.githubusercontent.com/%s/main/VERSION" % REPO)
-UPDATE_WAIT = 2.5          # max. seconds the update check may hold back the report
+UPDATE_HOLD = 0.7          # seconds the progress display waits for a quick update answer
 SIGN_NAMESPACE = "qmlint"
 SIGNER = "qmlint-release"
 RELEASE_KEYS = [
@@ -1114,12 +1114,14 @@ def backup_jobs_for(vm, jobs):
 CLUSTER_NODES = 1
 
 
-def gather(args, only_ids=None):
+def gather(args, only_ids=None, progress=None):
     global CLUSTER_NODES
+    P = progress or Progress()
     t0 = time.time()
     local = local_node()
     # Phase 1: VM list, storages, backup jobs - from /etc/pve where possible,
     # pvesh only for what the files cannot answer (status of VMs on other nodes).
+    P.start("config", "Cluster config", "/etc/pve")
     res = local_resources(local)
     try:
         sto = read_storages()
@@ -1138,20 +1140,29 @@ def gather(args, only_ids=None):
         calls["sto"] = ("/storage", None)
     if jobs is None:
         calls["jobs"] = ("/cluster/backup", None)
+    from_api = sto is None
     if calls:
+        P.start("status", "VM status", "%d API call%s" % (len(calls), "s" if len(calls) > 1 else ""))
         with ThreadPoolExecutor(max_workers=3) as ex:
             futs = dict((k, ex.submit(pvesh, "get", path, params))
                         for k, (path, params) in calls.items())
             got = dict((k, f.result() or []) for k, f in futs.items())
         res, sto, jobs = got.get("res", res), got.get("sto", sto), got.get("jobs", jobs)
+    P.done("config", "%s · %d storages · %d jobs" % ("API" if from_api else "/etc/pve",
+                                                    len(sto), len(jobs)))
     t1 = time.time()
     CLUSTER_NODES = len(cluster_nodes()) or len({r.get("node") for r in res}) or 1
     qemu = [r for r in res if r.get("type") == "qemu" and not r.get("template")]
     if only_ids is not None:
         qemu = [r for r in qemu if int(r["vmid"]) in only_ids]
+    if calls:
+        P.done("status", "%d API call%s · %d VMs" % (len(calls), "s" if len(calls) > 1 else "",
+                                                     len(qemu)))
+    else:
+        P.start("status", "VM status")
+        P.done("status", "local processes · %d VMs" % len(qemu))
     storages = dict((s["storage"], s) for s in sto)
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
-    nodes = sorted({r.get("node") for r in qemu})
 
     overrides = dict(STORAGE_MEDIA)
     for opt, kind in ((args.ssd_storage, "ssd"), (args.hdd_storage, "hdd")):
@@ -1160,6 +1171,7 @@ def gather(args, only_ids=None):
                 overrides[s.strip()] = kind
     probe = MediaProbe(storages, overrides, local, refresh=args.refresh)
 
+    P.start("configs", "VM configs")
     vms = [VM(r) for r in qemu]
     for vm in vms:                      # plain file reads, fast
         load_conf(vm, ctx)
@@ -1167,33 +1179,181 @@ def gather(args, only_ids=None):
             vm.name = vm.cur["name"]
     vms = [vm for vm in vms if vm.cur.get("template") != "1"]
     qemu = vms
+    P.done("configs", "%d VMs · %d with pending changes" % (
+        len(vms), sum(1 for v in vms if v.pend_keys)))
+    nodes = sorted({vm.node for vm in vms})
     pairs = sorted(set((vm.node, d.storage) for vm in vms for conf in (vm.cur, vm.nxt)
                        for d in drives(conf)[0] if d.storage))
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:   # all slow work in parallel
-        f_media = [(p, ex.submit(probe.media, *p)) for p in pairs]
-        f_rt = [ex.submit(load_runtime, vm, ctx) for vm in vms]
+
+    # Phase 2: everything slow, in parallel - one progress line per node
+    for n in nodes:
+        how = "local sockets" if n == local else "via API"
+        P.counter("node:" + n, n, sum(1 for vm in vms if vm.node == n),
+                  lambda i, t, how=how: "%d/%d VMs · %s" % (i, t, how) if i < t
+                  else "%d VMs · %s" % (t, how))
+
+    def runtime(vm):
+        try:
+            load_runtime(vm, ctx)
+        finally:
+            P.tick("node:" + vm.node)
+
+    def media(p):
+        try:
+            return probe.media(*p)
+        finally:
+            P.tick("storage")
+
+    P.counter("storage", "Storage media", len(pairs),
+              lambda i, t: "%d/%d storages" % (i, t) if i < t else "%d storages" % t)
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        f_media = [(p, ex.submit(media, p)) for p in pairs]
+        f_rt = [ex.submit(runtime, vm) for vm in vms]
         f_ksm = ex.submit(host_ksm_info) if local in nodes else None
         for f in f_rt:
             f.result()
-        media = dict((p, f.result()) for p, f in f_media)
+        found = dict((p, f.result()) for p, f in f_media)
         probe.ksm = (local, f_ksm.result()) if f_ksm else None
+    cached = sum(1 for k in pairs if probe.notes.get(k, "").endswith("(cached)"))
+    P.done("storage", "%d storages%s" % (len(pairs), " · %d cached" % cached if cached else ""))
     for vm in vms:
-        for (node, sid), m in media.items():
+        for (node, sid), m in found.items():
             if node == vm.node:
                 vm.media[sid] = m
     probe.save_cache()
     t2 = time.time()
-    probe.stats = (len(qemu), len(nodes), t2 - t0, t1 - t0, t2 - t1, args.no_agent,
-                   len(calls))
+    probe.progress = P
+    probe.stats = {"vms": len(qemu), "nodes": nodes, "total": t2 - t0, "cluster": t1 - t0,
+                   "api_calls": len(calls), "no_agent": args.no_agent,
+                   "node_secs": dict((n, P.seconds("node:" + n)) for n in nodes)}
     return vms, storages, probe
 
 
 def print_collected(probe):
-    n, nodes, total, api, rt, no_agent, ncalls = probe.stats
-    sys.stderr.write("Collected %d VMs on %d node(s)%s in %.1fs (cluster %.1fs%s, VMs/agents/"
-                     "storage %.1fs)\n" % (n, nodes, "" if no_agent else " incl. guest agent",
-                                           total, api, ", no API call" if not ncalls else "",
-                                           rt))
+    st = probe.stats
+    n = len(st["nodes"])
+    parts = ["cluster %.1fs%s" % (st["cluster"], "" if st["api_calls"] else ", no API call")]
+    parts += ["%s %.1fs" % (node, st["node_secs"][node]) for node in st["nodes"]]
+    sys.stderr.write("%s Collected %d VMs on %d node%s in %.1fs (%s)%s\n" % (
+        paint("✓", OK), st["vms"], n, "" if n == 1 else "s", st["total"], " · ".join(parts),
+        " - without guest agent" if st["no_agent"] else ""))
+
+
+# --------------------------------------------------------------------------
+# Progress display (docker-compose style, terminal only)
+# --------------------------------------------------------------------------
+
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+class Progress(object):
+    """Thread-safe list of steps; collection code reports into it, Renderer draws it."""
+
+    def __init__(self):
+        self.t0 = time.time()
+        self.steps = []                 # keys in display order
+        self.data = {}
+        self.lock = threading.Lock()
+
+    def start(self, key, label, detail=""):
+        with self.lock:
+            if key not in self.data:
+                self.steps.append(key)
+            self.data[key] = {"label": label, "detail": detail, "start": time.time(),
+                              "end": None, "n": 0, "total": 0, "fmt": None}
+
+    def counter(self, key, label, total, fmt):
+        """A step that counts to total; fmt(done, total) gives the detail text."""
+        self.start(key, label, fmt(0, total))
+        with self.lock:
+            self.data[key].update(total=total, fmt=fmt)
+        if total == 0:
+            self.done(key)
+
+    def tick(self, key):
+        with self.lock:
+            d = self.data[key]
+            d["n"] += 1
+            d["detail"] = d["fmt"](d["n"], d["total"])
+            if d["n"] >= d["total"] and d["end"] is None:
+                d["end"] = time.time()
+
+    def done(self, key, detail=None):
+        with self.lock:
+            d = self.data[key]
+            if detail is not None:
+                d["detail"] = detail
+            if d["end"] is None:
+                d["end"] = time.time()
+
+    def seconds(self, key):
+        d = self.data.get(key)
+        if not d:
+            return 0.0
+        return (d["end"] or time.time()) - d["start"]
+
+    def lines(self, frame=0):
+        """Plain text lines (symbol, text) for the current state."""
+        with self.lock:
+            out = [(None, "[+] Collecting data", time.time() - self.t0)]
+            for k in self.steps:
+                d = self.data[k]
+                sym = "✔" if d["end"] else SPIN[frame % len(SPIN)]
+                out.append((sym, " %s %-14s %-34s" % (sym, d["label"], d["detail"]),
+                            (d["end"] or time.time()) - d["start"]))
+        return out
+
+
+class Renderer(object):
+    """Redraws the progress block in place on stderr (cursor up + clear line)."""
+
+    def __init__(self, progress, stream=None):
+        self.p, self.out = progress, stream or sys.stderr
+        self.drawn, self.frame = 0, 0
+
+    def _fmt(self, sym, text, secs, width):
+        right = "%5.1fs" % secs
+        text = trunc(text, max(10, width - len(right) - 1))
+        line = text.ljust(width - len(right)) + right
+        if sym == "✔":
+            line = line.replace(sym, paint(sym, OK), 1)
+        elif sym:
+            line = line.replace(sym, paint(sym, "hdr"), 1)
+        else:
+            line = paint(line[:len(text)], "bold") + line[len(text):]
+        return line
+
+    def draw(self):
+        width = min(shutil.get_terminal_size((80, 20)).columns - 1, 78)
+        rows = [self._fmt(sym, t, secs, width) for sym, t, secs in self.p.lines(self.frame)]
+        self.frame += 1
+        buf = ["\x1b[?25l"]
+        if self.drawn:
+            buf.append("\x1b[%dA" % self.drawn)
+        buf += ["\r\x1b[2K" + r + "\n" for r in rows]
+        extra = self.drawn - len(rows)
+        if extra > 0:
+            buf += ["\r\x1b[2K\n"] * extra + ["\x1b[%dA" % extra]
+        self.out.write("".join(buf))
+        self.out.flush()
+        self.drawn = len(rows)
+
+    def clear(self):
+        if self.drawn:
+            self.out.write("\x1b[%dA" % self.drawn + "\r\x1b[2K\n" * self.drawn +
+                           "\x1b[%dA" % self.drawn)
+        self.out.write("\x1b[?25h")
+        self.out.flush()
+        self.drawn = 0
+
+    def finish(self, keep=False):
+        if keep:
+            self.draw()
+            self.drawn = 0
+            self.out.write("\x1b[?25h")
+            self.out.flush()
+        else:
+            self.clear()
 
 
 # --------------------------------------------------------------------------
@@ -2757,38 +2917,62 @@ def main():
     if just_updated:
         print(paint("✓ Now running qmlint %s" % __version__, OK))
 
-    # Update check and data collection start together. Collection is read-only and
-    # silent, so it can simply be thrown away if the user decides to update first.
+    # Update check and data collection start together. Collection is read-only, so it can
+    # simply be thrown away if the user decides to update first. The progress display is
+    # held back briefly so a quick update answer is shown before it, not in the middle.
     upd = None
     if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
         upd = Updater(UPDATE_CFG["proxy"]).start()
-    result = {}
+    result, progress = {}, Progress()
 
     def collect():
         try:
-            result["data"] = gather(args)
+            result["data"] = gather(args, progress=progress)
         except BaseException as e:
             result["error"] = e
     collector = threading.Thread(target=collect, daemon=True)
     collector.start()
-    sys.stderr.write("Collecting data ...\n")
 
-    handled = False
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    live = sys.stderr.isatty()
+    state = {"handled": upd is None}
+
+    def offer(renderer=None):
+        """Ask about the update as soon as the check has answered (once)."""
+        if state["handled"] or upd._thread.is_alive():
+            return
+        state["handled"] = True
+        new = upd.newer(wait=0)
+        if not new:
+            return
+        if not interactive:
+            state["handled"] = False                 # notice at the end instead
+            return
+        if renderer:
+            renderer.clear()
+        if ask_key("qmlint %s → %s available. Update now (restarts qmlint)? [y/N] "
+                   % (__version__, new)) == "y":
+            install_and_restart(upd)                 # only returns if the update failed
+
+    hold_until = time.time() + UPDATE_HOLD
+    while upd and upd._thread.is_alive() and collector.is_alive() and time.time() < hold_until:
+        upd._thread.join(0.05)
     if upd:
-        deadline = time.time() + UPDATE_WAIT
-        while upd._thread.is_alive() and time.time() < deadline and collector.is_alive():
-            upd._thread.join(0.05)        # never wait longer than the collection itself
-        if not upd._thread.is_alive():
-            handled = True
-            new = upd.newer(wait=0)
-            if new and sys.stdin.isatty() and sys.stdout.isatty():
-                if ask_key("qmlint %s → %s available. Update now (restarts qmlint)? [y/N] "
-                           % (__version__, new)) == "y":
-                    install_and_restart(upd)   # only returns if the update failed
-            elif new:
-                handled = False             # non-interactive: notice at the end
+        offer()
+    renderer = Renderer(progress) if live else None
+    try:
+        while collector.is_alive():
+            if upd and not state["handled"]:
+                offer(renderer)
+            if renderer:
+                renderer.draw()
+            collector.join(0.1)
+        if upd and not state["handled"]:
+            offer(renderer)
+    finally:
+        if renderer:
+            renderer.finish(keep=args.verbose)
 
-    collector.join()
     if "error" in result:
         e = result["error"]
         if isinstance(e, PveshError):
@@ -2806,7 +2990,7 @@ def main():
 
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
-    if upd and not handled:                  # check finished late or no terminal: notice only
+    if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:
             sys.stderr.write(paint("qmlint %s is available (installed: %s) - run 'qmlint "
@@ -2818,6 +3002,8 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
+        if sys.stderr.isatty():
+            sys.stderr.write("\x1b[?25h")             # cursor back on
         sys.stderr.write("\nInterrupted.\n")
         sys.stderr.flush()
         os._exit(130)   # do not wait for background pvesh calls
