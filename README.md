@@ -125,6 +125,20 @@ fails before the commit, the version bump is reverted.
 If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qmlint` and
 `setup.sh` and release once while the old key is still trusted.
 
+## Development
+
+```bash
+python3 tests/run.py            # all tests (about a minute)
+python3 tests/run.py -v fix     # only tests/test_fix*.py, verbose
+```
+
+The tests run qmlint against a simulated two-node cluster (`tests/fixture.py`): a fake
+`pvesh` that applies config changes like a real host, fake guest agent and QMP sockets, fake
+`zpool`/`pvs`/`lsblk`, plus end-to-end tests for the signed update, `setup.sh` and
+`release.sh` with a throwaway key. No dependencies besides Python 3.9+, bash, git, curl and
+OpenSSH. GitHub Actions runs them on every push (Python 3.9 / 3.11 / 3.13 = Proxmox VE 7 / 8 /
+9) together with `shellcheck`, and `release.sh` refuses to release when they fail.
+
 ## License
 
 MIT - see [LICENSE](LICENSE).

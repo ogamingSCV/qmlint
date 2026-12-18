@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ -t 1 ]]; then G=$'\e[32m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G= R= B= N=; fi
+if [[ -t 1 ]]; then G=$'\e[32m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G='' R='' B='' N=''; fi
 info() { echo "${B}==>${N} $*"; }
 ok()   { echo "${G}✓${N} $*"; }
 die()  { echo "${R}✗ $*${N}" >&2; exit 1; }
@@ -32,6 +32,11 @@ git fetch -q origin
   || die "main and origin/main differ - push or pull first."
 python3 -c 'import ast; ast.parse(open("qmlint").read())' || die "qmlint has syntax errors."
 bash -n setup.sh || die "setup.sh has syntax errors."
+if [[ -z "${QMLINT_RELEASE_SKIP_TESTS:-}" ]]; then
+  info "Running tests ..."
+  python3 tests/run.py || die "Tests failed - not releasing."
+  ok "Tests passed"
+fi
 
 # --- versions ------------------------------------------------------------------
 CUR=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' qmlint)

@@ -12,14 +12,14 @@ REPO="ogamingSCV/qmlint"
 BASE="${QMLINT_RELEASE_BASE:-https://github.com/$REPO/releases/latest/download/}"
 DEST="${QMLINT_DEST:-/usr/local/sbin/qmlint}"
 CONF="${QMLINT_CONF:-/etc/qmlint.conf}"
-COMPLETION="/etc/bash_completion.d/qmlint"
+COMPLETION="${QMLINT_COMPLETION:-/etc/bash_completion.d/qmlint}"
 SIGNER="qmlint-release"
 NAMESPACE="qmlint"
 RELEASE_KEYS=(
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtWPCDxZH0rBT0I0RttUvN+susQKR07FhXpFDLnvTQ7"
 )
 
-if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G= Y= R= B= N=; fi
+if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G='' Y='' R='' B='' N=''; fi
 info() { echo "${B}==>${N} $*"; }
 ok()   { echo "${G}✓${N} $*"; }
 warn() { echo "${Y}!${N} $*"; }
@@ -28,7 +28,9 @@ die()  { echo "${R}✗ $*${N}" >&2; exit 1; }
 FORCE=0
 [[ "${1:-}" == "--force" ]] && FORCE=1
 
-[[ $EUID -eq 0 ]] || die "Please run as root."
+if [[ $EUID -ne 0 ]] && ! [[ -w "$(dirname "$DEST")" && -w "$(dirname "$CONF")" ]]; then
+  die "Please run as root."
+fi
 if ! command -v pvesh >/dev/null 2>&1; then
   [[ $FORCE -eq 1 ]] || die "pvesh not found - this is not a Proxmox VE host (use --force to install anyway)."
   warn "pvesh not found - installing anyway (--force)."
@@ -68,7 +70,9 @@ new=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$tmp/qmlint")
 ok "Signature valid (qmlint $new)"
 
 old=""
-[[ -x "$DEST" ]] && old=$("$DEST" --version 2>/dev/null | awk '{print $2}') || true
+if [[ -x "$DEST" ]]; then
+  old=$("$DEST" --version 2>/dev/null | awk '{print $2}') || true
+fi
 install -d "$(dirname "$DEST")"
 install -m 0755 "$tmp/qmlint" "$DEST.new"
 mv -f "$DEST.new" "$DEST"
@@ -80,7 +84,8 @@ fi
 
 if [[ -e "$CONF" ]]; then
   ok "Keeping existing config $CONF"
-elif command -v pvesh >/dev/null 2>&1 && { : </dev/tty; } 2>/dev/null; then
+elif [[ -z "${QMLINT_NO_ONBOARDING:-}" ]] && command -v pvesh >/dev/null 2>&1 \
+     && { : </dev/tty; } 2>/dev/null; then
   echo
   # first install: short onboarding (storage media); reads answers from the terminal,
   # also when this script itself is piped from curl
@@ -95,7 +100,7 @@ else
   ok "Created config template $CONF - run 'qmlint --init' to declare SSD/HDD storages"
 fi
 
-if [[ -d "$(dirname "$COMPLETION")" ]]; then
+if [[ -d "$(dirname "$COMPLETION")" && -w "$(dirname "$COMPLETION")" ]]; then
   cat > "$COMPLETION" <<'EOF'
 # bash completion for qmlint (installed by setup.sh)
 _qmlint() {

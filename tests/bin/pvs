@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Fake 'pvs --noheadings -o pv_name,vg_name --separator |' for the qmlint tests."""
+import json
+import os
+
+local = json.load(open(os.environ["QMLINT_TEST_STATE"]))["local"]
+for pv, vg in local["pvs"]:
+    print("  %s|%s" % (pv, vg))

@@ -1,0 +1,152 @@
+"""Shared helpers for the qmlint tests."""
+
+import functools
+import http.server
+import importlib.machinery
+import importlib.util
+import itertools
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+QMLINT = os.path.join(ROOT, "qmlint")
+SETUP = os.path.join(ROOT, "setup.sh")
+RELEASE = os.path.join(ROOT, "release.sh")
+KEY_RE = re.compile(r"ssh-ed25519 AAAA[0-9A-Za-z+/=]+")
+_counter = itertools.count()
+
+
+def load_qmlint():
+    """Import the qmlint script as a fresh module (globals are not shared between tests)."""
+    name = "qmlint_under_test_%d" % next(_counter)
+    loader = importlib.machinery.SourceFileLoader(name, QMLINT)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def run(cluster, *args, **kw):
+    """Run qmlint against a fixture cluster. kw: input, env, timeout, update_check, exe."""
+    cmd = [sys.executable, kw.get("exe", QMLINT)]
+    if not kw.get("update_check"):
+        cmd.append("--no-update-check")
+    cmd += ["--color", "never"] + list(args)
+    return subprocess.run(cmd, input=kw.get("input", ""), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True,
+                          env=cluster.env(**kw.get("env", {})), timeout=kw.get("timeout", 90))
+
+
+def row(output, vmid):
+    """The table row of a VM (not the -v detail header, which looks similar)."""
+    found = None
+    for line in output.splitlines():
+        if line.startswith("%d " % vmid) and not re.match(r"^\d+ \S+  \[", line):
+            found = line
+    return found
+
+
+def details(output, vmid):
+    """The -v block of one VM."""
+    m = re.search(r"^%d \S+.*?(?=^\d+ \S+  \[|^\s*$|\Z)" % vmid, output, re.S | re.M)
+    return m.group(0) if m else ""
+
+
+def have(*tools):
+    return all(shutil.which(t) for t in tools)
+
+
+def keypair(directory, name="key"):
+    path = os.path.join(directory, name)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", path],
+                   check=True)
+    with open(path + ".pub") as f:
+        return path, " ".join(f.read().split()[:2])
+
+
+def with_key(src, dst, pub):
+    """Copy src to dst with every embedded release key replaced by pub."""
+    with open(src) as f:
+        text = f.read()
+    with open(dst, "w") as f:
+        f.write(KEY_RE.sub(pub, text))
+    os.chmod(dst, 0o755)
+
+
+def set_version(path, version):
+    with open(path) as f:
+        text = f.read()
+    with open(path, "w") as f:
+        f.write(re.sub(r'^__version__ = ".*"', '__version__ = "%s"' % version, text, flags=re.M))
+
+
+def sign(keyfile, path, namespace="qmlint"):
+    if os.path.exists(path + ".sig"):
+        os.unlink(path + ".sig")
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", keyfile, "-n", namespace, path],
+                   check=True, stderr=subprocess.DEVNULL)
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    delay = 0.0
+
+    def do_GET(self):
+        if self.delay and self.path.endswith("VERSION"):
+            time.sleep(self.delay)
+        return super().do_GET()
+
+    def log_message(self, *a):
+        pass
+
+
+def http_server(directory, delay=0.0):
+    handler = functools.partial(type("H", (Quiet,), {"delay": delay}), directory=directory)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d/" % srv.server_address[1]
+
+
+def run_pty(cmd, env, answers, timeout=60):
+    """Run cmd in a pseudo terminal; answers = [(text to wait for, keys to send), ...]."""
+    import pty
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(cmd[0], cmd, env)
+    out, todo, end = b"", list(answers), time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            out += data
+        if todo and todo[0][0].encode() in out:
+            time.sleep(0.5)        # let the program switch the terminal to raw mode first
+            os.write(fd, todo.pop(0)[1].encode())
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            try:
+                while True:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    out += data
+            except OSError:
+                pass
+            break
+    else:
+        os.kill(pid, 9)
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    return out.decode("utf-8", "replace").replace("\r", "")

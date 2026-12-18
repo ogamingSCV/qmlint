@@ -1739,6 +1739,9 @@ def plan_items(vm, storages, skip):
             if vm.running_machine:
                 add("machinepin", OPT, "machine: %s (unpinned) → %s" % (base, vm.running_machine),
                     WHY["machinepin"], _set_op("machine", build_opts(vm.running_machine, mopts)))
+            elif vm.status == "running":
+                warns.append("machine version not pinned and the running version is unknown - "
+                             "pin it manually")
             else:
                 warns.append("machine version not pinned and VM is stopped - start it once and "
                              "re-run to pin the running version")

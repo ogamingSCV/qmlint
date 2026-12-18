@@ -1,0 +1,354 @@
+"""Simulated 2-node Proxmox VE cluster for the qmlint tests.
+
+build(tmpdir) writes:
+  pve/                 fake /etc/pve (VM configs incl. [PENDING], 'local' symlink -> pve1)
+  run/                 fake /var/run/qemu-server (pid files, agent + QMP sockets)
+  state.json           API answers for the fake pvesh, plus VM status
+and returns the environment variables qmlint needs to run against it.
+
+Node pve1 is the local node (configs from files, agent/QMP via sockets),
+pve2 is a remote node (agent and status via the fake pvesh).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, "bin")
+
+# --------------------------------------------------------------------------
+# VMs: node, status, config text ([PENDING] allowed)
+# --------------------------------------------------------------------------
+VMS = {
+    # Windows, almost everything wrong, agent off
+    101: ("pve1", "running", """\
+agent: 0
+boot: order=ide2;sata0;net0
+cores: 2
+ide2: local:iso/virtio-win-0.1.266.iso,media=cdrom,size=700M
+memory: 4096
+name: dc1.example.com
+net0: e1000=BC:24:11:00:01:01,bridge=vmbr0
+onboot: 0
+ostype: win10
+sata0: local-zfs:vm-101-disk-0,cache=writeback,size=60G
+scsihw: lsi
+tags: prod;win2k19
+"""),
+    # Windows Server 2019 via agent; wrong tag, pci controller, ballooning without driver
+    102: ("pve1", "running", """\
+agent: 1
+balloon: 4096
+bios: ovmf
+boot: order=scsi0
+cpu: x86-64-v2-AES
+efidisk0: local-zfs:vm-102-disk-1,size=1M
+machine: pc-q35-9.0+pve0
+memory: 8192
+name: dc10.example.com
+net0: virtio=BC:24:11:00:01:02,bridge=vmbr0
+onboot: 1
+ostype: win10
+scsi0: local-zfs:vm-102-disk-0,size=80G
+scsihw: virtio-scsi-pci
+tags: prod;win2k22;dc
+"""),
+    # Debian 12 via agent; pending changes, wrong tag, ssd flag on HDD storage
+    103: ("pve1", "running", """\
+agent: 1
+boot: order=scsi0;net0
+cpu: x86-64-v2-AES
+ide2: none,media=cdrom
+machine: q35
+memory: 2048
+name: web01.example.com
+net0: virtio=BC:24:11:00:01:03,bridge=vmbr0
+onboot: 1
+ostype: l26
+scsi0: local-zfs:vm-103-disk-0,cache=writeback,discard=on,iothread=1,ssd=1,size=32G
+scsi1: hddpool:vm-103-disk-1,discard=on,iothread=1,ssd=1,backup=0,size=100G
+scsihw: virtio-scsi-single
+tags: web;debian11
+
+[PENDING]
+boot: order=scsi0
+scsi0: local-zfs:vm-103-disk-0,discard=on,iothread=1,ssd=1,size=32G
+"""),
+    # Appliance: agent enabled but not answering, ISO inserted, balloon off
+    104: ("pve1", "running", """\
+agent: 1
+balloon: 0
+boot: order=scsi0
+cpu: x86-64-v3
+ide2: local:iso/openbsd79.iso,media=cdrom
+machine: q35
+memory: 1024
+name: securemail.example.com
+net0: virtio=BC:24:11:00:01:04,bridge=vmbr0
+onboot: 1
+ostype: l26
+scsi0: local-lvm:vm-104-disk-0,discard=on,iothread=1,size=20G
+scsihw: virtio-scsi-single
+tags: appliance;openbsd;mail
+"""),
+    # Agent answers, but without OS info (BSD)
+    105: ("pve1", "running", """\
+agent: 1
+boot: order=scsi0
+cpu: x86-64-v2-AES
+machine: q35
+memory: 1024
+name: bsdbox.example.com
+net0: virtio=BC:24:11:00:01:05,bridge=vmbr0
+onboot: 1
+ostype: other
+scsi0: local-zfs:vm-105-disk-0,discard=on,iothread=1,ssd=1,size=10G
+scsihw: virtio-scsi-single
+tags: freebsd14
+"""),
+    # Debian 12, runs an outdated QEMU binary, unused disk, snapshot section
+    106: ("pve1", "running", """\
+agent: 1
+boot: order=scsi0
+cpu: x86-64-v2-AES
+machine: q35
+memory: 2048
+name: app01.example.com
+net0: virtio=BC:24:11:00:01:06,bridge=vmbr0
+onboot: 1
+ostype: l26
+scsi0: local-zfs:vm-106-disk-0,discard=on,iothread=1,ssd=1,size=16G
+scsihw: virtio-scsi-single
+tags: debian12
+unused0: local-zfs:vm-106-disk-9
+
+[before-upgrade]
+scsi0: local-zfs:vm-106-disk-0,size=8G
+snaptime: 1700000000
+"""),
+    # Windows 11 on remote node, fully compliant
+    107: ("pve2", "running", """\
+agent: 1
+bios: ovmf
+boot: order=scsi0
+cpu: x86-64-v2-AES
+efidisk0: ceph:vm-107-disk-1,size=1M
+machine: pc-q35-11.0+pve2
+memory: 8192
+name: ws11.example.com
+net0: virtio=BC:24:11:00:01:07,bridge=vmbr0
+onboot: 1
+ostype: win11
+scsi0: ceph:vm-107-disk-0,cache=writeback,discard=on,iothread=1,ssd=1,size=100G
+scsihw: virtio-scsi-single
+tags: win11
+tpmstate0: ceph:vm-107-disk-2,size=4M,version=v2.0
+"""),
+    # Stopped test VM: onboot on (non-prod), cpu host, KSM off, not in a backup job
+    108: ("pve1", "stopped", """\
+agent: 1
+allow-ksm: 0
+boot: order=scsi0
+cpu: host
+machine: q35
+memory: 2048
+name: testbox.example.com
+net0: virtio=BC:24:11:00:01:08,bridge=vmbr0
+onboot: 1
+ostype: l26
+scsi0: local-zfs:vm-108-disk-0,discard=on,iothread=1,ssd=1,size=8G
+scsihw: virtio-scsi-single
+startup: order=5,up=30
+tags: test
+"""),
+    # Debian 10 (EOL) on remote node, legacy boot, outdated QEMU
+    201: ("pve2", "running", """\
+agent: 1
+boot: cdn
+bootdisk: virtio0
+memory: 1024
+name: legacy.example.com
+net0: virtio=BC:24:11:00:02:01,bridge=vmbr0
+onboot: 1
+ostype: l26
+tags: debian10
+virtio0: local-zfs:vm-201-disk-0,size=20G
+"""),
+    # Template: must be ignored
+    900: ("pve1", "stopped", """\
+name: tpl-debian
+template: 1
+scsi0: local-zfs:base-900-disk-0,size=8G
+"""),
+}
+
+# Guest agent behaviour per local VM: osinfo dict, "nobsd" (no osinfo), "dead"
+AGENTS_LOCAL = {
+    102: {"id": "mswindows", "name": "Microsoft Windows", "pretty-name": "Windows Server 2019 Standard",
+          "kernel-release": "17763", "variant-id": "server"},
+    103: {"id": "debian", "name": "Debian GNU/Linux", "pretty-name": "Debian GNU/Linux 12 (bookworm)",
+          "version-id": "12", "kernel-release": "6.1.0-28-amd64"},
+    104: "dead",
+    105: "nobsd",
+    106: {"id": "debian", "name": "Debian GNU/Linux", "version-id": "12",
+          "kernel-release": "6.1.0-28-amd64"},
+}
+# QMP balloon driver state per local VM (True = driver reports stats)
+QMP_LOCAL = {101: True, 102: False, 103: True, 105: True, 106: True}
+OUTDATED_QEMU_LOCAL = {106}
+
+API = {
+    "/storage": [
+        {"storage": "local", "type": "dir", "content": "iso,vztmpl,backup"},
+        {"storage": "local-zfs", "type": "zfspool", "pool": "rpool/data", "content": "images,rootdir"},
+        {"storage": "hddpool", "type": "zfspool", "pool": "tank", "content": "images"},
+        {"storage": "local-lvm", "type": "lvmthin", "vgname": "pve", "thinpool": "data",
+         "content": "images,rootdir"},
+        {"storage": "ceph", "type": "rbd", "pool": "vms", "content": "images", "shared": 1},
+        {"storage": "san01", "type": "lvm", "vgname": "vg_san01", "content": "images", "shared": 1},
+        {"storage": "nas", "type": "nfs", "content": "images,backup", "shared": 1},
+    ],
+    "/cluster/backup": [
+        {"id": "backup-daily", "all": 1, "exclude": "108", "enabled": 1},
+        {"id": "backup-off", "vmid": "108", "enabled": 0},
+    ],
+    "/nodes/pve1/qemu/101/status/current": {"status": "running",
+                                            "running-machine": "pc-i440fx-9.2+pve1"},
+    # remote node pve2
+    "/nodes/pve2/qemu/107/agent/get-osinfo": {"result": {
+        "id": "mswindows", "name": "Microsoft Windows", "pretty-name": "Windows 10 Pro",
+        "kernel-release": "26100", "variant-id": "client"}},
+    "/nodes/pve2/qemu/201/agent/get-osinfo": {"result": {
+        "id": "debian", "name": "Debian GNU/Linux", "version-id": "10",
+        "kernel-release": "4.19.0-27-amd64"}},
+    "/nodes/pve2/qemu/107/status/current": {
+        "status": "running", "running-machine": "pc-q35-11.0+pve2", "running-qemu": "11.0.0",
+        "ballooninfo": {"actual": 8589934592, "free_mem": 1000, "total_mem": 2000}},
+    "/nodes/pve2/qemu/201/status/current": {
+        "status": "running", "running-machine": "pc-i440fx-9.2+pve1", "running-qemu": "9.2.0",
+        "ballooninfo": {"actual": 1073741824}},
+    "/nodes/pve2/apt/versions": [{"Package": "pve-qemu-kvm", "Version": "11.0.0-3"}],
+    "/nodes/pve2/disks/list": [
+        {"devpath": "/dev/nvme0n1", "type": "nvme", "serial": "S5GXNX0T123456",
+         "by_id_link": "/dev/disk/by-id/nvme-Samsung_SSD_980_S5GXNX0T123456"}],
+    "/nodes/pve2/disks/zfs/rpool": {"name": "rpool", "children": [
+        {"name": "nvme-Samsung_SSD_980_S5GXNX0T123456-part3", "leaf": 1}]},
+    "/nodes/pve1/ceph/osd": {"root": {"children": [{"type": "host", "children": [
+        {"type": "osd", "device_class": "ssd"}, {"type": "osd", "device_class": "nvme"}]}]}},
+    "/nodes/pve2/ceph/osd": {"root": {"children": [{"type": "host", "children": [
+        {"type": "osd", "device_class": "ssd"}]}]}},
+}
+
+# Local disk layout for the fake zpool / pvs / lsblk on pve1
+LOCAL = {
+    "zpool": {"rpool": ["/dev/nvme0n1p3"], "tank": ["/dev/sdb", "/dev/sdc"]},
+    "zpool_logs": {"tank": ["/dev/nvme0n1p4"]},
+    "pvs": [["/dev/sda3", "pve"]],
+    "lsblk": {"/dev/nvme0n1p3": [["0", "part"], ["0", "disk"]],
+              "/dev/nvme0n1p4": [["0", "part"], ["0", "disk"]],
+              "/dev/sda3": [["1", "part"], ["1", "disk"]],
+              "/dev/sdb": [["1", "disk"]], "/dev/sdc": [["1", "disk"]]},
+}
+
+
+def resources():
+    out = []
+    for vmid, (node, status, conf) in VMS.items():
+        name = next((l.split(":", 1)[1].strip() for l in conf.splitlines()
+                     if l.startswith("name:")), "VM %d" % vmid)
+        r = {"type": "qemu", "vmid": vmid, "node": node, "status": status, "name": name}
+        if "template: 1" in conf:
+            r["template"] = 1
+        out.append(r)
+    out.append({"type": "lxc", "vmid": 300, "node": "pve1", "status": "running", "name": "ct1"})
+    return out
+
+
+class Cluster(object):
+    """A built fixture with running fake sockets. Use as context manager."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="qmlint-test.")
+        self.pve = os.path.join(self.dir, "pve")
+        self.run = os.path.join(self.dir, "run")
+        self.state = os.path.join(self.dir, "state.json")
+        self.log = os.path.join(self.dir, "pvesh.log")
+        self._procs = []
+        self._servers = []
+        os.makedirs(self.run)
+        for vmid, (node, status, conf) in VMS.items():
+            d = os.path.join(self.pve, "nodes", node, "qemu-server")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
+                f.write(conf)
+        os.symlink("nodes/pve1", os.path.join(self.pve, "local"))
+        state = {"api": API, "resources": resources(), "local": LOCAL}
+        with open(self.state, "w") as f:
+            json.dump(state, f)
+        self._start_fakes()
+
+    def _start_fakes(self):
+        import fakes  # tests/fakes.py
+        for vmid, mode in AGENTS_LOCAL.items():
+            self._servers.append(fakes.serve_qga(os.path.join(self.run, "%d.qga" % vmid), mode))
+        for vmid, active in QMP_LOCAL.items():
+            self._servers.append(fakes.serve_qmp(os.path.join(self.run, "%d.qmp" % vmid), active))
+        # pid files: current QEMU = our own python, outdated = a deleted binary copy
+        for vmid, (node, status, _) in VMS.items():
+            if node != "pve1" or status != "running":
+                continue
+            pid = os.getpid()
+            if vmid in OUTDATED_QEMU_LOCAL and sys.platform.startswith("linux"):
+                pid = fakes.spawn_deleted_binary(self.dir)
+                self._procs.append(pid)
+            with open(os.path.join(self.run, "%d.pid" % vmid), "w") as f:
+                f.write(str(pid))
+
+    def env(self, **extra):
+        env = dict(os.environ)
+        env.update({
+            "PATH": BIN + os.pathsep + env.get("PATH", ""),
+            "QMLINT_PVE_DIR": self.pve,
+            "QMLINT_TEST_CONF_DIR": self.pve,      # where the fake pvesh finds the configs
+            "QMLINT_RUN_DIR": self.run,
+            "QMLINT_TEST_STATE": self.state,
+            "QMLINT_TEST_LOG": self.log,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "NO_COLOR": "1",
+            "COLUMNS": "400",
+        })
+        env.pop("QMLINT_JUST_UPDATED", None)
+        env.update(extra)
+        return env
+
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+    def conf(self, vmid):
+        node = VMS[vmid][0]
+        with open(os.path.join(self.pve, "nodes", node, "qemu-server", "%d.conf" % vmid)) as f:
+            return f.read()
+
+    def close(self):
+        for s in self._servers:
+            s.close()
+        for pid in self._procs:
+            try:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
