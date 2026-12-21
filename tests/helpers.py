@@ -120,9 +120,10 @@ def run_pty(cmd, env, answers, timeout=60):
     if pid == 0:
         os.execvpe(cmd[0], cmd, env)
     out, todo, end = b"", list(answers), time.time() + timeout
+    poller = select.poll()                 # poll: no FD_SETSIZE limit like select()
+    poller.register(fd, select.POLLIN)
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.2)
-        if r:
+        if poller.poll(200):
             try:
                 data = os.read(fd, 65536)
             except OSError:
@@ -149,6 +150,7 @@ def run_pty(cmd, env, answers, timeout=60):
         os.waitpid(pid, 0)
     except ChildProcessError:
         pass
+    os.close(fd)
     return out.decode("utf-8", "replace").replace("\r", "")
 
 

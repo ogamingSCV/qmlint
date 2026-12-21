@@ -159,6 +159,15 @@ def main():
         running = any(str(r["vmid"]) == vmid and r["status"] == "running"
                       for r in state["resources"])
         cdrom = lambda k, v: "media=cdrom" in v
+        for k in [x for x in params.pop("delete", "").split(",") if x]:
+            if running and k not in HOTPLUG:
+                pend = secs.setdefault("PENDING", {})
+                pend["delete"] = ",".join([d for d in pend.get("delete", "").split(",") if d] + [k])
+                if "PENDING" not in order:
+                    order.insert(1, "PENDING")
+            else:
+                secs[None].pop(k, None)
+                (secs.get("PENDING") or {}).pop(k, None)
         for k, v in params.items():
             if running and k not in HOTPLUG and not cdrom(k, v):
                 secs.setdefault("PENDING", {})[k] = v

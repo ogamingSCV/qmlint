@@ -48,6 +48,7 @@ class UpdateCase(unittest.TestCase):
 
     def tearDown(self):
         self.srv.shutdown()
+        self.srv.server_close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def release(self, version, advertised=None, key=None, namespace="qmlint", tamper=False):
@@ -131,6 +132,7 @@ class TestUpdateDuringRun(UpdateCase):
 
     def test_slow_server_does_not_delay(self):
         self.srv.shutdown()
+        self.srv.server_close()
         self.srv, self.url = http_server(self.rel, delay=8)
         self.release("9.9.0")
         start = time.time()

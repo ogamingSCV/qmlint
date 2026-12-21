@@ -89,6 +89,7 @@ class TestPromptOrder(unittest.TestCase):
                            [("[y/N]", "n")])
         finally:
             srv.shutdown()
+            srv.server_close()
 
     def test_fast_check_prompts_before_progress(self):
         raw = self.run_with_server(0)

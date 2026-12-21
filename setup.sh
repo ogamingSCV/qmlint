@@ -129,7 +129,7 @@ _qmlint() {
   local names
   names=$(grep -h -e '^name:' -e '^hostname:' /etc/pve/nodes/*/qemu-server/*.conf \
           /etc/pve/nodes/*/lxc/*.conf 2>/dev/null | sed 's/^[a-z]*: *//; s/\..*//' | sort -u)
-  [[ $COMP_CWORD -eq 1 ]] && names="show explain accept unaccept accepted $names"
+  [[ $COMP_CWORD -eq 1 ]] && names="show explain accept unaccept accepted log undo $names"
   COMPREPLY=( $(compgen -W "$names" -- "$cur") )
 }
 complete -F _qmlint qmlint

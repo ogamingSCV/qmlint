@@ -4224,15 +4224,35 @@ def run_fix(vms, storages, args, ids):
         if had_restart and not restart:
             print("--now: no restart needed for this selection.")
 
+    rec = ChangeLog("fix")
+    changed_ids = apply_changes([(v, changes, {}) for v, changes, its, warns in todo], rec)
+    finish_changes(args, rec, restart, changed_ids)
+
+
+def apply_changes(work, rec):
+    """work: [(guest, {key: new value}, {key: True} to delete)]. Backs up, writes, logs."""
     changed_ids = []
-    for v, changes, its, warns in todo:
+    for v, changes, deletes in work:
+        rec.backup(v)
+        params = dict(changes)
+        if deletes:
+            params["delete"] = ",".join(sorted(deletes))
         try:
-            pvesh("set", api_base(v) + "/config", changes)
+            pvesh("set", api_base(v) + "/config", params)
             print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))
             changed_ids.append(v.vmid)
+            rec.record(v, [(k, v.nxt.get(k), val) for k, val in sorted(changes.items())] +
+                       [(k, v.nxt.get(k), None) for k in sorted(deletes)])
         except PveshError as e:
             print(paint("  ✗ %d %s: %s" % (v.vmid, v.name, e), BAD))
+    rec.save()
+    if rec.lines:
+        print(paint("  Logged as run %s - revert with: qmlint undo %s" % (rec.run, rec.run), NA))
+    return changed_ids
 
+
+def finish_changes(args, rec, restart, changed_ids):
+    """--now restarts (separate 'yes') and the state after the changes."""
     if args.now and restart:
         really = []
         for v in restart:
@@ -4256,8 +4276,10 @@ def run_fix(vms, storages, args, ids):
                   "changes." % args.shutdown_timeout)
             if confirm("Type 'yes' to shut down and restart these guests now: "):
                 for v in really:
-                    power_cycle(v, args.shutdown_timeout)
+                    if power_cycle(v, args.shutdown_timeout):
+                        rec.event(v, "(restart)", "--now")
                     changed_ids.append(v.vmid)
+                rec.save()
             else:
                 print("Restart skipped, changes stay pending until the next stop/start.")
 
@@ -4272,6 +4294,265 @@ def run_fix(vms, storages, args, ids):
         for c in cts2:
             assess_ct(c, st2)
         print_report(vms2, args, probe2, cts2)
+
+
+# --------------------------------------------------------------------------
+# Change log, config backups, undo
+# --------------------------------------------------------------------------
+
+FIX_CFG = {"backup_days": 90, "log_lines": 5000}
+RUN_RE = re.compile(r"^\d{8}-\d{6}(-\d+)?$")
+UNSET = "(unset)"
+
+
+def qmlint_dir(local_fallback):
+    """/etc/pve/qmlint (cluster-wide) or a local directory on hosts without /etc/pve."""
+    if os.path.isdir(os.path.join(PVE_DIR, "nodes")):
+        return os.path.join(PVE_DIR, "qmlint")
+    return local_fallback
+
+
+def changes_log_path():
+    return os.path.join(qmlint_dir(os.environ.get("QMLINT_STATE_DIR", "/var/lib/qmlint")),
+                        "changes.log")
+
+
+def backup_dir():
+    return os.path.join(qmlint_dir(os.environ.get("QMLINT_STATE_DIR", "/var/lib/qmlint")),
+                        "backup")
+
+
+def _fmt_val(v):
+    return UNSET if v is None else str(v).replace("\t", " ").replace("\n", " ")
+
+
+class ChangeLog(object):
+    """One --fix / undo run: config backups before writing, one log line per change."""
+
+    def __init__(self, kind, note=""):
+        base = time.strftime("%Y%m%d-%H%M%S")
+        taken = set(e["run"] for e in read_changes())
+        try:
+            taken |= set(os.listdir(backup_dir()))
+        except OSError:
+            pass
+        self.run, n = base, 1
+        while self.run in taken:                # two runs within the same second
+            n += 1
+            self.run = "%s-%d" % (base, n)
+        self.kind, self.note = kind, note
+        self.user, self.node = _who(), local_node()
+        self.lines, self._saved, self._backed = [], 0, set()
+
+    def backup(self, g):
+        if g.vmid in self._backed:
+            return
+        self._backed.add(g.vmid)
+        src = os.path.join(PVE_DIR, "nodes", g.node, CONF_DIRS[g.kind], "%d.conf" % g.vmid)
+        try:
+            with open(src, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = "# read via API (no config file)\n" + "".join(
+                "%s: %s\n" % kv for kv in sorted(g.cur.items()))
+        d = os.path.join(backup_dir(), self.run)
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "%d.conf" % g.vmid), "w", encoding="utf-8") as f:
+                f.write("# qmlint backup before %s run %s: %s %d %s on %s\n%s" % (
+                    self.kind, self.run, g.kind, g.vmid, g.name, g.node, text))
+        except OSError as e:
+            print(paint("  ! backup of %d failed: %s" % (g.vmid, e), OPT))
+
+    def _line(self, g, key, old, new):
+        self.lines.append("\t".join([
+            time.strftime("%Y-%m-%d %H:%M:%S"), "run=" + self.run, self.kind, self.node,
+            self.user, str(g.vmid), g.name, g.kind, key, _fmt_val(old), _fmt_val(new),
+            self.note]))
+
+    def record(self, g, changes):
+        for key, old, new in changes:
+            self._line(g, key, old, new)
+
+    def event(self, g, what, detail):
+        self._line(g, what, "", detail)
+
+    def save(self):
+        """Append the new lines (keeping the newest log_lines), drop old backups."""
+        new = self.lines[self._saved:]
+        if not new:
+            return
+        path = changes_log_path()
+        try:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    old = f.read().splitlines()
+            except OSError:
+                old = []
+            keep = (old + new)[-max(1, int(FIX_CFG["log_lines"])):]
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.write("\n".join(keep) + "\n")
+            os.replace(path + ".tmp", path)
+            self._saved = len(self.lines)
+        except OSError as e:
+            print(paint("  ! could not write the change log %s: %s" % (path, e), OPT))
+        prune_backups()
+
+
+def prune_backups():
+    limit = time.time() - float(FIX_CFG["backup_days"]) * 86400
+    base = backup_dir()
+    try:
+        runs = os.listdir(base)
+    except OSError:
+        return
+    for r in runs:
+        if not RUN_RE.match(r):
+            continue
+        try:
+            ts = time.mktime(time.strptime(r[:15], "%Y%m%d-%H%M%S"))
+        except ValueError:
+            continue
+        if ts < limit:
+            shutil.rmtree(os.path.join(base, r), ignore_errors=True)
+
+
+def read_changes():
+    """Log entries, oldest first: dicts with run, kind, node, user, vmid, name, gkind, key,
+    old, new, note, time."""
+    try:
+        with open(changes_log_path(), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for l in lines:
+        p = l.split("\t")
+        if len(p) < 11 or not p[1].startswith("run="):
+            continue
+        out.append({"time": p[0], "run": p[1][4:], "kind": p[2], "node": p[3], "user": p[4],
+                    "vmid": int(p[5]) if p[5].isdigit() else 0, "name": p[6], "gkind": p[7],
+                    "key": p[8], "old": p[9], "new": p[10], "note": p[11] if len(p) > 11 else ""})
+    return out
+
+
+def _entry_matches(e, target):
+    t = target.lower()
+    return t == str(e["vmid"]) or t == e["name"].lower() or t == e["name"].split(".")[0].lower()
+
+
+def run_log(targets):
+    entries = read_changes()
+    if targets:
+        entries = [e for e in entries if any(_entry_matches(e, t) for t in targets)]
+    if not entries:
+        print("No changes logged%s (%s)." % (" for " + ", ".join(targets) if targets else "",
+                                            changes_log_path()))
+        return 0
+    runs = []
+    for e in entries:
+        if not runs or runs[-1][0] != e["run"]:
+            runs.append((e["run"], []))
+        runs[-1][1].append(e)
+    for run, es in runs:
+        e0 = es[0]
+        print(paint("Run %s" % run, "bold") + "  %s  %s on %s  (%s%s)" % (
+            e0["time"], e0["user"], e0["node"], e0["kind"],
+            ", " + e0["note"] if e0["note"] else ""))
+        for e in es:
+            if e["key"].startswith("("):
+                print("   %-5d %-16s %s %s" % (e["vmid"], trunc(e["name"].split(".")[0], 16),
+                                               e["key"], e["new"]))
+            else:
+                print("   %-5d %-16s %-10s %s → %s" % (
+                    e["vmid"], trunc(e["name"].split(".")[0], 16), e["key"], e["old"], e["new"]))
+    return 0
+
+
+def list_runs():
+    entries = read_changes()
+    if not entries:
+        print("No changes logged yet (%s)." % changes_log_path())
+        return 0
+    runs = {}
+    for e in entries:
+        r = runs.setdefault(e["run"], {"e": e, "guests": set(), "n": 0})
+        r["guests"].add(e["vmid"])
+        r["n"] += 0 if e["key"].startswith("(") else 1
+    print(paint("Last runs", "bold") + "  (qmlint undo <run> | <guest> [<key>]; qmlint log for "
+                                       "details)")
+    for run in sorted(runs, reverse=True)[:15]:
+        r = runs[run]
+        e = r["e"]
+        print("  %s  %s  %-14s %-5s %3d guest(s), %3d change(s)%s" % (
+            run, e["time"][:16], trunc(e["user"], 14), e["kind"], len(r["guests"]), r["n"],
+            "  (" + e["note"] + ")" if e["note"] else ""))
+    return 0
+
+
+def undo_selection(targets):
+    """Which logged changes to revert: [(entry)] (newest value per guest+key), plus the
+    guest ids to collect. targets: [run] | [guest] | [guest, key]."""
+    entries = [e for e in read_changes() if not e["key"].startswith("(")]
+    if RUN_RE.match(targets[0]):
+        sel = [e for e in entries if e["run"] == targets[0]]
+        if not sel:
+            sys.exit("Run %s not found in the change log." % targets[0])
+        return sel, "run %s" % targets[0]
+    mine = [e for e in entries if _entry_matches(e, targets[0])]
+    if len(targets) > 1:
+        mine = [e for e in mine if e["key"] == targets[1]]
+    if not mine:
+        sys.exit("No logged change for %s." % " ".join(targets))
+    if len(targets) > 1:
+        return [mine[-1]], "last change of %s on %s" % (targets[1], mine[-1]["name"])
+    last = mine[-1]["run"]
+    return [e for e in mine if e["run"] == last], "run %s for %s" % (last, mine[-1]["name"])
+
+
+def run_undo(sel, what, guests, args):
+    by_id = dict((g.vmid, g) for g in guests)
+    print()
+    print(paint("═══ Undo plan: %s ═══" % what, "hdr"))
+    work, nchg, restart = [], 0, []
+    for vmid in sorted(set(e["vmid"] for e in sel), key=lambda i: [e["vmid"] for e in sel]
+                       .index(i)):
+        g = by_id.get(vmid)
+        es = [e for e in sel if e["vmid"] == vmid]
+        if g is None:
+            print(paint("%d %s: guest not found - skipped" % (vmid, es[0]["name"]), OPT))
+            continue
+        print(paint("%d %s" % (g.vmid, g.name), "bold") + "  [%s, %s]" % (g.node, g.status))
+        sets, dels = {}, set()
+        for e in es:
+            now = g.nxt.get(e["key"])
+            if _fmt_val(now) != e["new"]:
+                print("   " + paint("! %s: changed since (now %s, qmlint set %s) - skipped" % (
+                    e["key"], _fmt_val(now), e["new"]), OPT))
+                continue
+            print("   - %-10s %s → %s" % (e["key"], e["new"], e["old"]))
+            if e["old"] == UNSET:
+                dels.add(e["key"])
+            else:
+                sets[e["key"]] = e["old"]
+        if sets or dels:
+            work.append((g, sets, dels))
+            nchg += len(sets) + len(dels)
+            if args.now and g.status == "running":
+                restart.append(g)
+    if not work:
+        print("Nothing to undo.")
+        return 1
+    print()
+    print("Summary: %d guest(s) with %d change(s) to revert" % (len(work), nchg))
+    if not confirm("Type 'yes' to undo these changes (anything else aborts): "):
+        print("Aborted, nothing changed.")
+        return 1
+    rec = ChangeLog("undo", "undo of " + what)
+    changed_ids = apply_changes(work, rec)
+    finish_changes(args, rec, restart, changed_ids)
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -4746,6 +5027,14 @@ CONFIG_TEMPLATE = """\
 # Proxy for the update check (otherwise the https_proxy environment variable is used)
 #proxy = http://proxy.example.local:3128
 
+[fix]
+# Every --fix / undo saves the old configs to /etc/pve/qmlint/backup/<run>/ and logs each
+# change in /etc/pve/qmlint/changes.log ('qmlint log', 'qmlint undo').
+# Backups older than this many days are deleted:
+#backup_days = 90
+# The change log keeps this many newest lines:
+#log_lines = 5000
+
 [collect]
 # Data of other cluster nodes: qmlint runs itself there over SSH (root keys between
 # cluster nodes, as PVE uses for migration). 'no' = use the API instead (slower).
@@ -4825,6 +5114,13 @@ def load_config(path):
         except ValueError:
             warn("[update] enabled must be yes/no")
         UPDATE_CFG["proxy"] = (u.get("proxy") or "").strip() or None
+    if cp.has_section("fix"):
+        for k in ("backup_days", "log_lines"):
+            if k in cp["fix"]:
+                try:
+                    FIX_CFG[k] = max(1, int(cp["fix"][k]))
+                except ValueError:
+                    warn("[fix] %s must be a number" % k)
     if cp.has_section("collect"):
         try:
             COLLECT_CFG["ssh"] = cp["collect"].getboolean("ssh", True)
@@ -5169,7 +5465,7 @@ def main():
         if a.startswith("-"):
             i += 2 if a in value_opts else 1
             continue
-        if a in ("show", "explain", "accept", "unaccept", "accepted"):
+        if a in ("show", "explain", "accept", "unaccept", "accepted", "log", "undo"):
             command = sys.argv.pop(i)
         break
     if command == "explain":
@@ -5188,7 +5484,8 @@ def main():
                "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES) +
                ". More: 'qmlint show <guest>' (one guest in detail), 'qmlint explain [check]', "
                "'qmlint accept <guest> [check [finding]]' (exception), 'qmlint unaccept ...', "
-               "'qmlint accepted' (list).")
+               "'qmlint accepted' (list), 'qmlint log [guest]' (changes made by qmlint), "
+               "'qmlint undo [run | guest [key]]'.")
     ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
     ap.add_argument("--fix", nargs="*", metavar="VM",
                     help="plan and apply safe fixes (all VMs and CTs, or the given ones)")
@@ -5249,8 +5546,8 @@ def main():
     USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
                                            and os.environ.get("NO_COLOR") is None)
     WIDE = args.wide
-    if args.now and args.fix is None:
-        ap.error("--now requires --fix")
+    if args.now and args.fix is None and command != "undo":
+        ap.error("--now requires --fix or undo")
     if args.only and args.fix is None:
         ap.error("--only requires --fix")
     if args.interactive and args.fix is None:
@@ -5277,7 +5574,16 @@ def main():
     if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
         upd = Updater(UPDATE_CFG["proxy"]).start()
     targets = list(args.targets) + list(args.fix or [])
-    extra = []
+    extra, undo_sel = [], None
+    if command == "log":
+        sys.exit(run_log(args.targets))
+    if command == "undo":
+        if args.fix is not None:
+            sys.exit("'qmlint undo' cannot be combined with --fix")
+        if not args.targets:
+            sys.exit(list_runs())
+        undo_sel = undo_selection(args.targets)
+        targets = []
     if command in ("accept", "unaccept"):
         if not args.targets:
             sys.exit("Usage: qmlint %s <guest> [<check> [<finding>]]" % command)
@@ -5305,7 +5611,9 @@ def main():
 
     def collect():
         try:
-            result["data"] = gather(args, progress=progress, select=select)
+            result["data"] = gather(
+                args, progress=progress, select=select,
+                only_ids=set(e["vmid"] for e in undo_sel[0]) if undo_sel else None)
         except BaseException as e:
             result["error"] = e
     collector = threading.Thread(target=collect, daemon=True)
@@ -5368,6 +5676,8 @@ def main():
             assess_ct(g, storages)
         else:
             assess(g, storages)
+    if command == "undo":
+        sys.exit(run_undo(undo_sel[0], undo_sel[1], shown, args))
     if command == "accept":
         sys.exit(run_accept(shown[0], extra, args))
     if command == "unaccept":

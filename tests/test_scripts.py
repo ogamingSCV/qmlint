@@ -36,6 +36,7 @@ class TestSetup(unittest.TestCase):
 
     def tearDown(self):
         self.srv.shutdown()
+        self.srv.server_close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def setup_sh(self, *args, path=None):

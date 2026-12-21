@@ -45,6 +45,8 @@ qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached f
 qmlint show dc1                 # one VM/CT in detail: facts, every check, how to fix each finding
 qmlint accept web01 raw         # accept findings on purpose (exception, shown as °)
 qmlint accepted                 # list exceptions: active, expired, no longer needed
+qmlint log [dc1]                # every change qmlint made (who, when, old → new)
+qmlint undo                     # last runs; undo <run> | <guest> | <guest> <key> reverts
 qmlint explain                  # list of all checks
 qmlint explain discard          # what a check means, why it matters, how to fix it
 
@@ -122,6 +124,26 @@ storage. Tag VMs that run VMs themselves (KVM, Hyper-V, WSL2, KubeVirt …) with
 Hints name the highest level all nodes support, e.g. `x86-64-v3,flags=+nested-virt`.
 `+n` in the CPU column marks a type with the nested flag; the report footer shows the node
 CPUs (`Node CPUs: pve1 v4 · pve2 v3 (differ · highest common level v3)`).
+
+### Change log and undo
+
+Every `--fix` (and `undo`) run saves the complete configs of the guests it touches to
+`/etc/pve/qmlint/backup/<run>/<vmid>.conf` before writing, and logs each change in
+`/etc/pve/qmlint/changes.log` (time, run, node, user, guest, key, old → new). Both are
+cluster-wide, so `log` and `undo` work on every node.
+
+```bash
+qmlint log                       # history, grouped by run
+qmlint undo                      # the last runs
+qmlint undo 20261221-140218      # revert a whole run
+qmlint undo snlas910             # revert the last qmlint run on this guest
+qmlint undo snlas910 onboot      # revert only this change
+```
+
+Undo shows a plan and asks for `yes`, like `--fix` (`--now` works too). It sets exactly the
+changed keys back through the API (pending on running guests) and skips keys that were
+changed by someone else since. Backups older than 90 days and log lines beyond the newest
+5000 are removed automatically (`[fix] backup_days`, `log_lines`).
 
 ### Exceptions
 
