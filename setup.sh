@@ -140,12 +140,13 @@ _qmlint() {
       COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin cpu efidisk tpm balloon unlock mpbackup nesting keyctl snapshot" -- "$cur") )
       return ;;
     --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
+    --os) COMPREPLY=( $(compgen -W "windows linux bsd other" -- "$cur") ); return ;;
     --config) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
   esac
   if [[ "$cur" == -* ]]; then
     COMPREPLY=( $(compgen -W "--fix --only --skip --now -i --interactive -v --verbose --wide --fqdn
       --no-agent --color --config --update --yes --version --print-config --no-update-check
-      --vm --ct --no-ssh --refresh --reason --until
+      --vm --ct --os --no-ssh --refresh --reason --until
       --ssd-storage --hdd-storage --shutdown-timeout --name-width --workers --help" -- "$cur") )
     return
   fi

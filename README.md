@@ -38,6 +38,7 @@ qmlint                          # report for all VMs and containers of the clust
 qmlint -v                       # + details and findings per VM / CT
 qmlint dc1 105                  # only some guests (VMID, name, short hostname or unique prefix)
 qmlint --vm / --ct              # only VMs / only containers
+qmlint --os linux               # only Linux guests (windows, linux, bsd, other; comma list)
                                 # (selections also limit what is collected: faster)
 qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
 qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
@@ -107,7 +108,7 @@ are skipped. `--no-ssh` or `[collect] ssh = no` uses the API only.
 | SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
 | CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
 | CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
-| Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job |
+| Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job: required for `prod` (✗), optional for all others (~) - accept guests that deliberately have no backup |
 | HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
 | S | `L` = lock left in the config (backup, migrate, snapshot ...), VMs and CTs |
 | Snap | number of snapshots and age of the oldest: older than 30 days ~, older than 90 ✗, more than 5 ~ (`[snapshots]`); hidden without snapshots. VMs and CTs |

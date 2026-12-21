@@ -320,10 +320,12 @@ CHECK_INFO = {
              "snapshot' offers each old snapshot for deletion; keep one on purpose with "
              "'qmlint accept <guest> snap <snapshot name>'.", "snapshot"),
     "backup": ("Backup", "Bkp",
-               "The VM is part of an enabled backup job and no disk is excluded (backup=0).",
+               "The guest is part of an enabled backup job (required for prod, ✗; optional for "
+               "all others, ~) and no disk is excluded (backup=0).",
                "No backup, no restore.",
-               "Datacenter -> Backup: add the VM to a job (or 'all'); check excluded disks.",
-               None),
+               "Datacenter -> Backup: add the guest to a job (or 'all'); check excluded disks. "
+               "Guests that deliberately have no backup (test boxes, a virtualised backup "
+               "server): 'qmlint accept <guest> backup'.", None),
     "ha": ("High availability", "HA",
            "HA-managed VMs/CTs are healthy and can actually move: disks on shared storage or "
            "replicated. prod guests in clusters whose disks would allow HA are HA-managed.",
@@ -2569,6 +2571,19 @@ def snap_check(g, cells, add):
                       worst)
 
 
+def backup_missing(g, cells, add):
+    """No backup job: required for prod (✗), optional for everything else (~). Neither can
+    be fixed by qmlint - accept it if the guest is deliberately not backed up."""
+    if g.env == "prod":
+        cells["backup"] = C("✗", BAD)
+        add(BAD, "prod, but not included in any enabled backup job -> add it to a job "
+                 "(or accept it)")
+    else:
+        cells["backup"] = C("✗", OPT)
+        add(OPT, "not included in any enabled backup job -> add it to a job, or accept it if "
+                 "it needs no backup")
+
+
 def lock_check(g, conf, add):
     lk = conf.get("lock")
     if not lk:
@@ -2922,9 +2937,8 @@ def evaluate(vm, conf, storages, live_agent):
     # Backup
     excl = [d.key for d in disks if d.opts.get("backup") == "0"]
     if not vm.backup_jobs:
-        cells["backup"] = C("✗", BAD)
         ck[0] = "backup"
-        add(BAD, "not included in any enabled backup job")
+        backup_missing(vm, cells, add)
     elif excl:
         cells["backup"] = C("✓-%d" % len(excl), OPT)
         ck[0] = "backup"
@@ -3243,8 +3257,7 @@ def evaluate_ct(ct, conf, storages):
     # Backup
     ck[0] = "backup"
     if not ct.backup_jobs:
-        cells["backup"] = C("✗", BAD)
-        add(BAD, "not included in any enabled backup job")
+        backup_missing(ct, cells, add)
     else:
         cells["backup"] = C("✓", OK)
 
@@ -6421,14 +6434,29 @@ ARG_DEFAULTS = {
     "reason": None, "until": None, "no_ssh": False, "fqdn": False, "wide": False,
     "color": "auto", "name_width": 24, "workers": 8, "config": None, "missing": False,
     "print_config": False, "init": False, "update": False, "yes": False,
-    "no_update_check": False,
+    "no_update_check": False, "os": None,
 }
+
+
+OS_FAMILIES = ("windows", "linux", "bsd", "other")
+
+
+def _os_arg(value):
+    fams = set(v.strip().lower() for v in value.split(",") if v.strip())
+    bad = fams - set(OS_FAMILIES)
+    if bad or not fams:
+        raise argparse.ArgumentTypeError("unknown OS family %s (valid: %s)" % (
+            ", ".join(sorted(bad)) or "''", ", ".join(OS_FAMILIES)))
+    return fams
 
 
 def _grp_selection(ap):
     g = ap.add_argument_group("Selection")
     g.add_argument("--vm", action="store_true", help="only VMs")
     g.add_argument("--ct", action="store_true", help="only containers")
+    g.add_argument("--os", metavar="OS", type=_os_arg,
+                   help="only guests with this OS family: windows, linux, bsd, other "
+                        "(comma list; guest agent, OS tag or OS type)")
 
 
 def _grp_output(ap):
@@ -6726,6 +6754,8 @@ def main():
             guests = [g for g in guests if g.kind == "qemu"]
         elif args.ct and not args.vm:
             guests = [g for g in guests if g.kind == "lxc"]
+        if args.os:      # the agent may still reveal the OS of 'other' guests: decided later
+            guests = [g for g in guests if g.family in args.os or g.family == "other"]
         sel["ids"] = (resolve_targets(targets, guests, sel["notes"]) if targets
                       else [g.vmid for g in guests])
         return [g for g in guests if g.vmid in sel["ids"]]
@@ -6785,6 +6815,13 @@ def main():
         raise e
     vms, storages, probe = result["data"]
     cts = getattr(probe, "cts", [])
+    if args.os:
+        vms = [v for v in vms if v.family in args.os]
+        cts = [c for c in cts if c.family in args.os]
+        if probe is not None:
+            probe.cts = cts
+        keep = set(g.vmid for g in list(vms) + list(cts))
+        sel["ids"] = [i for i in sel["ids"] if i in keep]
     print_collected(probe)
     for line in sel["notes"]:
         sys.stderr.write(line)
