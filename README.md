@@ -86,6 +86,19 @@ selection and runs it only after `yes`.
 | Category | What it does |
 |---|---|
 | `snapshot` | deletes snapshots older than `warn_days` (irreversible; name, date, RAM state and description are shown) |
+| `unused` | deletes detached disks/volumes (`unusedN`, size shown; irreversible) |
+| `nic` | NIC model → `virtio`, MAC kept (Windows: netkvm driver first, new adapter) |
+| `diskbackup` | `backup=0` → `backup=1` on VM disks (accept deliberate ones) |
+| `bus` | SATA/IDE disk → next free `scsiN`, boot order adjusted; stopped VMs, running ones only with `--now` (Windows: vioscsi driver first) |
+| `winscsi` | Windows with the boot disk on SCSI: controller → `virtio-scsi-single` (vioscsi driver first) |
+| `machine` | i440fx → q35 (Windows keeps its version number); Linux NIC names change, Windows sees new hardware - `-v` and `qmlint explain machine` say what changes |
+| `raw` | removes `lxc.apparmor.profile: unconfined`, an empty `lxc.cap.drop` and the AppArmor `/dev/null` mount from CT configs |
+| `privnesting` | removes `nesting=1` from privileged CTs |
+
+Config changes of explicit categories are logged and can be undone; deleted snapshots and
+volumes, bus changes and removed raw lines cannot (the old config is still in the backup of
+the run). Combine with `--os` to convert only some guests, e.g.
+`qmlint --fix --only bus --os linux --now`.
 
 ```bash
 qmlint --fix --only snapshot            # walk through old snapshots of all guests

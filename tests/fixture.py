@@ -448,6 +448,8 @@ API = {
         "status": "running", "running-machine": "pc-i440fx-9.2+pve1", "running-qemu": "9.2.0",
         "ballooninfo": {"actual": 1073741824}},
     # ISOs that exist (an undo of an eject checks this)
+    "/nodes/pve1/storage/local-zfs/content/local-zfs:vm-106-disk-9": {
+        "volid": "local-zfs:vm-106-disk-9", "size": 10737418240, "format": "raw"},
     "/nodes/pve1/storage/local/content/local:iso/virtio-win-0.1.266.iso": {
         "volid": "local:iso/virtio-win-0.1.266.iso", "format": "iso"},
     "/nodes/pve1/storage/local/content/local:iso/openbsd79.iso": {

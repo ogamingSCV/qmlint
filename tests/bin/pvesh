@@ -125,9 +125,11 @@ def main():
                 hit["pending"] = v
             out(items)
         m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/current$", path)
-        if m and path not in api:
+        if m:
             r = next((r for r in state["resources"] if str(r["vmid"]) == m.group(3)), None)
-            out({"status": (r or {}).get("status", "stopped")})
+            res = dict(api.get(path) or {})
+            res["status"] = (r or {}).get("status", "stopped")
+            out(res)
         if path in api:
             out(api[path])
         m = re.match(r"^/nodes/([^/]+)/tasks/([^/]+)/(status|log)$", path)
@@ -186,7 +188,7 @@ def main():
                       for r in state["resources"])
         cdrom = lambda k, v: "media=cdrom" in v
         for k in [x for x in params.pop("delete", "").split(",") if x]:
-            if running and k not in HOTPLUG:
+            if running and k not in HOTPLUG and not k.startswith("unused"):
                 pend = secs.setdefault("PENDING", {})
                 pend["delete"] = ",".join([d for d in pend.get("delete", "").split(",") if d] + [k])
                 if "PENDING" not in order:

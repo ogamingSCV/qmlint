@@ -220,9 +220,12 @@ CHECK_INFO = {
                 "q35 machine type; Windows VMs with a pinned machine version.",
                 "q35 brings a PCIe topology and modern devices. Pinning keeps the virtual "
                 "hardware identical across QEMU updates - Windows would otherwise see new devices.",
-                "i440fx -> q35 is a manual change: Linux NIC names change (fix "
-                "/etc/network/interfaces first), Windows detects new hardware. --fix only pins "
-                "unpinned Windows VMs to the version they are running.", "machinepin"),
+                "--fix pins unpinned Windows VMs to the version they are running. i440fx -> "
+                "q35 ('qmlint --fix --only machine', asked per VM): Linux NIC names change (e.g. "
+                "ens18 -> enp6s18) - adjust /etc/network/interfaces, netplan or NetworkManager "
+                "first, or the VM is unreachable; Windows detects a new chipset and devices, the "
+                "NIC becomes a new adapter (re-enter static IPs), reactivation is possible.",
+                "machinepin"),
     "cpu": ("CPU type", "CPU",
             "A CPU type with modern instruction sets (x86-64-v2-AES or newer, not kvm64) that "
             "every node can run; 'host' only on identical node CPUs or for VMs that never move. "
@@ -254,12 +257,13 @@ CHECK_INFO = {
             "SATA/IDE are emulated and slow, and support neither IO threads nor proper "
             "discard handling.",
             "Linux: detach the disk and re-attach it as scsiN, fix the boot order. Windows: add "
-            "a small temporary SCSI disk, install the vioscsi driver, then switch the boot disk.",
-            None),
+            "a small temporary SCSI disk, install the vioscsi driver, then switch the boot disk. "
+            "'qmlint --fix --only bus' does the switch (stopped VMs, or with --now).", "bus"),
     "unused": ("Unused disks", "Disks (+Nu)",
                "No detached disks/volumes (unusedN) are left in the VM/CT configuration.",
                "Detached disks still use storage space and get forgotten.",
-               "Delete them in Hardware (or re-attach them if still needed).", None),
+               "Delete them in Hardware (or re-attach them if still needed); 'qmlint --fix "
+               "--only unused' asks for each one.", "unused"),
     "cache": ("Disk cache", "CDISBK (C)",
               "Disk cache mode 'none'; on Ceph RBD 'writeback' is accepted as well.",
               "Host-side caching uses host RAM and can lose writes the guest has not flushed if "
@@ -300,7 +304,7 @@ CHECK_INFO = {
             "Network devices use the VirtIO model.",
             "Paravirtualised: much faster and less CPU than emulated e1000/rtl8139.",
             "Change the model to VirtIO. Windows sees a new adapter (needs the netkvm driver), "
-            "so re-enter static IPs.", None),
+            "so re-enter static IPs.", "nic"),
     "boot": ("Boot order", "Boot dev",
              "The boot order contains only the boot disk.",
              "No PXE or CD timeouts on boot; after a disk bus change a missing boot disk is "
@@ -380,7 +384,8 @@ CHECK_INFO = {
             "Raw lines bypass Proxmox: often copied from forum posts, they switch off AppArmor or "
             "keep all capabilities, and can break on upgrades.",
             "Remove them; for devices use 'devN: /dev/...' (PVE 8+), e.g. dev0: "
-            "/dev/dri/renderD128,gid=<render group>.", None),
+            "/dev/dri/renderD128,gid=<render group>. 'qmlint --fix --only raw' removes the "
+            "AppArmor/capability lines.", "raw"),
 }
 IGNORE = set()
 HIDE_ALWAYS = set()
@@ -397,7 +402,42 @@ EXPLICIT = [
     ("snapshot", "delete old snapshots",
      "Deleting a snapshot is irreversible: you can no longer roll back to it. qmlint cannot "
      "undo this."),
+    ("unused", "delete detached disks/volumes",
+     "Deleting an unused disk destroys the volume and all data on it. qmlint cannot undo "
+     "this - re-attach it instead if it is still needed."),
+    ("nic", "NIC model -> virtio",
+     "Windows: install the virtio-win network driver (netkvm) first; the NIC shows up as a new "
+     "adapter and static IP settings must be entered again. Linux: the interface usually "
+     "keeps its name (same PCI slot); check udev/netplan rules that match the driver. Applies "
+     "at the next full stop/start."),
+    ("diskbackup", "VM disks back into the backup (backup=1)",
+     "backup=0 is sometimes deliberate (scratch disks, the datastore of a virtualised backup "
+     "server): those disks make every backup bigger. Keep them with 'a' (exception)."),
+    ("bus", "SATA/IDE disk -> SCSI",
+     "Windows: the vioscsi driver must be installed, otherwise it does not boot "
+     "(INACCESSIBLE_BOOT_DEVICE). Linux: /dev/sdX names can change - fstab by UUID or label "
+     "is fine. Only stopped VMs are changed; running VMs only with --now (shut down, change, "
+     "start). qmlint undo cannot revert it - the old config is in the backup of the run."),
+    ("winscsi", "Windows: SCSI controller -> virtio-scsi-single",
+     "The Windows boot disk is on SCSI: Windows only boots with the vioscsi driver installed "
+     "(virtio-win). Install it first. Applies at the next full stop/start."),
+    ("machine", "machine type i440fx -> q35",
+     "Linux: NIC names change (e.g. ens18 -> enp6s18): adjust /etc/network/interfaces, netplan "
+     "or NetworkManager BEFORE the restart, otherwise the VM is unreachable. Windows: new "
+     "chipset and devices, the NIC becomes a new adapter (static IP gone), reactivation is "
+     "possible. Applies at the next full stop/start."),
+    ("raw", "remove security-weakening raw lxc.* lines",
+     "AppArmor off / all capabilities are usually copied workarounds (Docker in LXC): Docker "
+     "or other software in the CT may stop working after the next CT restart. qmlint undo "
+     "cannot revert it - the line is logged and the old config is in the backup of the run."),
+    ("privnesting", "remove nesting=1 from privileged CTs",
+     "systemd services in the CT may fail without nesting (sandboxing). The better fix is an "
+     "unprivileged CT. Applies at the next CT restart."),
 ]
+# finding (check) each explicit category fixes - for exceptions ('a')
+EXPLICIT_CHECK = {"snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
+                  "bus": "bus", "winscsi": "scsihw", "machine": "machine", "raw": "raw",
+                  "privnesting": "nesting"}
 EXPLICIT_CATEGORIES = [c for c, _, _ in EXPLICIT]
 EXPLICIT_DESC = dict((c, d) for c, d, _ in EXPLICIT)
 EXPLICIT_WARN = dict((c, w) for c, _, w in EXPLICIT)
@@ -2748,7 +2788,7 @@ def evaluate(vm, conf, storages, live_agent):
         risky = win and hw != "virtio-scsi-pci" and any(d.bus == "scsi" for d in disks)
         ck[0] = "scsihw"
         add(BAD, "SCSI controller %s -> virtio-scsi-single%s" % (
-            hw, " (install vioscsi driver first, change manually)" if risky else ""))
+            hw, " (install vioscsi driver first, then --only winscsi)" if risky else ""))
 
     # Disks / bus
     items = []
@@ -2763,7 +2803,7 @@ def evaluate(vm, conf, storages, live_agent):
         if bus in ("sata", "ide"):
             items.append((t, BAD))
             ck[0] = "bus"
-            add(BAD, "%s on %s -> move to SCSI%s (manual)" % (
+            add(BAD, "%s on %s -> move to SCSI%s (--only bus)" % (
                 ",".join(d.key for d in on_bus), bus.upper(),
                 ", install vioscsi driver first" if win else ""))
         else:
@@ -2876,7 +2916,7 @@ def evaluate(vm, conf, storages, live_agent):
     for k, model in nl:
         if model != "virtio":
             ck[0] = "nic"
-            add(BAD, "%s: model %s -> virtio (manual%s)" % (
+            add(BAD, "%s: model %s -> virtio (--only nic%s)" % (
                 k, model, "; Windows sees a new adapter, re-set IP" if win else ""))
     models = [m for _, m in nl]
     if not models:
@@ -3490,6 +3530,7 @@ def apply_exceptions(g):
 
 
 CHECK_OF_FIX = dict((v, k) for k, v in FIX_OF_CHECK.items())
+CHECK_OF_FIX.update(EXPLICIT_CHECK)
 
 
 def fix_item_accepted(item):
@@ -3593,6 +3634,9 @@ def print_details(vm, probe):
     if vm.qemu_outdated is not None:
         extra.append("QEMU binary: %s" % ("OUTDATED" if vm.qemu_outdated else "current"))
     print("   " + "   ".join(extra))
+    if parse_machine(vm.nxt.get("machine"))[0] == "i440fx":
+        print("   machine i440fx → q35 would change: " +
+              (MACHINE_NOTE.get(vm.family) or MACHINE_NOTE["linux"]) + "  (--only machine)")
     if vm.ha:
         st = vm.ha_status or {}
         bits = ["requested %s" % vm.ha.get("state", "started")]
@@ -4135,7 +4179,7 @@ def plan_items(vm, storages, skip):
             items.append(hw_item)
         else:
             warns.append("scsihw %s left as is: boot disk is on SCSI with %s - install the "
-                         "vioscsi driver first, then change manually" % (hw, hw))
+                         "vioscsi driver first, then --only winscsi" % (hw, hw))
     hw_after = "virtio-scsi-single" if hw_item else hw
 
     for d in disks:
@@ -4651,9 +4695,251 @@ def _delete_snapshot(g, s):
     return action
 
 
-def explicit_items(g, cats, storages):
+def _finding(g, check, token=None):
+    """The open finding text of a check (containing token), for exceptions."""
+    return next((m for k, _, m in getattr(g, "keyed", []) if k == check and
+                 (token is None or re.search(r"\b%s\b" % re.escape(token), m))), None)
+
+
+def _size_text(node, volid):
+    try:
+        info = pvesh("get", "/nodes/%s/storage/%s/content/%s" % (
+            node, volid.split(":", 1)[0], volid)) or {}
+        size = int(info.get("size") or 0)
+    except (PveshError, ValueError, AttributeError):
+        return "size unknown"
+    return "%.1f GiB" % (size / 2.0 ** 30) if size else "size unknown"
+
+
+def _delete_unused(g, key, vol):
+    def action(rec):
+        try:
+            rec.backup(g)
+            pvesh("set", api_base(g) + "/config", {"delete": key})
+        except PveshError as e:
+            print(paint("  ✗ %d %s: %s not deleted: %s" % (g.vmid, g.name, key, e), BAD))
+            return False
+        print(paint("  ✓ %d %s: %s (%s) deleted" % (g.vmid, g.name, key, vol), OK))
+        rec.event(g, "(volume deleted)", "%s %s" % (key, vol))
+        return True
+    return action
+
+
+def _nic_op(key, model):
+    def op(conf):
+        out = []
+        for p in conf[key].split(","):
+            name, eq, val = p.partition("=")
+            if name == model and eq:
+                out.append("virtio=" + val)
+            elif name == "model" and val == model:
+                out.append("model=virtio")
+            else:
+                out.append(p)
+        conf[key] = ",".join(out)
+    return op
+
+
+def _stop_for_change(g, now, timeout):
+    """Stopped VM: True. Running: with --now shut it down (clean, never forced)."""
+    if g.status != "running":
+        return True
+    if not now:
+        print(paint("  ! %d %s is running - skipped (stop it first, or use --now)" % (
+            g.vmid, g.name), OPT))
+        return False
+    print("  %d %s: shutdown (timeout %ss) ..." % (g.vmid, g.name, timeout))
+    try:
+        pvesh("create", api_base(g) + "/status/shutdown", {"timeout": timeout},
+              timeout=timeout + 60)
+    except PveshError as e:
+        print(paint("    shutdown failed: %s - nothing changed" % e, BAD))
+        return False
+    if not wait_status(g, "stopped", timeout + 30):
+        print(paint("    did not stop - not forced, nothing changed", BAD))
+        return False
+    return True
+
+
+def _start_again(g):
+    try:
+        pvesh("create", api_base(g) + "/status/start", timeout=180)
+    except PveshError as e:
+        print(paint("    START FAILED: %s - check the VM now!" % e, BAD))
+        return
+    if wait_status(g, "running", 120):
+        print(paint("    running again", OK))
+    else:
+        print(paint("    not running after start - check the VM now!", BAD))
+
+
+def _bus_action(g, key, now, timeout):
+    def action(rec):
+        busy = guest_busy(g, refresh=True)
+        if busy:
+            print(paint("  ! %d %s: %s kept - %s" % (g.vmid, g.name, key, busy), OPT))
+            return False
+        was_running = g.status == "running"
+        if not _stop_for_change(g, now, timeout):
+            return False
+        rec.backup(g)
+        res = {}
+
+        def edit(lines):
+            used = set(m.group(1) for m in (re.match(r"^(scsi\d+)\s*:", l) for l in lines) if m)
+            new = next("scsi%d" % i for i in range(31) if "scsi%d" % i not in used)
+            out = []
+            for l in lines:
+                k, sep, v = l.partition(":")
+                k = k.strip()
+                if k == key:
+                    first, o = parse_opts(v.strip())
+                    o.pop("model", None)
+                    l = "%s: %s" % (new, build_opts(first, o))
+                elif k in ("boot", "bootdisk"):
+                    l = "%s: %s" % (k, re.sub(r"\b%s\b" % key, new, v.strip()))
+                out.append(l)
+            res["new"] = new
+            return out
+        try:
+            old, new = edit_conf_file(g, edit)
+        except OSError as e:
+            print(paint("  ✗ %d %s: %s not changed: %s" % (g.vmid, g.name, key, e), BAD))
+            return False
+        print(paint("  ✓ %d %s: %s → %s" % (g.vmid, g.name, key, res["new"]), OK))
+        rec.event(g, "(bus)", "%s → %s" % (key, res["new"]))
+        if was_running:
+            _start_again(g)
+        return True
+    return action
+
+
+def _raw_action(g, k, v):
+    def action(rec):
+        res = {}
+
+        def edit(lines):
+            out = []
+            for l in lines:
+                kk, sep, vv = l.partition(":")
+                if not res and sep and kk.strip() == k and vv.strip() == v.strip():
+                    res["line"] = l
+                    continue
+                out.append(l)
+            return out
+        try:
+            rec.backup(g)
+            edit_conf_file(g, edit)
+        except OSError as e:
+            print(paint("  ✗ %d %s: raw line not removed: %s" % (g.vmid, g.name, e), BAD))
+            return False
+        if not res:
+            print("  %d %s: line no longer there" % (g.vmid, g.name))
+            return False
+        print(paint("  ✓ %d %s: removed '%s'" % (g.vmid, g.name, res["line"]), OK))
+        rec.event(g, "(raw removed)", res["line"])
+        return True
+    return action
+
+
+def explicit_items(g, cats, storages, now=False, timeout=300):
     """Items of the explicit categories (only planned with --only <category>)."""
     items = []
+    conf = g.nxt
+
+    def add(cat, sev, change, why, op, **kw):
+        items.append(FixItem(g, cat, sev, change, why, op, **kw))
+    if "unused" in cats:
+        for k in sorted((k for k in conf if re.match(r"^unused\d+$", k)), key=lambda k: int(k[6:])):
+            vol = parse_opts(conf[k])[0] or conf[k]
+            add("unused", OPT, "delete %s: %s (%s)" % (k, vol, _size_text(g.node, vol)),
+                "a detached disk still uses storage space and is forgotten easily", None,
+                action=_delete_unused(g, k, vol))
+    if g.kind == "lxc":
+        _explicit_ct(g, conf, cats, add)
+        return _with_snapshots(g, cats, items)
+    win = g.family == "windows"
+    if "nic" in cats:
+        for k, model in nics(conf):
+            if model != "virtio" and model != "?":
+                add("nic", BAD, "%s: model %s → virtio (MAC kept)" % (k, model),
+                    "paravirtualised NIC: much faster, less CPU than an emulated one",
+                    _nic_op(k, model), finding=_finding(g, "nic", k),
+                    note="Windows: netkvm driver first; re-enter static IPs" if win else None)
+    disks, _ = drives(conf)
+    if "diskbackup" in cats:
+        for d in disks:
+            if d.opts.get("backup") == "0":
+                add("diskbackup", OPT, "%s: backup=0 → backup=1 (%s, %s)" % (
+                    d.key, d.vol, d.opts.get("size", "?")),
+                    "the disk is missing from every backup",
+                    _disk_op(d.key, lambda x: x.pop("backup", None)),
+                    finding=_finding(g, "backup", d.key))
+    if "bus" in cats:
+        for d in disks:
+            if d.bus in ("sata", "ide"):
+                add("bus", BAD, "%s → scsiN (%s%s)" % (d.key, d.vol, ", VM running: --now "
+                                                       "restarts it" if g.status == "running"
+                                                       else ""),
+                    "SCSI with VirtIO SCSI single: much faster, discard and iothread work",
+                    None, action=_bus_action(g, d.key, now, timeout),
+                    finding=_finding(g, "bus", d.key),
+                    note="Windows: vioscsi driver must be installed first" if win else None)
+    hw = conf.get("scsihw") or "lsi"
+    if ("winscsi" in cats and win and hw not in ("virtio-scsi-single", "virtio-scsi-pci")
+            and any(d.bus == "scsi" for d in disks)):
+        add("winscsi", BAD, "scsihw: %s → virtio-scsi-single (boot disk on SCSI)" % hw,
+            WHY["scsihw"], _set_op("scsihw", "virtio-scsi-single"),
+            finding=_finding(g, "scsihw"), note="vioscsi driver must be installed first")
+    if "machine" in cats:
+        base, ver, mopts = parse_machine(conf.get("machine"))
+        if base == "i440fx":
+            if not ver and win and g.running_machine:
+                ver = parse_machine(g.running_machine)[1]
+            new = build_opts("pc-q35-%s" % ver if ver else "q35", mopts)
+            add("machine", OPT, "machine: %s → %s" % (conf.get("machine") or "i440fx (default)",
+                                                      new),
+                "q35: PCIe topology and modern devices", _set_op("machine", new),
+                finding=_finding(g, "machine"),
+                note=MACHINE_NOTE.get(g.family) or MACHINE_NOTE["linux"])
+    return _with_snapshots(g, cats, items)
+
+
+MACHINE_NOTE = {
+    "linux": "NIC names change (ens18 -> enp6s18): fix the network config before the restart",
+    "windows": "new chipset/devices: NIC becomes a new adapter (static IP), reactivation "
+               "possible",
+}
+
+
+def _explicit_ct(g, conf, cats, add):
+    unpriv = conf.get("unprivileged") == "1"
+    if "raw" in cats:
+        for k, v in g.raw:
+            sev, label, text = raw_hint(k, v)
+            if sev and label in ("aa", "cap"):
+                add("raw", sev, "remove raw line %s: %s" % (k, v.strip() or "(empty)"),
+                    "raw lines bypass Proxmox and switch off AppArmor or keep all capabilities "
+                    "(root in the CT is much closer to root on the host)", None,
+                    action=_raw_action(g, k, v), finding=text)
+    if "privnesting" in cats and not unpriv:
+        first, o = parse_opts(conf.get("features") or "")
+        if str(o.get("nesting", "0")) not in ("0", ""):
+            def op(c):
+                f, oo = parse_opts(c.get("features") or "")
+                oo.pop("nesting", None)
+                if f or oo:
+                    c["features"] = build_opts(f, oo)
+                else:
+                    c.pop("features", None)
+            add("privnesting", BAD, "features: %s → %s" % (
+                conf["features"], build_opts(first, dict((k, v) for k, v in o.items()
+                                                          if k != "nesting")) or "(none)"),
+                "nesting on a privileged CT exposes more of /proc and /sys to root in the CT",
+                op, finding=_finding(g, "nesting"))
+
+
+def _with_snapshots(g, cats, items):
     if "snapshot" in cats:
         for s in g.snapshots:
             age = snap_age(s)
@@ -4676,7 +4962,8 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
         print(paint("--only %s: asked item by item, needs a terminal - nothing done for "
                     "it." % names, OPT))
         return
-    items = [i for v in sel for i in explicit_items(v, cats, storages)
+    items = [i for v in sel for i in explicit_items(v, cats, storages, args.now,
+                                                    args.shutdown_timeout)
              if not fix_item_accepted(i)]
     if not items:
         print("Nothing to do for %s." % names)

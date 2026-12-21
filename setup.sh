@@ -137,7 +137,7 @@ _qmlint() {
   fi
   case "$prev" in
     --only|--skip)
-      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin cpu efidisk tpm balloon unlock mpbackup nesting keyctl snapshot" -- "$cur") )
+      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin cpu efidisk tpm balloon unlock mpbackup nesting keyctl snapshot unused nic diskbackup bus winscsi machine raw privnesting" -- "$cur") )
       return ;;
     --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
     --os) COMPREPLY=( $(compgen -W "windows linux bsd other" -- "$cur") ); return ;;
