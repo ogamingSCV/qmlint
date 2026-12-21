@@ -5,13 +5,20 @@
 # or copy it over and run it:
 #   scp setup.sh root@pve:/tmp/ && ssh root@pve bash /tmp/setup.sh
 #
-# Safe to run again: updates qmlint, keeps an existing /etc/qmlint.conf.
+# Safe to run again: updates qmlint and keeps the settings. On Proxmox VE the settings are
+# cluster-wide (/etc/pve/qmlint/qmlint.conf); a new node only gets asked for its own
+# local storages.
 set -euo pipefail
 
 REPO="ogamingSCV/qmlint"
 BASE="${QMLINT_RELEASE_BASE:-https://github.com/$REPO/releases/latest/download/}"
 DEST="${QMLINT_DEST:-/usr/local/sbin/qmlint}"
-CONF="${QMLINT_CONF:-/etc/qmlint.conf}"
+PVE_CONF="/etc/pve/qmlint/qmlint.conf"
+if [[ -n "${QMLINT_CONF:-}" || ! -d /etc/pve/nodes ]]; then
+  CONF="${QMLINT_CONF:-/etc/qmlint.conf}"     # explicit file, or a host without /etc/pve
+else
+  CONF="$PVE_CONF"
+fi
 COMPLETION="${QMLINT_COMPLETION:-/etc/bash_completion.d/qmlint}"
 SIGNER="qmlint-release"
 NAMESPACE="qmlint"
@@ -82,7 +89,23 @@ else
   ok "Installed $DEST ($new)"
 fi
 
-if [[ -e "$CONF" ]]; then
+if [[ "$CONF" == "$PVE_CONF" ]]; then
+  # cluster-wide settings: qmlint asks only what is missing (a new node's local storages)
+  # and offers to move an old /etc/qmlint.conf of this node into the cluster config
+  if [[ -z "${QMLINT_NO_ONBOARDING:-}" ]] && { : </dev/tty; } 2>/dev/null; then
+    echo
+    "$DEST" --init --missing </dev/tty || warn "Onboarding skipped - run 'qmlint --init' later"
+    echo
+  elif [[ -e "$CONF" ]]; then
+    ok "Using the cluster config $CONF"
+  elif [[ -e /etc/qmlint.conf ]]; then
+    warn "Settings are cluster-wide now - run 'qmlint --init' once to move /etc/qmlint.conf"
+  else
+    mkdir -p "$(dirname "$CONF")"
+    "$DEST" --print-config > "$CONF"
+    ok "Created the cluster config $CONF - run 'qmlint --init' to declare SSD/HDD storages"
+  fi
+elif [[ -e "$CONF" ]]; then
   ok "Keeping existing config $CONF"
 elif [[ -z "${QMLINT_NO_ONBOARDING:-}" ]] && command -v pvesh >/dev/null 2>&1 \
      && { : </dev/tty; } 2>/dev/null; then
@@ -144,4 +167,4 @@ done
 
 echo
 echo "Run ${B}qmlint${N} (report), ${B}qmlint -v${N} (details), ${B}qmlint --fix -i${N} (guided fixes)."
-echo "Settings for this host: $CONF"
+echo "Settings: $CONF"

@@ -78,10 +78,10 @@ SIGNER = "qmlint-release"
 RELEASE_KEYS = [
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINtWPCDxZH0rBT0I0RttUvN+susQKR07FhXpFDLnvTQ7",
 ]
-CONFIG_PATH = "/etc/qmlint.conf"
+CONFIG_PATH = "/etc/pve/qmlint/qmlint.conf"   # cluster-wide; /etc/qmlint.conf without /etc/pve
 
 # --------------------------------------------------------------------------
-# Policy defaults - change them per host in /etc/qmlint.conf, not here
+# Policy defaults - change them in the config file (qmlint --print-config), not here
 # --------------------------------------------------------------------------
 
 # Ceph RBD may use writeback, everything else must be cache=none
@@ -90,7 +90,8 @@ CACHE_ALLOWED_DEFAULT = {"none"}
 
 # Storage media override (beats auto-detection), e.g. for SAN/NFS storages:
 # {"san01": "ssd", "nas-nfs": "hdd"}. Also: --ssd-storage / --hdd-storage
-STORAGE_MEDIA = {}
+STORAGE_MEDIA = {}         # [storage]: shared storages, valid on every node
+NODE_MEDIA = {}            # [node:<name>]: node -> {storage: media} for local storages
 
 # Appliance tags: the agent must still be enabled, but if it does not answer the
 # VM shows "appliance" (green) instead of an error, and OS type/tag checks are
@@ -723,8 +724,10 @@ def _storage_sig(cfg):
 
 
 class MediaProbe(object):
-    def __init__(self, storages, overrides, local=None, refresh=False):
+    def __init__(self, storages, overrides, local=None, refresh=False, node_overrides=None,
+                 cli=None):
         self.storages, self.overrides, self.local = storages, overrides, local
+        self.node_overrides, self.cli = node_overrides or {}, cli or {}
         self.ksm = None
         self.stats = None
         self._disks, self._lvm, self._ceph, self._cache = {}, {}, {}, {}
@@ -814,10 +817,19 @@ class MediaProbe(object):
                 self._cache[key] = None
         return self._cache[key]
 
+    def override(self, node, sid):
+        """--ssd/--hdd-storage, then [node:<name>], then [storage]; None = detect."""
+        if sid in self.cli:
+            return self.cli[sid]
+        nm = self.node_overrides.get(node) or {}
+        if sid in nm:
+            return nm[sid]
+        return self.overrides.get(sid)
+
     def needs(self, node, sid):
         """Would media(node, sid) have to look at the node (no override, no fresh cache)?"""
         cfg = self.storages.get(sid) or {}
-        if sid in self.overrides or cfg.get("type") not in CACHED_MEDIA_TYPES:
+        if self.override(node, sid) or cfg.get("type") not in CACHED_MEDIA_TYPES:
             return False
         hit = self._persist.get("%s|%s" % (node, sid))
         return not (hit and hit.get("sig") == _storage_sig(cfg)
@@ -836,8 +848,8 @@ class MediaProbe(object):
         t = cfg.get("type")
         ckey, sig = "%s|%s" % (node, sid), _storage_sig(cfg)
         hit = self._persist.get(ckey)
-        if sid in self.overrides:
-            res, how = self.overrides[sid], "override"
+        if self.override(node, sid):
+            res, how = self.override(node, sid), "config"
         elif (t in CACHED_MEDIA_TYPES and hit and hit.get("sig") == sig
               and time.time() - hit.get("ts", 0) < MEDIA_CACHE_TTL):
             self._cache[key] = hit["media"]
@@ -881,7 +893,7 @@ class MediaProbe(object):
             how = "type %s: set STORAGE_MEDIA or --ssd-storage/--hdd-storage" % t
         self._cache[key] = res
         self.notes[key] = how
-        if t in CACHED_MEDIA_TYPES and sid not in self.overrides and "not readable" not in how:
+        if t in CACHED_MEDIA_TYPES and not self.override(node, sid) and "not readable" not in how:
             self._new[ckey] = {"media": res, "how": how, "sig": sig, "ts": time.time()}
         return res
 
@@ -2030,12 +2042,13 @@ def gather(args, only_ids=None, progress=None, select=None):
     ha = read_ha()
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
 
-    overrides = dict(STORAGE_MEDIA)
+    cli = {}
     for opt, kind in ((args.ssd_storage, "ssd"), (args.hdd_storage, "hdd")):
         for s in (opt or "").split(","):
             if s.strip():
-                overrides[s.strip()] = kind
-    probe = MediaProbe(storages, overrides, local, refresh=args.refresh)
+                cli[s.strip()] = kind
+    probe = MediaProbe(storages, dict(STORAGE_MEDIA), local, refresh=args.refresh,
+                       node_overrides=NODE_MEDIA, cli=cli)
     cpus = CpuProbe(local, refresh=args.refresh)
     CPU_MODELS = read_cpu_models()
 
@@ -4775,7 +4788,7 @@ def explain(keys):
         print(_wrap("Fix", fix, width))
         print(_wrap("Auto", "qmlint --fix --only %s  (asks first)" % cat if cat
                     else "not changed by qmlint (manual)", width))
-        print(_wrap("Ignore", "[checks] ignore = %s  in /etc/qmlint.conf" % k, width))
+        print(_wrap("Ignore", "[checks] ignore = %s  in the config (%s)" % (k, cluster_config_path() or LOCAL_CONFIG), width))
         print()
     return rc
 
@@ -5196,8 +5209,9 @@ def run_accepted(guests):
 # --------------------------------------------------------------------------
 
 CONFIG_TEMPLATE = """\
-# /etc/qmlint.conf - host/customer specific settings for qmlint.
-# Never overwritten by updates. Everything is optional; remove the '#' to use a line.
+# qmlint settings - cluster-wide in /etc/pve/qmlint/qmlint.conf (/etc/qmlint.conf on hosts
+# without /etc/pve). Never overwritten by updates. Everything is optional; remove the '#'
+# to use a line. Node-specific values go into [node:<name>] sections (see the end).
 
 [update]
 # Check GitHub for a new signed release on every run (installs only after you confirm).
@@ -5219,8 +5233,10 @@ CONFIG_TEMPLATE = """\
 #ssh = yes
 
 [storage]
-# Storage media for storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS, dir).
-# Used for the ssd=1 check.  <storage id> = ssd | hdd
+# Storage media for shared storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS),
+# valid on every node. Used for the ssd=1 check.  <storage id> = ssd | hdd
+# Local storages (same name, different disks per node) go into [node:<name>] below.
+# 'qmlint --init' fills this in for all nodes.
 #san01 = ssd
 #nas-backup = hdd
 
@@ -5265,6 +5281,14 @@ CONFIG_TEMPLATE = """\
 #   startup fw cd nic cpu machine node tag ostype
 #hide = startup
 #name_width = 24
+
+# [node:<name>] - only for one cluster node:
+#   <storage id> = ssd | hdd     media of this node's local storages
+#   <section>.<key> = <value>    any setting above, used when qmlint runs on this node
+#[node:pve01]
+#local-zfs = ssd
+#hddpool = hdd
+#update.proxy = http://proxy.other-site.local:3128
 """
 
 
@@ -5272,18 +5296,53 @@ def _list(v):
     return [x.strip() for x in re.split(r"[,\s]+", v or "") if x.strip()]
 
 
-def load_config(path):
-    """Apply /etc/qmlint.conf on top of the built-in defaults."""
-    if not os.path.exists(path):
-        return False
+LOCAL_CONFIG = os.environ.get("QMLINT_LOCAL_CONF", "/etc/qmlint.conf")    # test override
+
+
+def cluster_config_path():
+    """/etc/pve/qmlint/qmlint.conf, or None on hosts without /etc/pve."""
+    if os.path.isdir(os.path.join(PVE_DIR, "nodes")):
+        return os.path.join(PVE_DIR, "qmlint", "qmlint.conf")
+    return None
+
+
+def _cfgparser():
     cp = configparser.ConfigParser(interpolation=None, delimiters=("=",),
                                    inline_comment_prefixes=("#", ";"))
     cp.optionxform = str
+    return cp
+
+
+def load_config(path):
+    """Apply the config file on top of the built-in defaults. [node:<name>] sections: bare
+    keys are storage media of that node; '<section>.<key>' settings of the node this runs
+    on override the cluster-wide values."""
+    if not path or not os.path.exists(path):
+        return False
+    cp = _cfgparser()
     try:
         cp.read(path, encoding="utf-8")
     except configparser.Error as e:
         sys.exit("Config error in %s: %s" % (path, e))
     warn = lambda m: sys.stderr.write(paint("%s: %s\n" % (path, m), OPT))
+    me = local_node()
+    for sec in [s for s in cp.sections() if s.lower().startswith("node:")]:
+        node = sec[5:].strip()
+        for k, v in cp[sec].items():
+            if "." in k:
+                if node != me:
+                    continue
+                s, _, kk = k.partition(".")
+                if s in ("storage",) or s.lower().startswith("node:") or not kk:
+                    warn("[%s] %s: not a node setting" % (sec, k))
+                    continue
+                if not cp.has_section(s):
+                    cp.add_section(s)
+                cp.set(s, kk, v)
+            elif v.strip().lower() in ("ssd", "hdd", "unknown"):
+                NODE_MEDIA.setdefault(node, {})[k] = v.strip().lower()
+            else:
+                warn("[%s] %s: use ssd or hdd (or <section>.<key> for a setting)" % (sec, k))
 
     if cp.has_section("update"):
         u = cp["update"]
@@ -5359,6 +5418,159 @@ def load_config(path):
 # Onboarding: qmlint --init
 # --------------------------------------------------------------------------
 
+def set_keys(text, section, entries, drop=None):
+    """Set keys in [section] of a config text, keeping comments and other lines. drop(key)
+    -> True removes existing active lines first (replace semantics for --init)."""
+    lines = text.splitlines()
+    head = "[%s]" % section
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip().lower() == head.lower())
+    except StopIteration:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["", head]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+               len(lines))
+    key_of = lambda l: l.split("=", 1)[0].strip()
+    active = lambda l: re.match(r"^\s*[^#;\s\[][^=]*=", l)
+    body = []
+    for l in lines[start + 1:end]:
+        if active(l) and ((drop and drop(key_of(l))) or key_of(l) in entries):
+            continue
+        body.append(l)
+    while body and not body[-1].strip():
+        body.pop()
+    new = body + ["%s = %s" % kv for kv in sorted(entries.items())]
+    if end < len(lines):
+        new.append("")
+    return "\n".join(lines[:start + 1] + new + lines[end:]) + "\n"
+
+
+def write_config(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        os.chmod(tmp, 0o644)
+    except OSError:
+        pass                                   # pmxcfs has fixed permissions
+    os.replace(tmp, path)
+
+
+def merge_plan(local_path, cluster_path, node, storages):
+    """What a local /etc/qmlint.conf adds to the cluster config: [(section, key, value,
+    note)] plus conflicts [(what, local value, cluster value)]. Nothing is lost: a setting
+    that differs from the cluster value becomes a node setting of this node."""
+    lp, cp = _cfgparser(), _cfgparser()
+    lp.read(local_path, encoding="utf-8")
+    if cluster_path and os.path.exists(cluster_path):
+        cp.read(cluster_path, encoding="utf-8")
+    plan, conflicts = [], []
+    nsec = "node:" + node
+    get = lambda s, k: cp.get(s, k, fallback=None) if cp.has_section(s) else None
+    for sec in lp.sections():
+        for k, v in lp[sec].items():
+            v = v.strip()
+            if sec.lower().startswith("node:"):
+                if get(sec, k) is None:
+                    plan.append((sec, k, v, ""))
+                elif get(sec, k).strip() != v:
+                    conflicts.append(("[%s] %s" % (sec, k), v, get(sec, k).strip()))
+            elif sec == "storage":
+                shared = storage_shared(storages.get(k) or {})
+                tsec = "storage" if shared else nsec
+                cur = get(tsec, k)
+                if cur is None:
+                    plan.append((tsec, k, v, "shared storage" if shared
+                                 else "local storage of %s" % node))
+                elif cur.strip() != v:
+                    conflicts.append(("[%s] %s" % (tsec, k), v, cur.strip()))
+            else:
+                cur = get(sec, k)
+                if cur is None:
+                    plan.append((sec, k, v, ""))
+                elif cur.strip() != v and get(nsec, "%s.%s" % (sec, k)) is None:
+                    plan.append((nsec, "%s.%s" % (sec, k), v,
+                                 "differs from the cluster value '%s'" % cur.strip()))
+    return plan, conflicts
+
+
+def apply_plan(cluster_path, plan):
+    try:
+        with open(cluster_path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        text = CONFIG_TEMPLATE
+    by_sec = {}
+    for sec, k, v, _ in plan:
+        by_sec.setdefault(sec, {})[k] = v
+    for sec in sorted(by_sec, key=lambda s: (s.lower().startswith("node:"), s)):
+        text = set_keys(text, sec, by_sec[sec])
+    write_config(cluster_path, text)
+
+
+def resolve_config(args, interactive):
+    """The config file to use. Default: the cluster config; a local /etc/qmlint.conf is
+    offered for moving into it (prompt), otherwise used as before."""
+    if args.config:
+        return args.config
+    cluster = cluster_config_path()
+    if not cluster:
+        return LOCAL_CONFIG
+    if not os.path.exists(LOCAL_CONFIG):
+        return cluster
+    if not interactive:
+        if os.path.exists(cluster):
+            sys.stderr.write(paint("Note: %s is not used any more (cluster config: %s) - run "
+                                   "qmlint once interactively to move it\n"
+                                   % (LOCAL_CONFIG, cluster), OPT))
+            return cluster
+        sys.stderr.write(paint("Note: settings are cluster-wide now - run qmlint once "
+                               "interactively to move %s to %s\n" % (LOCAL_CONFIG, cluster), OPT))
+        return LOCAL_CONFIG
+    return migrate_config(cluster)
+
+
+def migrate_config(cluster):
+    """Interactive: move /etc/qmlint.conf into the cluster config. Returns the path to use."""
+    node = local_node()
+    try:
+        storages = dict((s["storage"], s) for s in read_storages())
+    except (OSError, ValueError):
+        storages = {}
+    try:
+        plan, conflicts = merge_plan(LOCAL_CONFIG, cluster, node, storages)
+    except configparser.Error as e:
+        sys.exit("Config error in %s: %s" % (LOCAL_CONFIG, e))
+    print(paint("Settings are cluster-wide now: %s" % cluster, "bold"))
+    print("This node still has %s. Moving it:" % LOCAL_CONFIG)
+    for sec, k, v, note in plan:
+        print("  %-18s %s = %s%s" % ("[%s]" % sec, k, v, paint("   (%s)" % note, NA)
+                                     if note else ""))
+    for what, lv, cv in conflicts:
+        print(paint("  %-18s local '%s', cluster '%s' - cluster value kept" % (what, lv, cv),
+                    OPT))
+    if not plan:
+        print("  (no settings to move - only comments or values the cluster already has)")
+    print("The local file is kept as %s.migrated." % LOCAL_CONFIG)
+    if read_key("Move it now? [Y/n] ", "yn", "y") != "y":
+        print("Not moved - asked again next time.\n")
+        return cluster if os.path.exists(cluster) else LOCAL_CONFIG
+    try:
+        apply_plan(cluster, plan)
+        os.replace(LOCAL_CONFIG, LOCAL_CONFIG + ".migrated")
+    except OSError as e:
+        print(paint("Could not move the settings: %s (cluster without quorum?) - using %s"
+                    % (e, LOCAL_CONFIG), BAD))
+        return LOCAL_CONFIG
+    print(paint("✓ Moved to %s (%d setting(s))\n" % (cluster, len(plan)), OK))
+    return cluster
+
+
+
+
 def read_key(prompt, valid, default):
     """Single keypress (Enter = default); falls back to a line when not on a tty."""
     while True:
@@ -5390,96 +5602,129 @@ def read_key(prompt, valid, default):
         print()
 
 
-def image_storages():
-    """Storages on this node that can hold VM disks, with auto-detected media."""
+def init_rows():
+    """Every storage that can hold VM disks: shared ones once, local ones per node, with
+    auto-detected media (other nodes via the SSH collector, else the API)."""
     local = local_node()
     try:
         sto = read_storages()
     except (OSError, ValueError):
         sto = pvesh("get", "/storage") or []
     storages = dict((x["storage"], x) for x in sto)
-    probe = MediaProbe(storages, {}, local, refresh=True)     # always detect fresh here
-    out = []
+    nodes = cluster_nodes() or [local]
+    online = online_nodes()
+    probe = MediaProbe(storages, {}, local, refresh=True)
+    rows = []
     for x in sorted(sto, key=lambda x: x["storage"]):
         content = set(str(x.get("content", "")).split(","))
-        nodes = set(n for n in str(x.get("nodes") or "").split(",") if n)
-        if "images" not in content or _truthy(x.get("disable", 0)) or (nodes and local not in nodes):
+        restrict = set(n for n in str(x.get("nodes") or "").split(",") if n)
+        if "images" not in content or _truthy(x.get("disable", 0)):
             continue
         sid = x["storage"]
-        media = probe.media(local, sid)
-        out.append((sid, x.get("type", "?"), _truthy(x.get("shared", 0)), media,
-                    probe.notes.get((local, sid), "")))
+        if storage_shared(x):
+            where = local if not restrict or local in restrict else sorted(restrict)[0]
+            rows.append({"sid": sid, "node": None, "at": where, "type": x.get("type", "?")})
+            continue
+        for n in nodes:
+            if not restrict or n in restrict:
+                rows.append({"sid": sid, "node": n, "at": n, "type": x.get("type", "?"),
+                             "offline": online.get(n) is False})
+    remote = {}
+    for r in rows:
+        if r["at"] != local and not r.get("offline"):
+            remote.setdefault(r["at"], []).append(r["sid"])
+    if remote and COLLECT_CFG["ssh"]:
+        with ThreadPoolExecutor(max_workers=len(remote)) as ex:
+            futs = dict((ex.submit(ssh_collect, n, {"node": n, "vms": [], "cts": [],
+                                                    "media": sorted(set(s))}), n)
+                        for n, s in remote.items())
+            for f, n in futs.items():
+                data, _ = f.result()
+                for sid, (m, note) in ((data or {}).get("media") or {}).items():
+                    probe.remember(n, sid, m, note)
+    for r in rows:
+        if r.get("offline"):
+            r["media"], r["how"] = "unknown", "node offline"
+            continue
+        r["media"] = probe.media(r["at"], r["sid"])
+        r["how"] = probe.notes.get((r["at"], r["sid"]), "")
     probe.save_cache()
-    return out
+    return rows
 
 
-def set_storage_section(text, entries):
-    """Replace the active key lines of [storage], keep all comments."""
-    lines = text.splitlines()
-    try:
-        start = next(i for i, l in enumerate(lines) if l.strip().lower() == "[storage]")
-    except StopIteration:
-        lines += ["", "[storage]"]
-        start = len(lines) - 1
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
-               len(lines))
-    body = [l for l in lines[start + 1:end] if not re.match(r"^\s*[^#;\s][^=]*=", l)]
-    while body and not body[-1].strip():
-        body.pop()
-    new = body + ["%s = %s" % kv for kv in sorted(entries.items())]
-    if end < len(lines):
-        new.append("")
-    return "\n".join(lines[:start + 1] + new + lines[end:]) + "\n"
-
-
-def run_init(path):
-    """Interactive first-time setup: storage media for the ssd=1 check."""
+def run_init(path, missing=False):
+    """Interactive setup: storage media for the ssd=1 check, for every node of the cluster.
+    Shared storages go to [storage], local ones to [node:<name>]. missing: only ask what
+    is neither detected nor configured (a new node)."""
     existed = os.path.exists(path)
     text = open(path, encoding="utf-8").read() if existed else CONFIG_TEMPLATE
-    configured = dict(STORAGE_MEDIA)       # already loaded from the config file
-    print(paint("qmlint setup - storage media", "bold"))
-    print("qmlint sets ssd=1 on disks whose storage is SSD-backed (and removes it on HDDs).\n"
-          "Local ZFS, LVM and Ceph are detected automatically; SAN/FC/iSCSI LUNs, NFS, CIFS\n"
-          "and directory storages need your answer. Enter keeps the shown value.\n")
+    print(paint("qmlint setup - storage media", "bold") + paint("   %s" % path, NA))
+    if not missing:
+        print("qmlint sets ssd=1 on disks whose storage is SSD-backed (and removes it on HDDs).\n"
+              "Local ZFS, LVM and Ceph are detected automatically (other nodes via SSH);\n"
+              "SAN/FC/iSCSI LUNs, NFS, CIFS and directory storages need your answer.\n"
+              "Shared storages are asked once, local ones per node. Enter keeps the value.\n")
     try:
-        rows = image_storages()
+        rows = init_rows()
     except PveshError as e:
         print(paint("Cannot list storages (%s) - writing the config template only." % e, OPT))
         rows = []
-    entries = {}
-    w = max([len(r[0]) for r in rows] + [8])
-    for sid, typ, shared, media, how in rows:
-        cur = configured.get(sid)
+    glob, per_node, asked = {}, {}, 0
+    w = max([len(r["sid"]) + (len(r["node"]) + 1 if r["node"] else 0) for r in rows] + [8])
+    for r in rows:
+        sid, node, media = r["sid"], r["node"], r["media"]
+        cur = (NODE_MEDIA.get(node) or {}).get(sid) if node else None
+        cur = cur or STORAGE_MEDIA.get(sid)
+        keep = lambda v: (per_node.setdefault(node, {}) if node else glob).__setitem__(sid, v)
+        if missing and (cur or media in ("ssd", "hdd")):
+            if cur:
+                keep(cur)
+            continue
+        label = "%-*s  %-8s %-7s " % (w, sid + ("@" + node if node else ""), r["type"],
+                                     "" if node else "shared")
+        if r.get("offline"):
+            print("  %s%s" % (label, paint("node offline - skipped", NA)))
+            if cur:
+                keep(cur)
+            continue
+        asked += 1
         if cur:
-            state, hint, valid = paint("configured: %s" % cur, OK), "Enter=keep  s=ssd  h=hdd  a=auto", "shab "
+            state, hint, valid = paint("configured: %s" % cur, OK), \
+                "Enter=keep  s=ssd  h=hdd  a=auto", "shab "
         elif media in ("ssd", "hdd"):
-            state, hint, valid = paint("detected: %s" % media, OK) + " (%s)" % how, \
+            state, hint, valid = paint("detected: %s" % media, OK) + " (%s)" % r["how"], \
                 "Enter=keep  s=ssd  h=hdd", "sh "
         else:
             state, hint, valid = paint("unknown", OPT), "s=ssd  h=hdd  Enter=skip", "sh "
-        label = "%-*s  %-8s %-7s %s" % (w, sid, typ, "shared" if shared else "", state)
-        ch = read_key("  %s\n      %s: " % (label, hint), valid, " ")
+        ch = read_key("  %s%s\n      %s: " % (label, state, hint), valid, " ")
         choice = {"s": "ssd", "h": "hdd"}.get(ch)
-        if choice and not (choice == media and not cur):   # same as detected: no override
-            entries[sid] = choice
-        elif choice and cur:
-            entries[sid] = choice
+        if choice and not (choice == media and not cur):   # same as detected: no entry
+            keep(choice)
         elif ch == " " and cur:
-            entries[sid] = cur
-    for sid, v in configured.items():      # keep overrides for storages not listed here
-        if sid not in dict((r[0], 1) for r in rows):
-            entries.setdefault(sid, v)
-    new = set_storage_section(text, entries)
-    d = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".qmlint.conf.", dir=d)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(new)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+            keep(cur)
+    if missing and not asked:
+        print(paint("✓ Nothing to configure - every storage of this cluster is detected or "
+                    "configured.", OK))
+        if existed:
+            return
+    listed = set(r["sid"] for r in rows)
+    local_ids = set(r["sid"] for r in rows if r["node"])
+    for sid, v in STORAGE_MEDIA.items():   # keep entries for storages not listed here
+        if sid not in listed:
+            glob.setdefault(sid, v)
+    text = set_keys(text, "storage", dict((k, v) for k, v in glob.items()
+                                          if k not in local_ids), drop=lambda k: True)
+    sections = set(s[5:] for s in re.findall(r"^\[(node:[^\]]+)\]", text, re.M))
+    for n in sorted(set(per_node) | sections):
+        text = set_keys(text, "node:" + n, per_node.get(n, {}),
+                        drop=lambda k: "." not in k)
+    write_config(path, text)
+    entries = ["%s=%s" % kv for kv in sorted(glob.items()) if kv[0] not in local_ids] + \
+        ["%s@%s=%s" % (s, n, v) for n in sorted(per_node) for s, v in sorted(per_node[n].items())]
     print()
     print(paint("✓ %s %s" % ("Updated" if existed else "Created", path), OK) +
-          (" - storage overrides: %s" % ", ".join("%s=%s" % kv for kv in sorted(entries.items()))
-           if entries else " - no storage overrides needed"))
+          (" - storage settings: %s" % ", ".join(entries) if entries
+           else " - no storage settings needed"))
     print("Re-run anytime with 'qmlint --init'; all other settings: %s" % path)
 
 
@@ -5651,7 +5896,7 @@ ARG_DEFAULTS = {
     "skip": None, "shutdown_timeout": 300, "ssd_storage": None, "hdd_storage": None,
     "verbose": False, "no_agent": False, "refresh": False, "vm": False, "ct": False,
     "reason": None, "until": None, "no_ssh": False, "fqdn": False, "wide": False,
-    "color": "auto", "name_width": 24, "workers": 8, "config": CONFIG_PATH,
+    "color": "auto", "name_width": 24, "workers": 8, "config": None, "missing": False,
     "print_config": False, "init": False, "update": False, "yes": False,
     "no_update_check": False,
 }
@@ -5713,14 +5958,18 @@ def _grp_common(ap, setup=False):
     g = ap.add_argument_group("Setup and updates" if setup else "General")
     if setup:
         g.add_argument("--init", action="store_true",
-                       help="interactive setup: declare SSD/HDD storages, writes the config")
+                       help="interactive setup: SSD/HDD of the storages of all nodes, "
+                            "writes the cluster config")
+        g.add_argument("--missing", action="store_true",
+                       help="with --init: only ask what is neither detected nor configured")
         g.add_argument("--print-config", action="store_true",
                        help="print a commented config template")
         g.add_argument("--update", action="store_true",
                        help="check for a new signed release and offer to install it")
         g.add_argument("--yes", action="store_true", help="with --update: install without asking")
-    g.add_argument("--config", default=CONFIG_PATH, metavar="FILE",
-                   help="config file (default %s)" % CONFIG_PATH)
+    g.add_argument("--config", default=None, metavar="FILE",
+                   help="config file (default: /etc/pve/qmlint/qmlint.conf, cluster-wide; "
+                        "/etc/qmlint.conf on hosts without /etc/pve)")
     g.add_argument("--color", choices=["auto", "always", "never"], default="auto")
     g.add_argument("--no-update-check", action="store_true", help="skip the update check")
     g.add_argument("-V", "--version", action="version", version="qmlint " + __version__)
@@ -5882,6 +6131,8 @@ def main():
         return
     USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
                                            and os.environ.get("NO_COLOR") is None)
+    args.config = resolve_config(args, interactive=args.init or (
+        sys.stdin.isatty() and sys.stdout.isatty()))
     load_config(args.config)
     if "name_width" in UPDATE_CFG and args.name_width == 24:
         args.name_width = UPDATE_CFG["name_width"]
@@ -5898,7 +6149,7 @@ def main():
     if args.init:
         if not shutil.which("pvesh"):
             sys.exit("pvesh not found - run this on a Proxmox VE node.")
-        run_init(args.config)
+        run_init(args.config, missing=args.missing)
         return
     if args.update:
         USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())

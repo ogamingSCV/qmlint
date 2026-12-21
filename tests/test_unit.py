@@ -92,17 +92,21 @@ class TestConfigFiles(unittest.TestCase):
         self.assertEqual(pend, {"boot": "order=scsi0"})
         self.assertEqual(deletes, {"onboot", "tags"})
 
-    def test_set_storage_section_keeps_comments(self):
+    def test_set_keys_keeps_comments(self):
         text = Q.CONFIG_TEMPLATE
-        new = Q.set_storage_section(text, {"san01": "ssd", "nas": "hdd"})
+        new = Q.set_keys(text, "storage", {"san01": "ssd", "nas": "hdd"}, drop=lambda k: True)
         block = new[new.index("[storage]"):new.index("[tags]")]
-        self.assertIn("# Storage media for storages", block)
+        self.assertIn("# Storage media for shared storages", block)
         self.assertIn("nas = hdd", block)
         self.assertIn("san01 = ssd", block)
-        again = Q.set_storage_section(new, {"san01": "hdd"})
+        again = Q.set_keys(new, "storage", {"san01": "hdd"}, drop=lambda k: True)
         block = again[again.index("[storage]"):again.index("[tags]")]
         self.assertNotIn("nas = hdd", block)
         self.assertIn("san01 = hdd", block)
+        # new section at the end; drop only bare keys (node settings stay)
+        n = Q.set_keys(again, "node:pve1", {"local-zfs": "ssd", "update.proxy": "http://p"})
+        n = Q.set_keys(n, "node:pve1", {"local-zfs": "hdd"}, drop=lambda k: "." not in k)
+        self.assertTrue(n.endswith("[node:pve1]\nupdate.proxy = http://p\nlocal-zfs = hdd\n"))
 
     def test_config_template_loads_cleanly(self):
         q = load_qmlint()

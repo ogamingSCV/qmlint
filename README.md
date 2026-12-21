@@ -23,11 +23,11 @@ curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.s
 
 Or copy `setup.sh` to the host and run `bash setup.sh`. The installer downloads the latest
 release, **verifies its signature**, installs `/usr/local/sbin/qmlint` and adds bash
-completion. On the first install it runs a short onboarding (`qmlint --init`): it lists all
-storages that can hold VM disks, shows which ones it detected as SSD or HDD, and asks about
-the ones it cannot detect (SAN/FC/iSCSI LUNs, NFS, directories). The answers go into
-`/etc/qmlint.conf`. Running `setup.sh` again updates qmlint and keeps your config; run
-`qmlint --init` anytime to change the storage answers.
+completion. It then runs a short onboarding (`qmlint --init --missing`): it asks only about
+storages it cannot detect as SSD or HDD (SAN/FC/iSCSI LUNs, NFS, directories) and that are
+not configured yet. The settings are cluster-wide (`/etc/pve/qmlint/qmlint.conf`), so on the
+second and third node there is usually nothing left to ask. Running `setup.sh` again updates
+qmlint and keeps the settings; `qmlint --init` goes through all storages of all nodes again.
 
 Requirements: Proxmox VE 7+ (Python 3 and OpenSSH are part of every installation).
 
@@ -183,12 +183,17 @@ again. Unlike `[checks] ignore` in the config, exceptions are per guest and stay
 
 ## Configuration
 
-`/etc/qmlint.conf` holds everything specific to a host or customer and is never touched by
-updates. Print the commented template with `qmlint --print-config`. Examples:
+`/etc/pve/qmlint/qmlint.conf` holds everything specific to a cluster or customer, is the same
+on every node and is never touched by updates (`/etc/qmlint.conf` on hosts without
+`/etc/pve`). Print the commented template with `qmlint --print-config`. Examples:
 
 ```ini
 [storage]
-san01 = ssd                 # media qmlint cannot detect (SAN, NFS, iSCSI)
+san01 = ssd                 # shared storages qmlint cannot detect (SAN, NFS, iSCSI)
+
+[node:pve02]
+local-zfs = hdd             # local storages: per node (same name, different disks)
+update.proxy = http://proxy2.example.local:3128   # any setting, only when run on pve02
 
 [tags]
 nonprod = test, dev, schulung
@@ -199,6 +204,15 @@ ignore = ssd, ksm           # checks this host does not care about
 [update]
 proxy = http://proxy.example.local:3128
 ```
+
+`qmlint --init` asks about the storages of every node at once (other nodes are detected over
+SSH): shared storages go to `[storage]`, local ones to `[node:<name>]`. Order of precedence
+for storage media: `--ssd-storage`/`--hdd-storage`, `[node:<name>]`, `[storage]`, detection.
+
+A node that still has an old `/etc/qmlint.conf` is offered to move it (`[Y/n]`, shows what
+goes where): local storages into its `[node:<name>]` section, shared ones into `[storage]`,
+settings that differ from the cluster value become node settings - nothing is lost, and
+existing cluster values are never overwritten. Without a terminal (cron) nothing is written.
 
 ## Updates
 
