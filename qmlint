@@ -47,6 +47,8 @@ Colors: green = compliant   yellow = optional   red = must change
 import argparse
 import configparser
 import datetime
+import glob
+import grp
 import json
 import os
 import re
@@ -396,7 +398,8 @@ HIDE_ALWAYS = set()
 SNAP_CFG = {"warn_days": 30, "max_days": 90, "max_count": 5}
 CPU_CFG = {"prefer": "host"}
 UNPRIV_CFG = {"storage": None}        # backup storage for --fix --only unpriv
-CONFIG_IN_USE = [None]                # config file of this run (for saving settings)          # --fix cpu: host where possible, or the common level
+CONFIG_IN_USE = [None]                # config file of this run (for saving settings)
+COMPLETION_CFG = {"group": "sudo"}    # group that may read the guest-name cache          # --fix cpu: host where possible, or the common level
 UPDATE_CFG = {"enabled": True, "proxy": None}
 
 FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
@@ -5154,6 +5157,25 @@ def storage_avail(node, sid):
         return None
 
 
+PROTECT_WAIT = float(os.environ.get("QMLINT_PROTECT_WAIT", "5"))
+
+
+def protect_backup(node, sid, volid, tries=24):
+    """Set the protected flag after the backup. Not via 'vzdump --protected': on a PBS
+    datastore with 'Verify New' the verification locks the snapshot right after the upload,
+    vzdump's attempt fails with 400 and the whole job counts as failed. Retried here until
+    the verification has released the lock (up to 2 minutes)."""
+    for i in range(tries):
+        try:
+            pvesh("set", "/nodes/%s/storage/%s/content/%s" % (node, sid, volid),
+                  {"protected": 1})
+            return True
+        except PveshError:
+            if i + 1 < tries:
+                time.sleep(PROTECT_WAIT)
+    return False
+
+
 def newest_backup(node, sid, vmid):
     try:
         res = pvesh("get", "/nodes/%s/storage/%s/content" % (node, sid),
@@ -5232,8 +5254,7 @@ def _unpriv_action(ct, timeout):
         try:
             run_task("create", "/nodes/%s/vzdump" % ct.node, {
                 "vmid": ct.vmid, "storage": sid, "mode": "stop", "compress": "zstd",
-                "remove": 0, "protected": 1,
-                "notes-template": "qmlint: before the unprivileged conversion"},
+                "remove": 0, "notes-template": "qmlint: before the unprivileged conversion"},
                 timeout=6 * 3600)
         except PveshError as e:
             print(paint("    backup failed: %s - nothing changed" % e, BAD))
@@ -5244,7 +5265,11 @@ def _unpriv_action(ct, timeout):
             print(paint("    backup archive not found on %s - nothing changed" % sid, BAD))
             start_again()
             return False
-        print("    backup: %s (protected)" % volid)
+        if protect_backup(ct.node, sid, volid):
+            print("    backup: %s (protected)" % volid)
+        else:
+            print(paint("    backup: %s - NOT protected (protect it by hand, or a backup job's "
+                        "retention may prune it later)" % volid, OPT))
 
         def rollback(reason):
             print(paint("    %s - restoring the original backup ..." % reason, BAD))
@@ -6522,6 +6547,12 @@ CONFIG_TEMPLATE = """\
 # supports. 'level' = always the common level (VMs can move to new, different nodes later).
 #prefer = host
 
+[completion]
+# 'sudo qmlint <Tab>' runs as your own user, who cannot read /etc/pve. qmlint therefore keeps
+# the guest names in /var/cache/qmlint/names, readable only by root and this group (the users
+# allowed to run sudo). Empty = root only.
+#group = sudo
+
 [unpriv]
 # Backup storage for 'qmlint --fix --only unpriv' (privileged -> unprivileged CTs). Asked
 # and saved here on first use.
@@ -6671,6 +6702,8 @@ def load_config(path):
             CPU_CFG["prefer"] = p
         else:
             warn("[cpu] prefer must be host or level")
+    if cp.has_section("completion"):
+        COMPLETION_CFG["group"] = (cp["completion"].get("group") or "").strip() or None
     if cp.has_section("unpriv"):
         UNPRIV_CFG["storage"] = (cp["unpriv"].get("storage") or "").strip() or None
     if cp.has_section("snapshots"):
@@ -7201,6 +7234,184 @@ def offer_update(upd, args, explicit=False):
 # Command line: one parser per sub-command, options grouped by purpose
 # --------------------------------------------------------------------------
 
+COMPLETION_PATH = os.environ.get("QMLINT_COMPLETION", "/etc/bash_completion.d/qmlint")
+COMPLETION_SCRIPT = r"""# bash completion for qmlint - written by qmlint and refreshed when qmlint updates.
+# Lists (categories, checks, options, runs) come from qmlint itself, so they always match
+# the installed version.
+_qmlint() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local cmd="" npos=0 fix="" i w
+  local vopts=" --color --config --skip --only --shutdown-timeout --ssd-storage --hdd-storage --name-width --workers --reason --until --os "
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    w="${COMP_WORDS[i]}"
+    case "$w" in
+      --fix) fix=1 ;;
+      --only) [[ "${COMP_WORDS[i+1]}" != -* ]] && ((i++)) ;;
+      -*) [[ "$vopts" == *" $w "* ]] && ((i++)) ;;
+      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo " == *" $w "* ]]; then
+           cmd="$w"
+         else
+           ((npos++))
+         fi ;;
+    esac
+  done
+  case "$prev" in
+    --only|--skip|--os)
+      local pre="" word="$cur" out=()
+      if [[ "$cur" == *,* ]]; then pre="${cur%,*},"; word="${cur##*,}"; fi
+      for w in $(qmlint --_complete "${prev#--}" 2>/dev/null); do
+        [[ ",$pre" == *",$w,"* ]] || out+=("$w")
+      done
+      COMPREPLY=( $(compgen -P "$pre" -W "${out[*]}" -- "$word") )
+      compopt -o nospace 2>/dev/null       # type ',' for the next one
+      return ;;
+    --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
+    --config) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
+    --ssd-storage|--hdd-storage)
+      COMPREPLY=( $(compgen -W "$(qmlint --_complete storages 2>/dev/null)" -- "$cur") ); return ;;
+    --shutdown-timeout|--name-width|--workers|--reason|--until) return ;;
+  esac
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "$(qmlint --_complete options 2>/dev/null)" -- "$cur") )
+    return
+  fi
+  local words=""
+  case "$cmd" in
+    explain) COMPREPLY=( $(compgen -W "$(qmlint --_complete checks 2>/dev/null)" -- "$cur") )
+             return ;;
+    accept|unaccept)
+      if [[ $npos -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$(qmlint --_complete checks 2>/dev/null)" -- "$cur") )
+        return
+      fi
+      [[ $npos -gt 1 ]] && return ;;
+    accepted) return ;;
+    undo|redo) [[ $npos -eq 0 ]] && words="last $(qmlint --_complete runs 2>/dev/null)" ;;
+    "")
+      # first word: Tab alone lists the commands; with a prefix, commands and guests
+      if [[ $npos -eq 0 && -z "$fix" ]]; then
+        if [[ -z "$cur" ]]; then
+          COMPREPLY=( $(compgen -W "$(qmlint --_complete commands 2>/dev/null)" -- "") )
+          return
+        fi
+        words="$(qmlint --_complete commands 2>/dev/null)"
+      fi ;;
+  esac
+  local names cache="${QMLINT_CACHE_DIR:-/var/cache/qmlint}/names"
+  names="$(grep -h -e '^name:' -e '^hostname:' /etc/pve/nodes/*/qemu-server/*.conf \
+          /etc/pve/nodes/*/lxc/*.conf 2>/dev/null | sed 's/^[a-z]*: *//; s/\..*//' | sort -u)"
+  # /etc/pve is root-only: 'sudo qmlint <Tab>' as a normal user reads the name cache
+  # (root:sudo 0640, written by every qmlint run)
+  [[ -z "$names" && -r "$cache" ]] && names="$(< "$cache")"
+  COMPREPLY=( $(compgen -W "$words $names" -- "$cur") )
+}
+complete -F _qmlint qmlint
+"""
+
+
+def complete_words(kind):
+    """Word lists for the bash completion ('qmlint --_complete <kind>')."""
+    if kind == "only":
+        return ALL_CATEGORIES
+    if kind == "skip":
+        return FIX_CATEGORIES
+    if kind == "os":
+        return list(OS_FAMILIES)
+    if kind == "checks":
+        return CHECK_KEYS
+    if kind == "commands":
+        return [c for c, _ in COMMANDS]
+    if kind == "options":
+        out = []
+        for c in [None] + [c for c, _ in COMMANDS]:
+            for a in build_parser(c)._actions:
+                out += [o for o in a.option_strings if not o.startswith("--_")]
+        return sorted(set(out), key=lambda o: (o.startswith("--"), o))
+    if kind == "storages":
+        try:
+            return sorted(read_storages())
+        except (OSError, ValueError):
+            return []
+    if kind == "runs":
+        runs = []
+        for e in read_changes():
+            if e["run"] not in runs:
+                runs.append(e["run"])
+        return runs[-20:]
+    return []
+
+
+def guest_names():
+    """Short names of all guests (for the completion cache), straight from /etc/pve."""
+    names = set()
+    for kind, key in (("qemu-server", "name"), ("lxc", "hostname")):
+        for path in glob.glob(os.path.join(PVE_DIR, "nodes", "*", kind, "*.conf")):
+            name, tpl = None, False
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("["):
+                            break
+                        if line.startswith(key + ":"):
+                            name = line.split(":", 1)[1].strip().split(".")[0]
+                        elif re.match(r"^template:\s*1", line):
+                            tpl = True
+            except OSError:
+                pass
+            if name and not tpl:
+                names.add(name)
+    return sorted(n for n in names if n)
+
+
+def write_names_cache():
+    """CACHE_DIR/names for 'sudo qmlint <Tab>': readable by root and [completion] group
+    (default 'sudo', the users who may run qmlint anyway); only root if that group does not
+    exist. Rewritten only when the names changed."""
+    path = os.path.join(CACHE_DIR, "names")
+    text = "".join(n + "\n" for n in guest_names())
+    try:
+        gid = grp.getgrnam(COMPLETION_CFG["group"]).gr_gid if COMPLETION_CFG["group"] else None
+    except KeyError:
+        gid = None
+    mode = 0o640 if gid is not None else 0o600
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text and st.st_gid == (gid if gid is not None else st.st_gid) \
+                    and st.st_mode & 0o777 == mode:
+                return
+    except OSError:
+        pass
+    if not text:
+        return
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".names.", dir=CACHE_DIR)   # 0600 from the start
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        if gid is not None:
+            try:
+                os.chown(tmp, 0, gid)
+                os.chmod(tmp, mode)
+            except OSError:
+                pass                                    # not root (tests): stays 0600
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def refresh_completion():
+    """Keep an installed completion file in line with this version (after self-updates);
+    files that were never installed are not created."""
+    try:
+        with open(COMPLETION_PATH, encoding="utf-8") as f:
+            if f.read() == COMPLETION_SCRIPT:
+                return
+        write_config(COMPLETION_PATH, COMPLETION_SCRIPT)
+    except OSError:
+        pass
+
+
 COMMANDS = [
     ("show", "one or more guests in detail: facts, every check, how to fix each finding"),
     ("explain", "what a check means, why it matters, how to fix it"),
@@ -7451,6 +7662,12 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--_collect":     # remote side of ssh_collect
         collect_node(json.loads(sys.argv[2]))
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "--_complete":    # bash completion lists
+        print(" ".join(complete_words(sys.argv[2])))
+        return
+    if sys.argv[1:] == ["--print-completion"]:
+        sys.stdout.write(COMPLETION_SCRIPT)
+        return
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
                   "--hdd-storage", "--name-width", "--workers", "--reason", "--until", "--os"}
@@ -7477,6 +7694,8 @@ def main():
         sys.stdin.isatty() and sys.stdout.isatty()))
     load_config(args.config)
     CONFIG_IN_USE[0] = args.config
+    refresh_completion()
+    write_names_cache()
     if "name_width" in UPDATE_CFG and args.name_width == 24:
         args.name_width = UPDATE_CFG["name_width"]
 

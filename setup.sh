@@ -124,41 +124,7 @@ else
 fi
 
 if [[ -d "$(dirname "$COMPLETION")" && -w "$(dirname "$COMPLETION")" ]]; then
-  cat > "$COMPLETION" <<'EOF'
-# bash completion for qmlint (installed by setup.sh)
-_qmlint() {
-  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
-  if [[ ( "${COMP_WORDS[1]}" == "explain" && $COMP_CWORD -ge 2 ) ||
-        ( "${COMP_WORDS[1]}" =~ ^(accept|unaccept)$ && $COMP_CWORD -eq 3 ) ]]; then
-    COMPREPLY=( $(compgen -W "agent eol qemu ostype tag machine cpu fw scsihw bus unused cache
-      discard iothread ssd balloon ksm cd nic boot onboot snap backup ha lock priv nesting docker
-      mpbackup bind raw" -- "$cur") )
-    return
-  fi
-  case "$prev" in
-    --only|--skip)
-      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin cpu efidisk tpm balloon unlock mpbackup nesting keyctl snapshot unused nic diskbackup bus winscsi machine raw qemu unpriv privnesting" -- "$cur") )
-      return ;;
-    --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
-    --os) COMPREPLY=( $(compgen -W "windows linux bsd other" -- "$cur") ); return ;;
-    --config) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
-  esac
-  if [[ "$cur" == -* ]]; then
-    COMPREPLY=( $(compgen -W "--fix --only --skip --now -i --interactive -v --verbose --wide --fqdn
-      --no-agent --color --config --update --yes --version --print-config --no-update-check
-      --vm --ct --os --no-ssh --refresh --reason --until
-      --ssd-storage --hdd-storage --shutdown-timeout --name-width --workers --help" -- "$cur") )
-    return
-  fi
-  local names
-  names=$(grep -h -e '^name:' -e '^hostname:' /etc/pve/nodes/*/qemu-server/*.conf \
-          /etc/pve/nodes/*/lxc/*.conf 2>/dev/null | sed 's/^[a-z]*: *//; s/\..*//' | sort -u)
-  [[ "${COMP_WORDS[1]}" =~ ^(undo|redo)$ && $COMP_CWORD -eq 2 ]] && names="last $names"
-  [[ $COMP_CWORD -eq 1 ]] && names="show explain accept unaccept accepted log undo redo $names"
-  COMPREPLY=( $(compgen -W "$names" -- "$cur") )
-}
-complete -F _qmlint qmlint
-EOF
+  "$DEST" --print-completion > "$COMPLETION"
   ok "Bash completion installed (new shells: 'qmlint dc<TAB>')"
 fi
 

@@ -23,7 +23,10 @@ curl -fsSL https://github.com/ogamingSCV/qmlint/releases/latest/download/setup.s
 
 Or copy `setup.sh` to the host and run `bash setup.sh`. The installer downloads the latest
 release, **verifies its signature**, installs `/usr/local/sbin/qmlint` and adds bash
-completion. It then runs a short onboarding (`qmlint --init --missing`): it asks only about
+completion (`qmlint <Tab>` lists the commands, `--only <Tab>` the fix categories, also in
+comma lists; qmlint refreshes the completion file itself after updates). Guest names for
+`sudo qmlint <Tab>` come from `/var/cache/qmlint/names` (your user cannot read `/etc/pve`),
+which every run writes as root:sudo 0640 - group via `[completion] group`. It then runs a short onboarding (`qmlint --init --missing`): it asks only about
 storages it cannot detect as SSD or HDD (SAN/FC/iSCSI LUNs, NFS, directories) and that are
 not configured yet. The settings are cluster-wide (`/etc/pve/qmlint/qmlint.conf`), so on the
 second and third node there is usually nothing left to ask. Running `setup.sh` again updates

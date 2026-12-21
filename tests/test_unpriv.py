@@ -59,7 +59,9 @@ class TestUnpriv(UnprivCase):
         self.assertIn("✓ unprivileged, running, systemd running", out)
         (dump, dp), (rest, rp) = self.creates()
         self.assertEqual(dump, "/nodes/pve2/vzdump")
-        self.assertEqual((dp["mode"], dp["protected"], dp["storage"]), ("stop", "1", "nas"))
+        self.assertEqual((dp["mode"], dp["storage"]), ("stop", "nas"))
+        self.assertNotIn("protected", dp)            # set afterwards (PBS 'Verify New' race)
+        self.assertIn(" (protected)", out)
         self.assertEqual(rest, "/nodes/pve2/lxc")
         self.assertEqual((rp["unprivileged"], rp["force"], rp["rootfs"], rp["mp0"]),
                          ("1", "1", "ceph:16", "ceph:20,mp=/builds,backup=1"))
@@ -87,6 +89,19 @@ class TestUnpriv(UnprivCase):
         self.assertIn("original (privileged) CT restored", out)
         self.assertNotIn("unprivileged: 1", self.c.conf(307))
         self.assertEqual([p["unprivileged"] for _, p in self.creates()[1:]], ["1", "0"])
+
+    def test_protect_retried(self):
+        self.c.patch_state(lambda st: st.__setitem__("protect_fail", 2))
+        out = self.convert(QMLINT_PROTECT_WAIT="0.1")
+        self.assertIn(" (protected)", out)
+        self.assertIn("✓ unprivileged", out)
+
+    def test_protect_fails_conversion_continues(self):
+        self.c.patch_state(lambda st: st.__setitem__("protect_fail", 99))
+        out = self.convert(QMLINT_PROTECT_WAIT="0.01")
+        self.assertIn("NOT protected (protect it by hand", out)
+        self.assertIn("✓ unprivileged", out)
+        self.assertIn("unprivileged: 1", self.c.conf(307))
 
     def test_degraded_is_ok(self):
         out = self.convert(QMLINT_TEST_SYSTEMD="degraded")

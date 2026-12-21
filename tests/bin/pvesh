@@ -165,6 +165,21 @@ def main():
             out({})
         fail("QEMU guest agent is not running", 500)
 
+    m = re.match(r"^/nodes/([^/]+)/storage/([^/]+)/content/(.+)$", path)
+    if method == "set" and m:
+        left = state.get("protect_fail", 0)
+        if left:                       # PBS verification still holds the lock
+            state["protect_fail"] = left - 1
+            with open(STATE, "w") as f:
+                json.dump(state, f)
+            fail("400 Bad Request: unable to acquire lock on snapshot directory", 500)
+        for b in state.get("backups", []):
+            if b["volid"] == m.group(3):
+                b.update(params)
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        out(None)
+
     m = re.match(r"^/nodes/([^/]+)/vzdump$", path)
     if method == "create" and m:
         import time
