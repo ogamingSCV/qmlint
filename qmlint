@@ -62,7 +62,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 # Self-update: releases are signed with this SSH key (ssh-keygen -Y sign -n qmlint)
 REPO = "ogamingSCV/qmlint"
@@ -2083,9 +2083,11 @@ def gather(args, only_ids=None, progress=None, select=None):
                   "via SSH" if use_ssh else "via API")
         P.counter("node:" + n, n, sum(1 for g in guests if g.node == n),
                   lambda i, t, n=n: "%d/%d guests · %s" % (i, t, how[n]) if i < t
-                  else "%d guests · %s" % (t, how[n]))
-    P.counter("storage", "Storage media", len(pairs),
-              lambda i, t: "%d/%d storages" % (i, t) if i < t else "%d storages" % t)
+                  else "%d guest%s · %s" % (t, "" if t == 1 else "s", how[n]))
+    if pairs:                           # no line at all when no VM disk needs probing
+        P.counter("storage", "Storage media", len(pairs),
+                  lambda i, t: "%d/%d storages" % (i, t) if i < t
+                  else "%d storage%s" % (t, "" if t == 1 else "s"))
     status_api = {}
     status_lock = threading.Lock()
 
@@ -2200,7 +2202,9 @@ def gather(args, only_ids=None, progress=None, select=None):
         if p[0] in offline:
             P.tick("storage")
     cached = sum(1 for k in pairs if probe.notes.get(k, "").endswith("(cached)"))
-    P.done("storage", "%d storages%s" % (len(pairs), " · %d cached" % cached if cached else ""))
+    if pairs:
+        P.done("storage", "%d storage%s%s" % (len(pairs), "" if len(pairs) == 1 else "s",
+                                             " · %d cached" % cached if cached else ""))
     for g in guests:
         for (node, sid), m in found.items():
             if node == g.node:
