@@ -3864,29 +3864,33 @@ def run_fix(vms, storages, args, ids):
     else:
         chosen = dict((v.vmid, items) for v, items, _ in planned)
 
-    plans, lazy = [], set()
-    for v, items, warns in planned:
-        its = chosen.get(v.vmid, [])
-        notes = [i.note for i in its if i.note]
-        plans.append((v, compute_changes(v, its), [i.change for i in its],
-                      [] if args.interactive else warns + notes))
-        if any(i.cat not in IMMEDIATE for i in its):
-            lazy.add(v.vmid)
+    def build(cats=None):
+        """(plans, lazy ids, todo, restart) for the chosen items, optionally only cats."""
+        plans, lazy = [], set()
+        for v, items, warns in planned:
+            its = [i for i in chosen.get(v.vmid, []) if cats is None or i.cat in cats]
+            notes = [i.note for i in its if i.note]
+            plans.append((v, compute_changes(v, its), its,
+                          [] if args.interactive or cats is not None else warns + notes))
+            if any(i.cat not in IMMEDIATE for i in its):
+                lazy.add(v.vmid)
+        todo = [p for p in plans if p[1]]
+        restart = [p[0] for p in plans if args.now and p[0].status == "running"
+                   and (p[0].vmid in lazy or p[0].pend_keys)]
+        return plans, lazy, todo, restart
 
-    todo = [p for p in plans if p[1]]
-    restart = [p[0] for p in plans if args.now and p[0].status == "running"
-               and (p[0].vmid in lazy or p[0].pend_keys)]
-
+    plans, lazy, todo, restart = build()
     print()
     print(paint("═══ %s ═══" % ("Selected changes" if args.interactive else "Fix plan"), "hdr"))
-    for v, changes, desc, warns in plans:
+    cw = max([len(i.cat) for p in plans for i in p[2]] or [0]) + 2
+    for v, changes, its, warns in plans:
         if not changes and not warns and v not in restart:
             continue
         print(paint("%d %s" % (v.vmid, v.name), "bold") + "  [%s, %s]" % (v.node, v.status))
         if v.pend_keys:
             print("   " + paint("⟳ already pending: " + ", ".join(sorted(v.pend_keys)), PEND))
-        for d in desc:
-            print("   + " + d)
+        for i in its:
+            print("   + " + paint(("[%s]" % i.cat).ljust(cw), NA) + " " + i.change)
         for w in warns:
             print("   " + paint("! " + w, OPT))
         what = "VM" if v.kind == "qemu" else "CT"
@@ -3900,20 +3904,42 @@ def run_fix(vms, storages, args, ids):
         print("Nothing to change for the selected guest(s).")
         return
     print()
-    nchg = sum(len(p[2]) for p in todo)
-    nvm = sum(1 for p in todo if p[0].kind == "qemu")
-    nct = len(todo) - nvm
-    print("Summary: %s with %d change(s)   (manual items like disk bus, NIC model, machine "
-          "type, firmware, privileged CTs are not touched)" % (
-              ", ".join(x for x in ("%d VM(s)" % nvm if nvm or not nct else "",
-                                    "%d CT(s)" % nct if nct else "") if x), nchg))
 
-    if not confirm("Type 'yes' to apply these changes (anything else aborts): "):
-        print("Aborted, nothing changed.")
-        return
+    def summary(todo):
+        nchg = sum(len(p[2]) for p in todo)
+        nvm = sum(1 for p in todo if p[0].kind == "qemu")
+        nct = len(todo) - nvm
+        return "%s with %d change(s)" % (", ".join(x for x in (
+            "%d VM(s)" % nvm if nvm or not nct else "", "%d CT(s)" % nct if nct else "") if x),
+            nchg)
+    print("Summary: %s   (manual items like disk bus, NIC model, machine type, firmware, "
+          "privileged CTs are not touched)" % summary(todo))
+
+    present = [c for c in FIX_CATEGORIES if any(i.cat == c for p in todo for i in p[2])]
+    try:
+        ans = input("Type 'yes' to apply all, category names (e.g. %s) for only those, "
+                    "anything else aborts: " % ",".join(present[:2] or ["onboot"])).strip()
+    except EOFError:
+        ans = ""
+    if ans != "yes":
+        cats = set(c.strip().lower() for c in ans.split(",") if c.strip())
+        if not cats & set(FIX_CATEGORIES):          # 'no', Enter, anything else
+            print("Aborted, nothing changed.")
+            return
+        unknown = sorted(c for c in cats if c not in present)
+        if unknown:
+            print("Not in this plan: %s (categories here: %s) - aborted, nothing changed." % (
+                ", ".join(unknown), ", ".join(present)))
+            return
+        had_restart = bool(restart)
+        plans, lazy, todo, restart = build(cats)
+        print("Applying only %s: %s" % (", ".join(c for c in present if c in cats),
+                                        summary(todo)))
+        if had_restart and not restart:
+            print("--now: no restart needed for this selection.")
 
     changed_ids = []
-    for v, changes, desc, warns in todo:
+    for v, changes, its, warns in todo:
         try:
             pvesh("set", api_base(v) + "/config", changes)
             print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))

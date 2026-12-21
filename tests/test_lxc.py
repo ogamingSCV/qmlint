@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import unittest
 
 from fixture import Cluster
@@ -163,10 +164,13 @@ class TestCtFix(unittest.TestCase):
             p = run(c, "--ct", "--fix", input="yes\n")
             self.assertEqual(p.returncode, 0, p.stderr)
             plan = p.stdout[p.stdout.index("═══ Fix plan"):]
-            for s in ("+ mp0: backup=1 (local-zfs:subvol-301-disk-1 -> /var/lib/docker)",
-                      "+ features: keyctl=1,nesting=1 (Docker)",
-                      "+ ostype: ubuntu → debian (Debian 12)", "+ onboot: no → yes",
-                      "! privileged CT - convert manually",
+            for cat, s in (("mpbackup", "mp0: backup=1 (local-zfs:subvol-301-disk-1 -> "
+                                        "/var/lib/docker)"),
+                           ("keyctl", "features: keyctl=1,nesting=1 (Docker)"),
+                           ("ostype", "ostype: ubuntu → debian (Debian 12)"),
+                           ("onboot", "onboot: no → yes")):
+                self.assertRegex(plan, r"\+ \[%s\]\s+%s" % (cat, re.escape(s)))
+            for s in ("! privileged CT - convert manually",
                       "CT is running: most changes become pending until a restart",
                       "Summary: 3 CT(s) with 4 change(s)"):
                 self.assertIn(s, plan)
@@ -188,7 +192,7 @@ class TestCtFix(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(conf.replace("features: nesting=1\n", ""))
             p = run(c, "--fix", "dns01", "--only", "nesting", input="no\n")
-            self.assertIn("+ features: nesting=1 (Debian 12)", p.stdout)
+            self.assertRegex(p.stdout, r"\+ \[nesting\]\s+features: nesting=1 \(Debian 12\)")
             self.assertIn("Aborted, nothing changed.", p.stdout)
             self.assertEqual([x for x in c.calls() if x["method"] == "set"], [])
 

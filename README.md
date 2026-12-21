@@ -46,6 +46,7 @@ qmlint explain                  # list of all checks
 qmlint explain discard          # what a check means, why it matters, how to fix it
 
 qmlint --fix                    # plan all safe fixes, apply after typing 'yes'
+                                # (or category names from the plan, e.g. 'onboot,tag')
 qmlint --fix -i                 # ask y/N per change: needed changes first, then optional ones
 qmlint --fix --only             # pick fix categories from a menu (with affected VM counts)
 qmlint --fix --only discard,tag # one category (or several) for all VMs in one go

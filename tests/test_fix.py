@@ -129,6 +129,30 @@ class TestFixSelection(FixCase):
         self.assertEqual(sets(self.c), {})
 
 
+class TestFixPromptCategories(FixCase):
+    def test_plan_shows_categories(self):
+        p = run(self.c, "--fix", "dc1", input="\n")
+        self.assertRegex(p.stdout, r"\+ \[onboot\]\s+onboot: no → yes")
+        self.assertRegex(p.stdout, r"\+ \[cdrom\]\s+ide2: eject")
+        self.assertIn("category names (e.g. ", p.stdout)
+
+    def test_only_typed_categories_applied(self):
+        p = run(self.c, "--fix", "dc1", input="onboot, cdrom\n")
+        self.assertIn("Applying only onboot, cdrom: 1 VM(s) with 2 change(s)", p.stdout)
+        self.assertEqual(sets(self.c), {101: {"onboot": "1", "ide2": "none,media=cdrom"}})
+
+    def test_category_not_in_plan_aborts(self):
+        p = run(self.c, "--fix", "dc1", input="onboot,keyctl\n")
+        self.assertIn("Not in this plan: keyctl", p.stdout)
+        self.assertEqual(sets(self.c), {})
+
+    def test_now_skips_restart_for_immediate_selection(self):
+        p = run(self.c, "--fix", "dc10", "--now", input="tag\nyes\n")
+        self.assertIn("--now: no restart needed for this selection.", p.stdout)
+        self.assertEqual(sets(self.c), {102: {"tags": "prod;win2k19;dc"}})
+        self.assertEqual(actions(self.c), [])
+
+
 class TestFixNow(FixCase):
     def test_now_restarts_running_vm(self):
         p = run(self.c, "--fix", "dc10", "--only", "discard", "--now", input="yes\nyes\n")
