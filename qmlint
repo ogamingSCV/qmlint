@@ -2831,7 +2831,7 @@ def assess(vm, storages):
     if vm.error:
         vm.cells = {"os": C("ERROR: " + trunc(vm.error, 50), BAD)}
         vm.findings = [(BAD, vm.error)]
-        vm.keyed = []
+        vm.keyed, vm.accepted = [], []
         return
     c_cells, c_flags, _ = evaluate(vm, vm.cur, storages, live_agent=True)
     n_cells, n_flags, finds = evaluate(vm, vm.nxt, storages,
@@ -2840,6 +2840,7 @@ def assess(vm, storages):
     vm.cells["opts"] = opts_cell(c_flags, n_flags)
     vm.flags = n_flags
     vm.findings = finds
+    apply_exceptions(vm)
 
 
 # --------------------------------------------------------------------------
@@ -3120,12 +3121,211 @@ def ct_volume_storages(conf):
 def assess_ct(ct, storages):
     if ct.error:
         ct.cells = {"os": C("ERROR: " + trunc(ct.error, 50), BAD)}
-        ct.findings, ct.keyed, ct.info = [(BAD, ct.error)], [], []
+        ct.findings, ct.keyed, ct.info, ct.accepted = [(BAD, ct.error)], [], [], []
         return
     c_cells, _ = evaluate_ct(ct, ct.cur, storages)
     n_cells, finds = evaluate_ct(ct, ct.nxt, storages)
     ct.cells = merge_cells(c_cells, n_cells)
     ct.findings = finds
+    apply_exceptions(ct)
+
+
+# --------------------------------------------------------------------------
+# Exceptions ('qmlint accept'): known deviations, kept cluster-wide in /etc/pve
+# --------------------------------------------------------------------------
+
+ACCEPT_LOCAL = "/etc/qmlint.accepted"
+ACCEPT_HEADER = """\
+# qmlint exceptions - findings accepted on purpose (shown as ° and not counted).
+# Managed with 'qmlint accept / unaccept / accepted'; may be edited by hand.
+#
+# <guest> <check> [<finding>] [until=YYYY-MM-DD] [by=...] [date=...] [# reason]
+#   guest:   name, VMID, tag:<tag> or *
+#   check:   see 'qmlint explain'
+#   finding: words that must all appear in the finding; empty = every finding of the check
+"""
+ACCEPT_ATTRS = ("until", "by", "date")
+DEV_TOKEN_RE = re.compile(r"\b(?:ide|sata|scsi|virtio|efidisk|tpmstate|mp|unused|net)\d+\b")
+EXCEPTIONS = []                  # loaded by main()
+
+
+def accept_path():
+    """Cluster-wide in /etc/pve (follows the guests); local file without /etc/pve."""
+    if os.path.isdir(os.path.join(PVE_DIR, "nodes")):
+        return os.path.join(PVE_DIR, "qmlint", "accepted")
+    return os.environ.get("QMLINT_ACCEPT_LOCAL", ACCEPT_LOCAL)
+
+
+class Accepted(object):
+    def __init__(self, guest, check, finding="", attrs=None, reason="", line=0):
+        self.guest, self.check, self.finding = guest, check.lower(), finding
+        self.attrs, self.reason, self.line = dict(attrs or {}), reason, line
+        self.hits = 0
+
+    @property
+    def until(self):
+        try:
+            return _date(self.attrs.get("until"))
+        except (ValueError, TypeError):
+            return None
+
+    def expired(self, today=None):
+        u = self.until
+        return bool(u and u < (today or datetime.date.today()))
+
+    def guest_matches(self, g):
+        s = self.guest.lower()
+        if s == "*":
+            return True
+        if s.startswith("tag:"):
+            return s[4:] in [t.lower() for t in g.tags]
+        if s.isdigit():
+            return int(s) == g.vmid
+        return s in (g.name.lower(), g.short.lower())
+
+    def matches(self, g, check, msg):
+        if self.check not in (check, "*") or not self.guest_matches(g):
+            return False
+        low = msg.lower()
+        return all(w in low for w in self.finding.lower().split())
+
+    def describe(self):
+        bits = []
+        if self.attrs.get("date"):
+            bits.append("accepted %s" % self.attrs["date"])
+        if self.attrs.get("by"):
+            bits.append("by %s" % self.attrs["by"])
+        if self.attrs.get("until"):
+            bits.append("until %s" % self.attrs["until"])
+        if not bits:
+            return self.reason
+        return ", ".join(bits) + (": " + self.reason if self.reason else "")
+
+    def render(self):
+        attrs = " ".join("%s=%s" % (k, self.attrs[k]) for k in ACCEPT_ATTRS if self.attrs.get(k))
+        out = "%-14s %-9s %-28s %s" % (self.guest, self.check, self.finding or "", attrs)
+        out = out.rstrip()
+        if self.reason:
+            out += "   # " + self.reason
+        return out
+
+
+def parse_exceptions(text):
+    out = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        body, _, reason = line.partition("#")
+        toks = body.split()
+        if len(toks) < 2:
+            continue
+        attrs, words = {}, []
+        for t in toks[2:]:
+            k, sep, v = t.partition("=")
+            if sep and k in ACCEPT_ATTRS:
+                attrs[k] = v
+            else:
+                words.append(t)
+        out.append(Accepted(toks[0], toks[1], " ".join(words), attrs, reason.strip(), n))
+    return out
+
+
+def load_exceptions():
+    try:
+        with open(accept_path(), encoding="utf-8", errors="replace") as f:
+            return parse_exceptions(f.read())
+    except OSError:
+        return []
+
+
+def write_exceptions(add=(), remove=()):
+    """Append / remove lines, keeping comments and hand-written lines as they are."""
+    path = accept_path()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = ACCEPT_HEADER.rstrip("\n").splitlines()
+    drop = set(e.line for e in remove)
+    lines = [l for i, l in enumerate(lines, 1) if i not in drop]
+    lines += [e.render() for e in add]
+    data = "\n".join(lines).rstrip("\n") + "\n"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return path
+
+
+def finding_key(check, msg):
+    """Short, stable words that identify one finding of a check (for 'qmlint accept')."""
+    if check == "raw":
+        m = re.match(r"raw (\S+): (.*?)(?: - | -> |   \(|$)", msg)
+        if m:
+            k, v = m.groups()
+            if k == "lxc.mount.entry":
+                parts = v.split()
+                return parts[1] if len(parts) > 1 else k
+            return k
+    return " ".join(dict.fromkeys(DEV_TOKEN_RE.findall(msg)))
+
+
+def apply_exceptions(g):
+    """Split g.keyed into open findings and accepted ones (g.accepted: [(check, sev,
+    msg, exception)]); expired exceptions leave the finding open with a note."""
+    g.accepted, open_ = [], []
+    for k, sev, msg in g.keyed:
+        hit = next((e for e in EXCEPTIONS if e.matches(g, k, msg)), None)
+        if hit and not hit.expired():
+            hit.hits += 1
+            g.accepted.append((k, sev, msg, hit))
+            continue
+        if hit:
+            hit.hits += 1
+            msg = "%s  [exception expired %s]" % (msg, hit.attrs.get("until"))
+        open_.append((k, sev, msg))
+    g.keyed = open_
+    g.findings = [(s, m) for _, s, m in open_]
+    if not g.accepted:
+        return
+    cellmap = CT_CELL_OF_CHECK if g.kind == "lxc" else CELL_OF_CHECK
+    open_checks = set(k for k, _, _ in open_)
+    for k in set(a[0] for a in g.accepted):
+        c = cellmap.get(k)
+        sharing = [x for x, cc in cellmap.items() if cc == c]
+        if c in g.cells and not (open_checks & set(sharing)):
+            g.cells[c] = Cell([(t.rstrip("~✗") if sv in (OPT, BAD) else t,
+                                PLAIN if sv in (OK, OPT, BAD) else sv)
+                               for t, sv in g.cells[c].segs] + [("°", PLAIN)])
+        elif c in g.cells:
+            g.cells[c] = Cell(g.cells[c].segs + [("°", PLAIN)])
+        f = FLAG_OF_CHECK.get(k)
+        if f and g.kind == "qemu" and f not in [FLAG_OF_CHECK.get(x) for x in open_checks]:
+            g.flags[f] = (OK, g.flags[f][1])
+    if g.kind == "qemu" and "opts" in g.cells:
+        segs = list(g.cells["opts"].segs)
+        for i, L in enumerate(OPT_LETTERS):
+            if g.flags.get(L, (None,))[0] == OK and segs[i][1] in (OPT, BAD):
+                segs[i] = (L, PLAIN)
+        g.cells["opts"] = Cell(segs)
+
+
+CHECK_OF_FIX = dict((v, k) for k, v in FIX_OF_CHECK.items())
+
+
+def fix_item_accepted(item):
+    """True if the guest's finding this fix item would change is accepted."""
+    g = item.vm
+    check = CHECK_OF_FIX.get(item.cat, item.cat)
+    acc = [m for k, _, m, _ in getattr(g, "accepted", []) if k == check]
+    if not acc:
+        return False
+    toks = set(DEV_TOKEN_RE.findall(item.change))
+    if toks:
+        return any(toks <= set(DEV_TOKEN_RE.findall(m)) for m in acc)
+    return not any(k == check for k, _, _ in getattr(g, "keyed", []))
 
 
 # --------------------------------------------------------------------------
@@ -3156,11 +3356,13 @@ def state_cell(g):
 def result_cell(g):
     nbad = sum(1 for s, _ in g.findings if s == BAD)
     nopt = sum(1 for s, _ in g.findings if s == OPT)
+    nacc = len(getattr(g, "accepted", []))
+    acc = [(" °%d" % nacc, PLAIN)] if nacc else []
     if nbad:
-        return C("✗%d" % nbad + (" ~%d" % nopt if nopt else ""), BAD)
+        return Cell([("✗%d" % nbad + (" ~%d" % nopt if nopt else ""), BAD)] + acc)
     if nopt:
-        return C("~%d" % nopt, OPT)
-    return C("✓ OK", OK)
+        return Cell([("~%d" % nopt, OPT)] + acc)
+    return Cell([("✓ OK", OK)] + acc)
 
 
 def row_for(vm, args):
@@ -3232,6 +3434,7 @@ def print_details(vm, probe):
         boot, vm.nxt.get("startup") or "–", tags))
     for s, msg in sorted(vm.findings, key=lambda f: -RANK[f[0]]):
         print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
+    print_accepted(vm)
     if vm.pend_keys:
         print("   " + paint("⟳ pending: " + ", ".join(sorted(vm.pend_keys)), PEND))
 
@@ -3242,6 +3445,12 @@ CT_COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
               ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"), ("ha", "HA"),
               ("pending", "P"), ("result", "Result")]
 CT_HIDE_ORDER = ["startup", "feat", "raw", "ha", "ostype"]
+
+
+def print_accepted(g):
+    for k, s, msg, e in getattr(g, "accepted", []):
+        print("   " + paint("°", NA) + " " + msg + paint("  (%s)" % (e.describe() or "accepted"),
+                                                       NA))
 
 
 def print_ct_details(ct):
@@ -3280,6 +3489,7 @@ def print_ct_details(ct):
         print("   replication -> " + ",".join(ct.replication))
     for s, msg in sorted(ct.findings, key=lambda f: -RANK[f[0]]):
         print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
+    print_accepted(ct)
     for line in ct.info:
         print("   " + paint("·", NA) + " " + line)
     if ct.pend_keys:
@@ -3309,10 +3519,13 @@ def summary_line(what, gs, pend_word):
     nopt = sum(1 for g in gs if not any(s == BAD for s, _ in g.findings)
                and any(s == OPT for s, _ in g.findings))
     npend = sum(1 for g in gs if g.pend_keys)
-    return "%d %s:  %s   %s   %s   %s" % (
-        len(gs), what if len(gs) != 1 else what[:-1], paint("✓ %d compliant" % (len(gs) - nbad - nopt), OK),
+    nacc = sum(len(getattr(g, "accepted", [])) for g in gs)
+    return "%d %s:  %s   %s   %s   %s%s" % (
+        len(gs), what if len(gs) != 1 else what[:-1],
+        paint("✓ %d compliant" % (len(gs) - nbad - nopt), OK),
         paint("~ %d optional only" % nopt, OPT), paint("✗ %d need changes" % nbad, BAD),
-        paint("⟳ %d pending %s" % (npend, pend_word), PEND))
+        paint("⟳ %d pending %s" % (npend, pend_word), PEND),
+        "   ° %d accepted" % nacc if nacc else "")
 
 
 def print_report(vms, args, probe, cts=()):
@@ -3395,6 +3608,8 @@ def print_report(vms, args, probe, cts=()):
               "dev = devices, map = UID map, mask = masked path")
     if any(g.cur.get("lock") for g in list(vms) + list(cts)):
         print("S: L = locked (backup, migrate, snapshot ...)")
+    if any(getattr(g, "accepted", None) for g in list(vms) + list(cts)):
+        print("° = accepted exception, not counted  (qmlint accepted)")
     if CLUSTER_NODES > 1 and NODE_CPUS and vms:
         print("Node CPUs: %s" % node_cpu_summary())
     if probe and probe.ksm and probe.ksm[1] and vms:
@@ -3699,8 +3914,8 @@ def compute_changes(vm, items):
     return dict((k, v) for k, v in conf.items() if vm.nxt.get(k) != v)
 
 
-def ask_key(prompt):
-    """Single keypress: y = yes, q = quit, anything else (Enter) = no."""
+def ask_key(prompt, accept=False):
+    """Single keypress: y = yes, q = quit, a = accept (if allowed), anything else = no."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
     if not sys.stdin.isatty():
@@ -3718,19 +3933,21 @@ def ask_key(prompt):
         if ch == "\x03":
             print()
             raise KeyboardInterrupt
-    ans = "y" if ch == "y" else "q" if ch == "q" else "n"
-    print(paint({"y": "yes", "n": "no", "q": "quit"}[ans],
-                {"y": OK, "n": NA, "q": OPT}[ans]))
+    ans = "y" if ch == "y" else "q" if ch == "q" else "a" if (ch == "a" and accept) else "n"
+    print(paint({"y": "yes", "n": "no", "q": "quit", "a": "accept (exception)"}[ans],
+                {"y": OK, "n": NA, "q": OPT, "a": PLAIN}[ans]))
     return ans
 
 
-def interactive_select(items):
+def interactive_select(items, excepted=None):
+    """y/N per item; 'a' puts the item into excepted (written as exception by run_fix)."""
     needed = [i for i in items if i.sev == BAD]
     optional = [i for i in items if i.sev != BAD]
     total, n, accepted = len(items), 0, []
     print()
-    print("Walking through %d change(s): %d needed, then %d optional.  "
-          "y = apply, Enter/n = skip, q = stop asking" % (total, len(needed), len(optional)))
+    print("Walking through %d change(s): %d needed, then %d optional.  y = apply, "
+          "Enter/n = skip, a = accept as exception, q = stop asking" % (
+              total, len(needed), len(optional)))
     for title, sev, lst in (("Needed changes", BAD, needed), ("Optional changes", OPT, optional)):
         if not lst:
             continue
@@ -3755,7 +3972,10 @@ def interactive_select(items):
             if v.status == "running" and it.cat not in IMMEDIATE:
                 print("   " + paint("pending until the next %s" % (
                     "full stop/start" if v.kind == "qemu" else "restart"), PEND))
-            k = ask_key("   Apply? [y/N/q] ")
+            k = ask_key("   Apply? [y/N/a/q] ", accept=excepted is not None)
+            if k == "a":
+                excepted.append(it)
+                continue
             if k == "q":
                 print("Stopped asking - continuing with the %d accepted change(s)." % len(accepted))
                 return accepted
@@ -3833,7 +4053,7 @@ def choose_categories(sel, storages, skip):
     """Menu: which fix categories, with the number of affected VMs/changes."""
     count = dict((c, [0, 0]) for c in FIX_CATEGORIES)
     for v in sel:
-        items, _ = plan_items(v, storages, skip)
+        items = [i for i in plan_items(v, storages, skip)[0] if not fix_item_accepted(i)]
         seen = set()
         for it in items:
             count[it.cat][1] += 1
@@ -3863,6 +4083,34 @@ def choose_categories(sel, storages, skip):
     return chosen
 
 
+def add_fix_exceptions(items):
+    """Items answered with 'a' in --fix -i: one exception per finding they belong to."""
+    new, seen = [], set()
+    try:
+        reason = input("Reason for the %d exception(s) (optional, Enter = none): "
+                       % len(items)).strip()
+    except EOFError:
+        reason = ""
+    attrs = {"by": _who(), "date": datetime.date.today().isoformat()}
+    for it in items:
+        g, check = it.vm, CHECK_OF_FIX.get(it.cat, it.cat)
+        msg = next((m for k, _, m in g.keyed if k == check and
+                    set(DEV_TOKEN_RE.findall(it.change)) <= set(DEV_TOKEN_RE.findall(m))),
+                   it.change)
+        key = (g.short, check, finding_key(check, msg))
+        if key not in seen:
+            seen.add(key)
+            new.append(Accepted(key[0], key[1], key[2], attrs, reason))
+    try:
+        path = write_exceptions(add=new)
+    except OSError as e:
+        print(paint("Could not write the exceptions file: %s" % e, BAD))
+        return
+    for e in new:
+        print(paint("° accepted: ", OK) + e.render())
+    print(paint("  -> %s" % path, NA))
+
+
 def run_fix(vms, storages, args, ids):
     skip = _cats(args.skip, "--skip") | set(FIX_OF_CHECK[k] for k in IGNORE if k in FIX_OF_CHECK)
     sel = sorted((v for v in vms if v.vmid in ids and not v.error), key=lambda v: v.name.lower())
@@ -3882,6 +4130,7 @@ def run_fix(vms, storages, args, ids):
     planned = []
     for v in sel:
         items, warns = plan_items(v, storages, skip)
+        items = [i for i in items if not fix_item_accepted(i)]
         if only is not None:
             warns = [w for w in warns if _warn_cat(w) in only]
         planned.append((v, items, warns))
@@ -3893,8 +4142,11 @@ def run_fix(vms, storages, args, ids):
             print(paint("═══ Not fixable automatically ═══", "hdr"))
             for v, w in manual:
                 print("   %d %s: %s" % (v.vmid, v.short, paint(w, OPT)))
-        accepted = interactive_select([i for _, items, _ in planned for i in items])
+        excepted = []
+        accepted = interactive_select([i for _, items, _ in planned for i in items], excepted)
         chosen = dict((v.vmid, [i for i in accepted if i.vm is v]) for v, _, _ in planned)
+        if excepted:
+            add_fix_exceptions(excepted)
     else:
         chosen = dict((v.vmid, items) for v, items, _ in planned)
 
@@ -4181,8 +4433,8 @@ def show_vm(vm, storages, probe):
 
     fixable = set(i.cat for i in plan_items(vm, storages, set())[0])
     print()
-    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   - ignored "
-                                          "by config", NA))
+    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   ° accepted   "
+                                          "- ignored by config", NA))
     found = {}
     for key, sev, msg in vm.keyed:
         found.setdefault(key, []).append((sev, msg))
@@ -4193,7 +4445,8 @@ def show_vm(vm, storages, probe):
         if k in IGNORE:
             print("  %s %-22s %s" % (paint("-", NA), title, paint("ignored by config", NA)))
             continue
-        items = found.get(k) or [(OK, _ok_text(k, vm))]
+        acc = [(m, e) for kk, _, m, e in getattr(vm, "accepted", []) if kk == k]
+        items = found.get(k) or ([] if acc else [(OK, _ok_text(k, vm))])
         for sev, msg in sorted(items, key=lambda x: -RANK[x[0]]):
             sym = {BAD: "✗", OPT: "~"}.get(sev, "✓")
             lines = textwrap.wrap(msg, max(30, width - col)) or [""]
@@ -4205,6 +4458,7 @@ def show_vm(vm, storages, probe):
                 hint = ("→ qmlint --fix %s --only %s" % (vm.short, cat) if cat and cat in fixable
                         else "→ manual, see: qmlint explain %s" % k)
                 print(" " * col + paint(hint, NA))
+        show_accepted(acc, title, width, col)
     print()
 
 
@@ -4245,6 +4499,17 @@ def _ct_ok_text(k, ct):
         return "started by HA"
     cell = ct.cells.get(CT_CELL_OF_CHECK.get(k, ""))
     return cell.plain if cell is not None else ""
+
+
+def show_accepted(acc, title, width, col):
+    import textwrap
+    for msg, e in acc:
+        lines = textwrap.wrap(msg, max(30, width - col)) or [""]
+        print("  %s %-22s %s" % (paint("°", NA), title, lines[0]))
+        for l in lines[1:]:
+            print(" " * col + l)
+        print(" " * col + paint("%s  (qmlint unaccept to undo)" % (e.describe() or "accepted"),
+                                NA))
 
 
 def show_ct(ct, storages):
@@ -4300,8 +4565,8 @@ def show_ct(ct, storages):
         print("%s %s" % (paint(label.ljust(11), "bold"), text))
 
     print()
-    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   - ignored "
-                                          "by config   · information", NA))
+    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   ° accepted   "
+                                          "- ignored by config   · information", NA))
     fixable = set(i.cat for i in plan_ct_items(ct, set())[0])
     found = {}
     for key, sev, msg in ct.keyed:
@@ -4312,7 +4577,8 @@ def show_ct(ct, storages):
         if k in IGNORE:
             print("  %s %-22s %s" % (paint("-", NA), title, paint("ignored by config", NA)))
             continue
-        items = found.get(k) or [(OK, _ct_ok_text(k, ct))]
+        acc = [(m, e) for kk, _, m, e in getattr(ct, "accepted", []) if kk == k]
+        items = found.get(k) or ([] if acc else [(OK, _ct_ok_text(k, ct))])
         for sev, msg in sorted(items, key=lambda x: -RANK[x[0]]):
             sym = {BAD: "✗", OPT: "~"}.get(sev, "✓")
             lines = textwrap.wrap(msg, max(30, width - col)) or [""]
@@ -4325,12 +4591,145 @@ def show_ct(ct, storages):
                 hint = ("→ qmlint --fix %s --only %s" % (ct.short, cat) if cat and cat in fixable
                         else "→ manual, see: qmlint explain %s" % k)
                 print(" " * col + paint(hint, NA))
+        show_accepted(acc, title, width, col)
         if k == "raw":
             for line in ct.info:
                 for j, l in enumerate(textwrap.wrap(line, max(30, width - col)) or [""]):
                     print(("  %s %-22s " % (paint("·", NA), "") if j == 0 else " " * col) +
                           paint(l, NA))
     print()
+
+
+def _who():
+    import getpass
+    try:
+        return os.environ.get("SUDO_USER") or getpass.getuser()
+    except Exception:            # no user database entry (containers)
+        return "root"
+
+
+def run_accept(g, extra, args):
+    """qmlint accept <guest> [check [finding words]]"""
+    check = extra[0].lower() if extra else None
+    if check and check not in CHECK_KEYS:
+        sys.exit("Unknown check '%s' - valid: %s" % (check, " ".join(CHECK_KEYS)))
+    until = args.until
+    if until:
+        try:
+            _date(until)
+        except ValueError:
+            sys.exit("--until must be a date like 2027-06-30")
+    picks = []                                     # (check, finding key, message)
+    if check and len(extra) > 1:
+        picks = [(check, " ".join(extra[1:]), None)]
+    else:
+        cands = [(k, s, m) for k, s, m in g.keyed if check is None or k == check]
+        if not cands:
+            print("No open finding%s for %s - nothing to accept." % (
+                " of '%s'" % check if check else "", g.name))
+            return 1
+        if check:
+            chosen = cands
+        else:
+            if not sys.stdin.isatty():
+                sys.exit("Name the check: qmlint accept %s <check> [finding]" % g.short)
+            print()
+            print(paint("Open findings of %d %s:" % (g.vmid, g.name), "bold"))
+            for n, (k, s, m) in enumerate(cands, 1):
+                print("  %2d) %s %-9s %s" % (n, paint({BAD: "✗", OPT: "~"}.get(s, "•"), s), k, m))
+            try:
+                ans = input("Accept which (numbers, comma-separated, 'all'; Enter aborts): ").strip()
+            except EOFError:
+                ans = ""
+            if not ans:
+                print("Nothing accepted.")
+                return 1
+            if ans.lower() == "all":
+                chosen = cands
+            else:
+                try:
+                    chosen = [cands[int(x) - 1] for x in ans.replace(" ", "").split(",")]
+                except (ValueError, IndexError):
+                    sys.exit("Invalid selection: %s" % ans)
+        picks = [(k, finding_key(k, m), m) for k, s, m in chosen]
+    reason = args.reason
+    if reason is None and sys.stdin.isatty():
+        try:
+            reason = input("Reason (optional, Enter = none): ").strip()
+        except EOFError:
+            reason = ""
+    attrs = {"until": until, "by": _who(), "date": datetime.date.today().isoformat()}
+    new, seen = [], set()
+    for k, key, _ in picks:
+        if (k, key) in seen:
+            continue
+        seen.add((k, key))
+        new.append(Accepted(g.short, k, key, attrs, reason or ""))
+    try:
+        path = write_exceptions(add=new)
+    except OSError as e:
+        sys.exit("Cannot write the exceptions file: %s (cluster without quorum?)" % e)
+    for e in new:
+        print(paint("° accepted: ", OK) + e.render())
+    print(paint("  -> %s" % path, NA))
+    return 0
+
+
+def run_unaccept(g, extra):
+    check = extra[0].lower() if extra else None
+    words = " ".join(extra[1:]).lower()
+    hit, shared = [], []
+    for e in EXCEPTIONS:
+        if not e.guest_matches(g) or (check and e.check != check):
+            continue
+        if words and words not in e.finding.lower():
+            continue
+        (shared if e.guest == "*" or e.guest.lower().startswith("tag:") else hit).append(e)
+    for e in shared:
+        print(paint("  line %d also applies, but to more guests - edit %s to change it: %s"
+                    % (e.line, accept_path(), e.render()), OPT))
+    if not hit:
+        print("No exception for %s%s." % (g.name, " / " + check if check else ""))
+        return 1
+    try:
+        write_exceptions(remove=hit)
+    except OSError as e:
+        sys.exit("Cannot write the exceptions file: %s (cluster without quorum?)" % e)
+    for e in hit:
+        print(paint("removed: ", OPT) + e.render())
+    return 0
+
+
+def run_accepted(guests):
+    print()
+    if not EXCEPTIONS:
+        print("No exceptions (%s)." % accept_path())
+        return 0
+    print(paint("Exceptions", "bold") + paint("  %s" % accept_path(), NA))
+    today = datetime.date.today()
+    rows = []
+    for e in EXCEPTIONS:
+        known = e.guest == "*" or e.guest.lower().startswith("tag:") or any(
+            e.guest_matches(g) for g in guests)
+        if e.expired(today):
+            st = C("expired %s" % e.attrs.get("until"), OPT)
+        elif e.hits:
+            st = C("active (%d)" % e.hits, OK)
+        elif not known:
+            st = C("guest not found", OPT)
+        else:
+            st = C("no longer needed", OPT)
+        rows.append((e, st))
+    w = max(len(e.guest) for e, _ in rows)
+    for e, st in rows:
+        print("  %-*s  %-9s %-30s %-18s %s" % (
+            w, e.guest, e.check, trunc(e.finding or "(all)", 30), st.render(18),
+            paint(e.describe(), NA)))
+    stale = sum(1 for _, st in rows if st.sev == OPT)
+    if stale:
+        print(paint("%d exception(s) expired or no longer needed - qmlint unaccept <guest> "
+                    "<check> removes one" % stale, OPT))
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -4764,13 +5163,13 @@ def main():
         return
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
-                  "--hdd-storage", "--name-width", "--workers"}
+                  "--hdd-storage", "--name-width", "--workers", "--reason", "--until"}
     while i < len(sys.argv):              # first positional word may be a sub-command
         a = sys.argv[i]
         if a.startswith("-"):
             i += 2 if a in value_opts else 1
             continue
-        if a in ("show", "explain"):
+        if a in ("show", "explain", "accept", "unaccept", "accepted"):
             command = sys.argv.pop(i)
         break
     if command == "explain":
@@ -4787,7 +5186,9 @@ def main():
         description="Lint and fix Proxmox VE VMs against best practices.",
         epilog="Targets: VMID, full name, short hostname (dc1 -> dc1.domain.com) or "
                "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES) +
-               ". More: 'qmlint show <vm>' (one VM in detail), 'qmlint explain [check]'.")
+               ". More: 'qmlint show <guest>' (one guest in detail), 'qmlint explain [check]', "
+               "'qmlint accept <guest> [check [finding]]' (exception), 'qmlint unaccept ...', "
+               "'qmlint accepted' (list).")
     ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
     ap.add_argument("--fix", nargs="*", metavar="VM",
                     help="plan and apply safe fixes (all VMs and CTs, or the given ones)")
@@ -4809,6 +5210,9 @@ def main():
                     help="re-detect storage media and node CPUs instead of using the 24 h cache")
     ap.add_argument("--vm", action="store_true", help="only VMs (no containers)")
     ap.add_argument("--ct", action="store_true", help="only containers (no VMs)")
+    ap.add_argument("--reason", help="with accept: why the finding is accepted (optional)")
+    ap.add_argument("--until", metavar="YYYY-MM-DD",
+                    help="with accept: the exception expires at this date")
     ap.add_argument("--no-ssh", action="store_true",
                     help="collect data of other nodes via the API instead of SSH (slower)")
     ap.add_argument("--fqdn", action="store_true", help="show full VM names")
@@ -4873,6 +5277,16 @@ def main():
     if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
         upd = Updater(UPDATE_CFG["proxy"]).start()
     targets = list(args.targets) + list(args.fix or [])
+    extra = []
+    if command in ("accept", "unaccept"):
+        if not args.targets:
+            sys.exit("Usage: qmlint %s <guest> [<check> [<finding>]]" % command)
+        if args.fix is not None:
+            sys.exit("'qmlint %s' cannot be combined with --fix" % command)
+        targets, extra = args.targets[:1], args.targets[1:]
+    elif command == "accepted":
+        targets = []
+    EXCEPTIONS[:] = load_exceptions()
     if command == "show" and args.fix is not None:
         sys.exit("'qmlint show' only displays; use 'qmlint --fix <vm>' to change things.")
     if command == "show" and not targets:
@@ -4954,6 +5368,12 @@ def main():
             assess_ct(g, storages)
         else:
             assess(g, storages)
+    if command == "accept":
+        sys.exit(run_accept(shown[0], extra, args))
+    if command == "unaccept":
+        sys.exit(run_unaccept(shown[0], extra))
+    if command == "accepted":
+        sys.exit(run_accepted(shown))
     if command == "show":
         print()
         for g in sorted(shown, key=lambda g: ids.index(g.vmid)):

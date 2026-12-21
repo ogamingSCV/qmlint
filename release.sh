@@ -89,6 +89,11 @@ info "Releasing qmlint ${B}v$NEW${N} (current: $CUR)"
 read -r -p "Continue? [y/N] " a
 [[ "$a" == "y" || "$a" == "Y" ]] || die "Aborted."
 
+# A file changed while the tests ran or the prompt waited would end up in the release
+# commit without its own commit - check again right before touching anything.
+[[ -z "$(git status --porcelain)" ]] \
+  || die "Working tree changed during the release run - commit it first, then release again."
+
 # --- bump, sign, verify (nothing committed yet, so a failure is undone automatically) --
 BUMPED=1
 if [[ "$NEW" != "$CUR" ]]; then
@@ -109,6 +114,7 @@ ssh-keygen -Y verify -f "$tmp/allowed_signers" -I qmlint-release -n qmlint \
 ok "Signature verified"
 
 # --- commit, tag, push, publish ------------------------------------------------------
+info "Committing and tagging v$NEW (a signed commit/tag may ask 1Password) ..."
 git add qmlint VERSION
 git diff --cached --quiet || git commit -q -m "Release v$NEW"
 COMMITTED=1
@@ -116,12 +122,15 @@ git tag -a "v$NEW" -m "qmlint v$NEW"
 
 # Order matters: tag -> GitHub release -> main. Hosts read VERSION from main, so they
 # only see the new version once the signed release files can actually be downloaded.
+info "Pushing tag v$NEW ..."
 git push -q origin "v$NEW"
 notes_args=(--generate-notes)
 [[ -n "$NOTES" ]] && notes_args=(--notes "$NOTES")
+info "Creating the GitHub release ..."
 gh release create "v$NEW" dist/qmlint dist/qmlint.sig dist/VERSION dist/setup.sh \
   --title "qmlint v$NEW" --verify-tag "${notes_args[@]}"
 ok "Release v$NEW published"
+info "Pushing main ..."
 git push -q origin main
 ok "Pushed main (hosts now see v$NEW)"
 echo

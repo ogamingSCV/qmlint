@@ -43,6 +43,8 @@ qmlint --wide                   # nothing shortened (FQDN, full boot order, all 
 qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
 
 qmlint show dc1                 # one VM/CT in detail: facts, every check, how to fix each finding
+qmlint accept web01 raw         # accept findings on purpose (exception, shown as °)
+qmlint accepted                 # list exceptions: active, expired, no longer needed
 qmlint explain                  # list of all checks
 qmlint explain discard          # what a check means, why it matters, how to fix it
 
@@ -120,6 +122,35 @@ storage. Tag VMs that run VMs themselves (KVM, Hyper-V, WSL2, KubeVirt …) with
 Hints name the highest level all nodes support, e.g. `x86-64-v3,flags=+nested-virt`.
 `+n` in the CPU column marks a type with the nested flag; the report footer shows the node
 CPUs (`Node CPUs: pve1 v4 · pve2 v3 (differ · highest common level v3)`).
+
+### Exceptions
+
+Deviations that are intended (a privileged CT for an old app, Docker's AppArmor workaround,
+`host` CPU on a single node) can be accepted. They stay visible with `°`, but are not
+counted, do not turn a guest red and `--fix` leaves them alone.
+
+```bash
+qmlint accept snlas910 raw --reason "Docker AppArmor workaround" --until 2027-06-30
+qmlint accept snlas910            # pick from the open findings
+qmlint unaccept snlas910 raw
+qmlint accepted                   # with status: active / expired / no longer needed
+```
+
+In `qmlint --fix -i`, `a` accepts a change instead of applying it. Exceptions live in
+`/etc/pve/qmlint/accepted` (cluster-wide, they follow the guests; `/etc/qmlint.accepted` on
+hosts without `/etc/pve`). One line per exception, easy to edit by hand:
+
+```
+# guest       check     [finding]                  [until]            # reason
+snlas910      raw       lxc.apparmor.profile       until=2027-06-30   # Docker AppArmor workaround
+db01          cpu                                                     # host CPU on purpose
+tag:docker    raw       apparmor                                      # every guest tagged docker
+*             ksm                                                     # all guests
+```
+
+Guest = name, VMID, `tag:<tag>` or `*`. The finding words must all appear in the finding;
+without them the line covers every finding of that check. After `until=` the finding counts
+again. Unlike `[checks] ignore` in the config, exceptions are per guest and stay visible.
 
 ## Configuration
 
