@@ -155,7 +155,9 @@ CAT_DESC = {
     "boot": "boot order = boot disk only", "agent": "enable guest agent option",
     "onboot": "start at boot (prod/test tags)", "ostype": "OS type from guest agent",
     "tag": "OS tag from guest agent", "cdrom": "eject ISOs",
-    "machinepin": "pin Windows machine version",
+    "machinepin": "pin Windows machine version", "cpu": "recommended CPU type",
+    "efidisk": "EFI disk for UEFI VMs", "tpm": "TPM 2.0 for Windows 11",
+    "balloon": "enable the balloon device", "unlock": "remove leftover locks",
     "mpbackup": "CT mount points: backup=1", "nesting": "CT nesting=1 (systemd distros)",
     "keyctl": "CT keyctl=1 + nesting=1 (Docker)",
 }
@@ -180,7 +182,7 @@ FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", 
                 "boot": "boot", "agent": "agent", "onboot": "onboot", "ostype": "ostype",
                 "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin",
                 "mpbackup": "mpbackup", "nesting": "nesting", "docker": "keyctl",
-                "snap": "snapshot"}
+                "snap": "snapshot", "cpu": "cpu", "balloon": "balloon", "lock": "unlock"}
 # Texts for 'qmlint explain' and 'qmlint show': title, column, what, why, how to fix, --fix category
 CHECK_INFO = {
     "agent": ("Guest agent", "Guest OS / agent",
@@ -232,13 +234,15 @@ CHECK_INFO = {
             "different CPUs, and Windows may enable VBS with it (slower). Without vmx/svm a "
             "nested hypervisor does not start; RHEL 10 refuses to boot below x86-64-v3.",
             "'qm set <id> --cpu <type>' with the type from the hint (highest level all nodes "
-            "support, ',flags=+nested-virt' for nested VMs), then a full stop/start.", None),
+            "support, ',flags=+nested-virt' for nested VMs), then a full stop/start. --fix sets "
+            "it ([cpu] prefer = host: 'host' where every node has the same CPU).", "cpu"),
     "fw": ("Firmware", "FW",
            "UEFI VMs have an EFI disk; Windows 11 runs on UEFI with TPM 2.0.",
            "Without an EFI disk, boot entries and Secure Boot settings are lost on every start. "
            "Windows 11 needs UEFI and TPM.",
-           "Add an EFI disk / TPM state in Hardware. BIOS -> UEFI needs an MBR->GPT conversion "
-           "inside the guest (mbr2gpt on Windows).", None),
+           "Add an EFI disk / TPM state in Hardware (--fix: categories efidisk and tpm, on the "
+           "boot disk's storage). BIOS -> UEFI needs an MBR->GPT conversion inside the guest "
+           "(mbr2gpt on Windows).", "efidisk"),
     "scsihw": ("SCSI controller", "SCSI",
                "The SCSI controller is VirtIO SCSI single.",
                "One controller per disk, so every disk can get its own IO thread - the fastest "
@@ -281,7 +285,8 @@ CHECK_INFO = {
                 "Correct memory usage in the GUI; with a minimum memory set, the host can take "
                 "RAM back - only if the driver runs.",
                 "Linux: in-kernel. Windows: install the Balloon driver and the BLNSVR service "
-                "from virtio-win.", None),
+                "from virtio-win. VMs with PCI passthrough are left alone (RAM is pinned).",
+                "balloon"),
     "ksm": ("KSM", "CDISBK (K)",
             "The VM allows KSM (kernel samepage merging).",
             "Identical memory pages of VMs are shared, which saves RAM on busy hosts. "
@@ -330,7 +335,9 @@ CHECK_INFO = {
              "No lock left in the config (backup, migrate, snapshot, clone, mounted ...).",
              "A lock left behind by an aborted job blocks backups, migration and config changes. "
              "'suspended' marks a VM hibernated to disk.",
-             "Make sure no such job is running, then 'qm unlock <id>' / 'pct unlock <id>'.", None),
+             "Make sure no such job is running, then 'qm unlock <id>' / 'pct unlock <id>'. "
+             "--fix removes it when no task runs for the guest anywhere in the cluster "
+             "('suspended' and 'mounted' are never removed).", "unlock"),
     "priv": ("Unprivileged CT", "Priv",
              "Containers run unprivileged (root in the CT is mapped to an unprivileged host UID).",
              "In a privileged CT, root is real root on the host: a kernel bug, a writable "
@@ -376,11 +383,12 @@ CHECK_INFO = {
 IGNORE = set()
 HIDE_ALWAYS = set()
 SNAP_CFG = {"warn_days": 30, "max_days": 90, "max_count": 5}
+CPU_CFG = {"prefer": "host"}          # --fix cpu: host where possible, or the common level
 UPDATE_CFG = {"enabled": True, "proxy": None}
 
 FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
-                  "onboot", "ostype", "tag", "cdrom", "machinepin", "mpbackup", "nesting",
-                  "keyctl"]
+                  "onboot", "ostype", "tag", "cdrom", "machinepin", "cpu", "efidisk", "tpm",
+                  "balloon", "unlock", "mpbackup", "nesting", "keyctl"]
 # Explicit categories: never part of a plain --fix, only with --only <category>. Every item
 # is confirmed on its own after a warning, then once more with 'yes'. Needs a terminal.
 EXPLICIT = [
@@ -1808,6 +1816,14 @@ def nodes_same_cpu(node_flags):
     return all(v == vals[0] for v in vals)
 
 
+def is_win11(g, conf):
+    """Windows 11 by guest agent, OS type or OS tag."""
+    if g.detected:
+        return g.detected.get("label") == "Windows 11"
+    return conf.get("ostype") == "win11" or any(
+        t.lower().startswith("win11") for t in parse_tags(conf.get("tags")))
+
+
 def is_rhel10(det, tags):
     if det and det.get("id") in RHEL_IDS:
         try:
@@ -1900,6 +1916,51 @@ def cpu_verdict(cpu_val, nested, win, rhel10, movable, node, node_flags, nnodes,
     txt = trunc(ct.replace("x86-64-", "").replace("custom-", "c:"), 10) + \
         ("*" if default else "") + ("+n" if nflag and kind != "host" else "")
     return txt, out, {"kind": kind, "nested_flag": nflag, "common": common, "best": best}
+
+
+def vm_cpu_verdict(vm, conf, storages, cpu=None):
+    """cpu_verdict for a VM config (cpu: another CPU value to judge instead)."""
+    disks, _ = drives(conf)
+    vols = [d.storage for d in disks] + [
+        (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
+    movable = vm.ha_active or not local_storages(vm, vols, storages)
+    return cpu_verdict(conf.get("cpu") if cpu is None else cpu, vm.nested,
+                       vm.family == "windows", is_rhel10(vm.detected, vm.tags), movable,
+                       vm.node, NODE_CPUS or {vm.node: None}, CLUSTER_NODES, CPU_MODELS)
+
+
+def cpu_target(vm, conf, storages):
+    """The CPU value --fix cpu sets, or (None, reason). [cpu] prefer = host: 'host' on a
+    single node / identical CPUs (not for Windows without 'nested': VBS); otherwise the
+    highest level every node supports. Other CPU options are kept."""
+    _, out, info = vm_cpu_verdict(vm, conf, storages)
+    if not out:
+        return None, None
+    first, opts = parse_opts(conf.get("cpu") or "")
+    cur = opts.pop("cputype", None) or first or "kvm64"
+    flags = [f for f in str(opts.pop("flags", "") or "").split(";") if f.strip()]
+    same = CLUSTER_NODES <= 1 or nodes_same_cpu(NODE_CPUS) is True
+    nested_only = all("tagged 'nested'" in m for _, m in out)
+    if nested_only and info["kind"] in ("named", "level"):
+        base = cur                                     # type is fine, only the flag is missing
+    elif CPU_CFG["prefer"] == "host" and same and (vm.family != "windows" or vm.nested):
+        base = "host"
+    else:
+        base = info["best"]
+    if base == "host":
+        flags = [f for f in flags if f not in NESTED_FLAGS]
+    elif vm.nested and not any(f in NESTED_FLAGS for f in flags):
+        flags.append("+nested-virt")
+    if base != cur and base in CPU_LEVELS:
+        flags = [f for f in flags if f != "+aes"]
+    if flags:
+        opts["flags"] = ";".join(flags)
+    new = build_opts(base, opts)
+    _, after, _ = vm_cpu_verdict(vm, conf, storages, new)
+    if any(s == BAD for s, _ in after) or new == (conf.get("cpu") or ""):
+        return None, "CPU type: no automatic choice (%s) - see 'qmlint show %d'" % (
+            "; ".join(m for _, m in out)[:80], vm.vmid)
+    return new, None
 
 
 def _truthy(v):
@@ -2641,7 +2702,7 @@ def evaluate(vm, conf, storages, live_agent):
         fw_sev = BAD
         ck[0] = "fw"
         add(BAD, "UEFI without EFI disk - add efidisk0 (boot entries are not persistent)")
-    if det and det["label"] == "Windows 11":
+    if is_win11(vm, conf):
         if not uefi:
             fw_sev = BAD
             ck[0] = "fw"
@@ -2649,17 +2710,14 @@ def evaluate(vm, conf, storages, live_agent):
         if "tpmstate0" not in conf:
             fw_sev = BAD
             ck[0] = "fw"
-            add(BAD, "Windows 11 without TPM state - add TPM v2.0 (manual)")
+            add(BAD, "Windows 11 without TPM state - add TPM v2.0")
     cells["fw"] = C(fw_txt, fw_sev)
 
     # CPU type (rules: see cpu_verdict)
     vols = [d.storage for d in disks] + [
         (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
     local_disks = local_storages(vm, vols, storages)
-    movable = vm.ha_active or not local_disks
-    txt, cpu_out, _ = cpu_verdict(conf.get("cpu"), vm.nested, win, is_rhel10(det, vm.tags),
-                                  movable, vm.node, NODE_CPUS or {vm.node: None},
-                                  CLUSTER_NODES, CPU_MODELS)
+    txt, cpu_out, _ = vm_cpu_verdict(vm, conf, storages)
     sev = BAD if any(s == BAD for s, _ in cpu_out) else OPT if cpu_out else OK
     cells["cpu"] = C(txt, sev)
     ck[0] = "cpu"
@@ -2757,7 +2815,9 @@ def evaluate(vm, conf, storages, live_agent):
     # B = balloon device + driver, K = KSM allowed
     bal = conf.get("balloon")
     mem_m = re.search(r"\d+", conf.get("memory") or "")
-    if bal == "0":
+    if bal == "0" and any(k.startswith("hostpci") for k in conf):
+        flags["B"] = (NA, "0")                  # PCI passthrough: RAM is pinned anyway
+    elif bal == "0":
         flags["B"] = (OPT, "0")
         ck[0] = "balloon"
         add(OPT, "balloon device disabled -> enable it (memory statistics; balloon=min "
@@ -3823,9 +3883,17 @@ WHY = {
     "keyctl": "Docker in an unprivileged CT needs keyctl (and nesting) to start containers",
     "snapshot": "an old snapshot keeps every block changed since then and slows disk I/O; "
                 "it is not a backup",
+    "cpu": "modern instruction sets (AES-NI, AVX) that every node can run, so the VM starts "
+           "and migrates everywhere",
+    "efidisk": "without an EFI disk, UEFI boot entries and settings are lost at every start",
+    "tpm": "Windows 11 needs TPM 2.0 (updates, BitLocker, feature upgrades)",
+    "balloon": "memory statistics in the GUI and the option to reclaim RAM; the device costs "
+               "nothing without a minimum memory set",
+    "unlock": "a lock left behind by an aborted job blocks backups, migration and config "
+              "changes - no task is running for this guest",
 }
 # categories whose change applies immediately on a running guest
-IMMEDIATE = {"onboot", "tag", "cdrom"}
+IMMEDIATE = {"onboot", "tag", "cdrom", "unlock"}
 
 
 class FixItem(object):
@@ -3894,6 +3962,103 @@ def _onboot_item(g, conf, add):
             WHY["onboot_prod"] if g.env == "prod" else WHY["onboot"], _set_op("onboot", "1"))
 
 
+def conf_file(g):
+    return os.path.join(PVE_DIR, "nodes", g.node, CONF_DIRS[g.kind], "%d.conf" % g.vmid)
+
+
+def edit_conf_file(g, fn):
+    """Rewrite the main section of a guest config in /etc/pve directly (for what the API
+    cannot do: locks, raw lxc.* lines). fn(lines) -> new lines. Snapshot and pending
+    sections stay untouched. Returns (old main lines, new main lines)."""
+    path = conf_file(g)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    lines = text.split("\n")
+    end = next((i for i, l in enumerate(lines) if re.match(r"^\[.+\]\s*$", l)), len(lines))
+    main, rest = lines[:end], lines[end:]
+    new = fn(list(main))
+    tmp = os.path.join(os.path.dirname(path), ".%d.conf.qmlint.tmp" % g.vmid)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(new + rest))
+    os.rename(tmp, path)
+    return main, new
+
+
+_TASKS = []
+
+
+def running_tasks(refresh=False):
+    """Running tasks of the whole cluster ([] = none, None = unknown)."""
+    if refresh or not _TASKS:
+        try:
+            tasks = [t for t in pvesh("get", "/cluster/tasks") or [] if not t.get("endtime")
+                     and not t.get("status")]
+        except PveshError:
+            tasks = None
+        _TASKS[:] = [tasks]
+    return _TASKS[0]
+
+
+def guest_busy(g, refresh=False):
+    """Why a lock must stay (a task runs for the guest), or None."""
+    tasks = running_tasks(refresh)
+    if tasks is None:
+        return "cluster task list not readable"
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        if tid == str(g.vmid) or (t.get("type") == "vzdump" and not tid
+                                  and t.get("node") == g.node):
+            return "task %s is running on %s" % (t.get("type", "?"), t.get("node", "?"))
+    return None
+
+
+def _unlock_action(g, lock):
+    def action(rec):
+        why = guest_busy(g, refresh=True)
+        if why:
+            print(paint("  ! %d %s: lock '%s' kept - %s" % (g.vmid, g.name, lock, why), OPT))
+            return False
+        try:
+            rec.backup(g)
+            old, new = edit_conf_file(g, lambda ls: [l for l in ls
+                                                     if not re.match(r"^lock\s*:", l)])
+        except OSError as e:
+            print(paint("  ✗ %d %s: unlock failed: %s" % (g.vmid, g.name, e), BAD))
+            return False
+        if old == new:
+            print("  %d %s: no lock any more" % (g.vmid, g.name))
+            return False
+        print(paint("  ✓ %d %s: lock '%s' removed" % (g.vmid, g.name, lock), OK))
+        rec.event(g, "(unlocked)", lock)
+        return True
+    return action
+
+
+def _unlock_item(g, add, warns):
+    lk = g.cur.get("lock")
+    if not lk or lk == "suspended":
+        return
+    if lk == "mounted":
+        warns.append("lock 'mounted' left as is: run 'pct unmount %d' first" % g.vmid)
+        return
+    why = guest_busy(g)
+    if why:
+        warns.append("lock '%s' left as is: %s" % (lk, why))
+        return
+    add("unlock", BAD, "lock: %s → removed (no task running for it)" % lk, WHY["unlock"], None,
+        action=_unlock_action(g, lk))
+
+
+def boot_storage(conf):
+    """Storage of the boot disk (boot order, bootdisk, or the first disk)."""
+    disks, _ = drives(conf)
+    order = parse_boot(conf.get("boot")) or []
+    by = dict((d.key, d) for d in disks)
+    d = next((by[k] for k in order if k in by), None) or by.get(conf.get("bootdisk")) or \
+        (disks[0] if disks else None)
+    return d.storage if d else None
+
+
 def plan_ct_items(ct, skip):
     """Fixable changes for one container (same rules as evaluate_ct)."""
     conf = ct.nxt
@@ -3933,6 +4098,8 @@ def plan_ct_items(ct, skip):
                      "--unprivileged 1)")
     if "onboot" not in skip:
         _onboot_item(ct, conf, add)
+    if "unlock" not in skip:
+        _unlock_item(ct, add, warns)
     return items, warns
 
 
@@ -4029,8 +4196,37 @@ def plan_items(vm, storages, skip):
                 warns.append("machine version not pinned and VM is stopped - start it once and "
                              "re-run to pin the running version")
 
+    if "cpu" not in skip:
+        new, why_not = cpu_target(vm, conf, storages)
+        if new:
+            _, out, _ = vm_cpu_verdict(vm, conf, storages)
+            add("cpu", BAD if any(s == BAD for s, _ in out) else OPT,
+                "cpu: %s → %s" % (conf.get("cpu") or "kvm64 (default)", new), WHY["cpu"],
+                _set_op("cpu", new))
+        elif why_not:
+            warns.append(why_not)
+
+    sid = boot_storage(conf)
+    if "efidisk" not in skip and conf.get("bios") == "ovmf" and "efidisk0" not in conf and sid:
+        add("efidisk", BAD, "efidisk0: new on %s (4m, Secure Boot keys not enrolled)" % sid,
+            WHY["efidisk"], _set_op("efidisk0", "%s:1,efitype=4m,pre-enrolled-keys=0" % sid),
+            note="boot entries are re-created once at the next start (as now on every start)")
+    if "tpm" not in skip and is_win11(vm, conf) and "tpmstate0" not in conf and sid:
+        add("tpm", BAD, "tpmstate0: new TPM 2.0 on %s" % sid, WHY["tpm"],
+            _set_op("tpmstate0", "%s:1,version=v2.0" % sid))
+
+    if ("balloon" not in skip and conf.get("balloon") == "0"
+            and not any(k.startswith("hostpci") for k in conf)):
+        add("balloon", OPT, "balloon: 0 → enabled (default)", WHY["balloon"],
+            lambda c: c.pop("balloon", None),
+            note="install the Balloon driver + service from virtio-win"
+            if vm.family == "windows" else None)
+
     if "onboot" not in skip:
         _onboot_item(vm, conf, add)
+
+    if "unlock" not in skip:
+        _unlock_item(vm, add, warns)
 
     if "cdrom" not in skip:
         for d in cds:
@@ -4042,10 +4238,14 @@ def plan_items(vm, storages, skip):
 
 
 def compute_changes(vm, items):
+    """{key: new value} the items' ops produce; None = key removed."""
     conf = dict(vm.nxt)
     for it in items:
-        it.op(conf)
-    return dict((k, v) for k, v in conf.items() if vm.nxt.get(k) != v)
+        if it.op:
+            it.op(conf)
+    out = dict((k, v) for k, v in conf.items() if vm.nxt.get(k) != v)
+    out.update((k, None) for k in vm.nxt if k not in conf)
+    return out
 
 
 def ask_key(prompt, accept=False):
@@ -4181,7 +4381,8 @@ def _cats(value, opt):
 
 def _warn_cat(w):
     return ("scsihw" if w.startswith("scsihw") else "boot" if w.startswith("boot") else
-            "machinepin" if w.startswith("machine") else None)
+            "machinepin" if w.startswith("machine") else "cpu" if w.startswith("CPU type")
+            else "unlock" if w.startswith("lock ") else None)
 
 
 def choose_categories(sel, storages, skip):
@@ -4318,7 +4519,7 @@ def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
                           [] if args.interactive or cats is not None else warns + notes))
             if any(i.cat not in IMMEDIATE for i in its):
                 lazy.add(v.vmid)
-        todo = [p for p in plans if p[1]]
+        todo = [p for p in plans if p[1] or any(i.action for i in p[2])]
         restart = [p[0] for p in plans if args.now and p[0].status == "running"
                    and (p[0].vmid in lazy or p[0].pend_keys)]
         return plans, lazy, todo, restart
@@ -4328,7 +4529,7 @@ def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
     print(paint("═══ %s ═══" % ("Selected changes" if args.interactive else "Fix plan"), "hdr"))
     cw = max([len(i.cat) for p in plans for i in p[2]] or [0]) + 2
     for v, changes, its, warns in plans:
-        if not changes and not warns and v not in restart:
+        if not changes and not its and not warns and v not in restart:
             continue
         print(paint("%d %s" % (v.vmid, v.name), "bold") + "  [%s, %s]" % (v.node, v.status))
         if v.pend_keys:
@@ -4356,8 +4557,8 @@ def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
         return "%s with %d change(s)" % (", ".join(x for x in (
             "%d VM(s)" % nvm if nvm or not nct else "", "%d CT(s)" % nct if nct else "") if x),
             nchg)
-    print("Summary: %s   (manual items like disk bus, NIC model, machine type, firmware, "
-          "privileged CTs are not touched)" % summary(todo))
+    print("Summary: %s   (not in a plain --fix: %s - only with --only <category>)" % (
+        summary(todo), ", ".join(EXPLICIT_CATEGORIES)))
 
     present = [c for c in FIX_CATEGORIES if any(i.cat == c for p in todo for i in p[2])]
     try:
@@ -4382,9 +4583,18 @@ def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
         if had_restart and not restart:
             print("--now: no restart needed for this selection.")
 
-    changed_ids += apply_changes(
-        [(v, [(k, v.nxt.get(k), val, "") for k, val in sorted(changes.items())])
-         for v, changes, its, warns in todo], rec)
+    work = [(v, [(k, v.nxt.get(k, UNSET), val, "") for k, val in sorted(changes.items())])
+            for v, changes, its, warns in todo if changes]
+    if work:
+        changed_ids += apply_changes(work, rec)
+    acts = [i for p in todo for i in p[2] if i.action]
+    for it in acts:
+        if it.action(rec):
+            changed_ids.append(it.vm.vmid)
+    if acts:
+        rec.save()
+        if not work and rec.lines:
+            print(paint("  Logged as run %s (qmlint log)" % rec.run, NA))
     restart_out += restart
 
 
@@ -4513,8 +4723,21 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
         if it.action(rec):
             changed_ids.append(it.vm.vmid)
     rec.save()
-    if acts and not work:
+    if acts and not work and rec.lines:
         print(paint("  Logged as run %s (qmlint log)" % rec.run, NA))
+
+
+ALLOC_RE = re.compile(r"^[^:,]+:\d+(,|$)")         # 'local-zfs:1,...' = new volume
+
+
+def _allocated(v, items):
+    """Log the volume PVE created instead of 'storage:1' (so undo finds the same value)."""
+    try:
+        cur, pend, _ = read_conf_api(v.node, v.vmid, v.kind)
+    except PveshError:
+        return items
+    return [(k, old, (pend.get(k) or cur.get(k) or new) if new and ALLOC_RE.match(new)
+             else new, ref) for k, old, new, ref in items]
 
 
 def apply_changes(work, rec):
@@ -4531,6 +4754,8 @@ def apply_changes(work, rec):
             pvesh("set", api_base(v) + "/config", params)
             print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))
             changed_ids.append(v.vmid)
+            if any(new and ALLOC_RE.match(new) for k, old, new, ref in items):
+                items = _allocated(v, items)
             rec.record(v, items)
         except PveshError as e:
             print(paint("  ✗ %d %s: %s" % (v.vmid, v.name, e), BAD))
@@ -5499,6 +5724,12 @@ CONFIG_TEMPLATE = """\
 # The change log keeps this many newest lines:
 #log_lines = 5000
 
+[cpu]
+# CPU type that --fix sets: 'host' on a single node or when all node CPUs are identical
+# (not for Windows unless tagged nested: VBS), otherwise the highest x86-64 level every node
+# supports. 'level' = always the common level (VMs can move to new, different nodes later).
+#prefer = host
+
 [snapshots]
 # Snapshots older than warn_days are optional (~), older than max_days must go (✗);
 # more than max_count snapshots per guest are optional (~).
@@ -5637,6 +5868,12 @@ def load_config(path):
                     FIX_CFG[k] = max(1, int(cp["fix"][k]))
                 except ValueError:
                     warn("[fix] %s must be a number" % k)
+    if cp.has_section("cpu"):
+        p = cp["cpu"].get("prefer", "host").strip().lower()
+        if p in ("host", "level"):
+            CPU_CFG["prefer"] = p
+        else:
+            warn("[cpu] prefer must be host or level")
     if cp.has_section("snapshots"):
         for k in SNAP_CFG:
             if k in cp["snapshots"]:

@@ -24,11 +24,11 @@ class TestReport(unittest.TestCase):
 
     def test_runs_and_counts(self):
         self.assertEqual(self.rc, 0, self.err)
-        self.assertIn("Collected 9 VMs, 11 CTs on 2 nodes", self.err)
-        self.assertIn("── Windows (3)", self.out)
+        self.assertIn("Collected 10 VMs, 11 CTs on 2 nodes", self.err)
+        self.assertIn("── Windows (4)", self.out)
         self.assertIn("── Linux (4)", self.out)
         self.assertIn("── BSD / appliances (2)", self.out)
-        self.assertIn("9 VMs:", self.out)
+        self.assertIn("10 VMs:", self.out)
 
     def test_templates_skipped(self):
         self.assertIsNone(row(self.out, 900))

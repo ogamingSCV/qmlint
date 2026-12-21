@@ -90,7 +90,7 @@ class TestApiCalls(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(api_reads(c), [])
             self.assertIn("no API call", p.stderr)
-            self.assertIn("Collected 7 VMs, 8 CTs on 1 node in", p.stderr)
+            self.assertIn("Collected 8 VMs, 8 CTs on 1 node in", p.stderr)
             self.assertIn("stopped", row(p.stdout, 108))           # stale pid file
             self.assertIn("Server 2019", row(p.stdout, 102))       # running, agent asked
             self.assertIsNone(row(p.stdout, 900))                  # template from config
@@ -115,14 +115,14 @@ class TestSelectionLimitsCollection(unittest.TestCase):
             n = len(c.ssh_calls())
             p = run(c, "dc1", "smtp")
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn("Collected 1 VM, 1 CT (of 20 guests) on 1 node", p.stderr)
+            self.assertIn("Collected 1 VM, 1 CT (of 21 guests) on 1 node", p.stderr)
             self.assertEqual(c.ssh_calls()[n:], [])              # pve2 not contacted
             self.assertIn("dc1 -> 101 dc1.example.com", p.stderr)
 
     def test_ct_only_skips_vm_work(self):
         with Cluster() as c:
             p = run(c, "--ct", "-v")
-            self.assertIn("Collected 11 CTs (of 20 guests) on 2 nodes", p.stderr)
+            self.assertIn("Collected 11 CTs (of 21 guests) on 2 nodes", p.stderr)
             self.assertNotIn("Storage media:", p.stdout)        # no VM disks to probe
             self.assertNotIn("Node CPUs", p.stdout)
             self.assertEqual(api_reads(c), [] if LINUX else ["get /cluster/resources"])

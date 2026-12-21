@@ -101,6 +101,13 @@ def main():
     api = state["api"]
 
     if method == "get":
+        if path == "/cluster/tasks" and os.environ.get("QMLINT_TEST_TASKS_LATE"):
+            n = os.path.join(os.path.dirname(STATE), "tasks-late")
+            if os.path.exists(n):              # second call: a migration started meanwhile
+                out([{"upid": "UPID:pve1:9:qmigrate:109", "node": "pve1", "type": "qmigrate",
+                      "id": "109"}])
+            open(n, "w").close()
+            out([])
         if path == "/cluster/resources":
             res = state["resources"]
             if params.get("type") == "vm":
@@ -187,6 +194,10 @@ def main():
             else:
                 secs[None].pop(k, None)
                 (secs.get("PENDING") or {}).pop(k, None)
+        for k, v in list(params.items()):         # 'storage:1,...' allocates a new volume
+            a = re.match(r"^([^:,]+):\d+(,.*)?$", v)
+            if a and re.match(r"^(efidisk|tpmstate|scsi|sata|ide|virtio|mp)\d+$", k):
+                params[k] = "%s:vm-%s-disk-%d%s" % (a.group(1), vmid, 10 + len(k), a.group(2) or "")
         for k, v in params.items():
             if running and k not in HOTPLUG and not cdrom(k, v):
                 secs.setdefault("PENDING", {})[k] = v

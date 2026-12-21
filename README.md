@@ -60,15 +60,22 @@ qmlint --fix --only discard,tag # one category (or several) for all VMs in one g
 qmlint --fix dc1 --now          # also shut down + start the VM so pending changes apply
 ```
 
-`--fix` only changes safe settings (cache, discard, iothread, ssd, boot order, guest agent
+`--fix` only changes safe settings: cache, discard, iothread, ssd, boot order, guest agent
 option, start at boot, OS type, OS tag, ISO eject, SCSI controller where no driver is at
-risk, machine version pinning for Windows). Disk bus, NIC model, machine type, CPU type and
-firmware are reported but never changed automatically. On running VMs most changes become
+risk, machine version pinning for Windows, the CPU type (`cpu`, see below), a missing EFI
+disk for UEFI VMs (`efidisk`) and TPM 2.0 for Windows 11 (`tpm`) - both on the boot disk's
+storage -, the balloon device (`balloon`, not for VMs with PCI passthrough) and leftover locks
+(`unlock`: only if no task runs for the guest anywhere in the cluster, checked again right
+before; `suspended` and `mounted` are never touched). On running VMs most changes become
 *pending* and apply at the next full stop/start (`--now` does that for you, with a separate
 confirmation and without ever forcing a stop). For containers `--fix` sets `ostype`, the OS
-tag, start at boot, `backup=1` on volume mount points (`mpbackup`), `nesting=1` (`nesting`) and
-`keyctl=1` for Docker (`keyctl`); privileged CTs, bind mounts and raw lines stay manual.
-`--now` restarts containers the same way (clean shutdown, never forced).
+tag, start at boot, `backup=1` on volume mount points (`mpbackup`), `nesting=1` (`nesting`),
+`keyctl=1` for Docker (`keyctl`) and removes leftover locks. `--now` restarts containers the
+same way (clean shutdown, never forced).
+
+`--fix cpu` sets `host` on a single node or when every node has the same CPU (Windows only
+with the `nested` tag, VBS), otherwise the highest x86-64 level all nodes support; other CPU
+options are kept. `[cpu] prefer = level` always uses the level.
 
 **Explicit categories** are never part of a plain `--fix`, a bare `yes` or the menu default.
 They only run with `--only <category>`, in a terminal: qmlint shows a warning for the

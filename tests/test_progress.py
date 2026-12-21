@@ -31,7 +31,7 @@ class TestProgress(unittest.TestCase):
         p = run(self.c, "dc1", "ws11")                      # one guest per node
         self.assertNotIn("[+]", p.stderr)
         self.assertNotIn("\x1b[", p.stderr)
-        self.assertRegex(p.stderr, r"✓ Collected 2 VMs \(of 20 guests\) on 2 nodes in [\d.]+s "
+        self.assertRegex(p.stderr, r"✓ Collected 2 VMs \(of 21 guests\) on 2 nodes in [\d.]+s "
                                    r"\(cluster [\d.]+s · pve1 [\d.]+s · pve2 [\d.]+s ssh"
                                    r"(, no API call)?\)")
 
@@ -44,7 +44,7 @@ class TestProgress(unittest.TestCase):
         self.assertIn("\x1b[?25h", raw)                    # ... and restored
         final = screen(raw)
         self.assertNotIn("[+] Collecting data", final)     # block removed
-        self.assertIn("✓ Collected 2 VMs (of 20 guests) on 2 nodes", final)
+        self.assertIn("✓ Collected 2 VMs (of 21 guests) on 2 nodes", final)
         self.assertIn("101  dc1", final)
 
     @unittest.skipUnless(PTY, "needs a pty")
@@ -103,7 +103,7 @@ class TestPromptOrder(unittest.TestCase):
         final = screen(raw)
         self.assertIn("9.9.0 available", final)
         self.assertNotIn("[+] Collecting data", final)
-        self.assertIn("✓ Collected 1 VM (of 20 guests)", final)
+        self.assertIn("✓ Collected 1 VM (of 21 guests)", final)
         self.assertIn("101  dc1", final)
 
 

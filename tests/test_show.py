@@ -32,7 +32,7 @@ class TestExplain(unittest.TestCase):
             self.assertRegex(p.stdout, r"\n  %s\s" % k)
 
     def test_single_check_fixable_and_manual(self):
-        out = run(self.c, "explain", "discard", "balloon").stdout
+        out = run(self.c, "explain", "discard", "ksm").stdout
         self.assertIn("discard - Discard", out)
         for label in ("What", "Why", "Fix", "Auto", "Ignore"):
             self.assertIn("\n%s" % label, out)

@@ -193,6 +193,25 @@ ostype: l26
 tags: debian10
 virtio0: local-zfs:vm-201-disk-0,size=20G
 """),
+    # Windows 11 by OS type/tag only (stopped): UEFI without EFI disk and TPM, balloon off,
+    # migrate lock left over
+    109: ("pve1", "stopped", """\
+agent: 1
+balloon: 0
+bios: ovmf
+boot: order=scsi0
+cpu: x86-64-v2-AES
+lock: migrate
+machine: pc-q35-9.0+pve0
+memory: 8192
+name: kiosk11.example.com
+net0: virtio=BC:24:11:00:01:09,bridge=vmbr0
+onboot: 0
+ostype: win11
+scsi0: local-zfs:vm-109-disk-0,discard=on,iothread=1,ssd=1,size=64G
+scsihw: virtio-scsi-single
+tags: win11;test
+"""),
     # Template: must be ignored
     900: ("pve1", "stopped", """\
 name: tpl-debian
@@ -402,6 +421,12 @@ API = {
         {"storage": "ceph", "type": "rbd", "pool": "vms", "content": "images", "shared": 1},
         {"storage": "san01", "type": "lvm", "vgname": "vg_san01", "content": "images", "shared": 1},
         {"storage": "nas", "type": "nfs", "content": "images,backup", "shared": 1},
+    ],
+    "/cluster/tasks": [
+        {"upid": "UPID:pve1:00001:vzdump:310", "node": "pve1", "type": "vzdump", "id": "310",
+         "user": "root@pam", "starttime": 1700000000},
+        {"upid": "UPID:pve1:00002:qmstart:103", "node": "pve1", "type": "qmstart", "id": "103",
+         "user": "root@pam", "starttime": 1700000000, "endtime": 1700000005, "status": "OK"},
     ],
     "/cluster/backup": [
         {"id": "backup-daily", "all": 1, "exclude": "108,305", "enabled": 1},
