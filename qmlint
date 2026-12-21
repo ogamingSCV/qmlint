@@ -1688,6 +1688,14 @@ class CpuProbe(object):
             self._cache = {}
         self._online = online_nodes()
 
+    def needs(self, node):
+        """Would flags(node) have to ask the node (not local, no fresh cache)?"""
+        if node == self.local:
+            return False
+        hit = self._cache.get(node) or {}
+        return self.refresh or not hit.get("flags") or \
+            time.time() - hit.get("ts", 0) >= CPU_CACHE_TTL
+
     def remember(self, node, flags):
         """Flags read on the node itself (via SSH)."""
         with self._lock:
@@ -1965,7 +1973,9 @@ def ssh_collect(node, spec):
 CLUSTER_NODES = 1
 
 
-def gather(args, only_ids=None, progress=None):
+def gather(args, only_ids=None, progress=None, select=None):
+    """select(guests) -> guests: applied right after the configs are read, so the slow part
+    (agents, processes, SSH, media, CPU flags) only runs for what will be shown."""
     global CLUSTER_NODES, NODE_CPUS, CPU_MODELS
     P = progress or Progress()
     t0 = time.time()
@@ -2047,17 +2057,25 @@ def gather(args, only_ids=None, progress=None):
                           if sid in str(r.get("resources", "")).split(",")]
             if g.ha.get("group"):
                 g.ha_rules.insert(0, "group " + g.ha["group"])
+    total = len(guests)
+    nvm_all = sum(1 for g in guests if g.kind == "qemu")
+    if select is not None:
+        guests = select(guests)
     vms = [g for g in guests if g.kind == "qemu"]
     cts = [g for g in guests if g.kind == "lxc"]
-    P.done("configs", "%d VMs · %d CTs · %d with pending changes" % (
-        len(vms), len(cts), sum(1 for g in guests if g.pend_keys)))
+    P.done("configs", "%d VMs · %d CTs%s · %d with pending changes" % (
+        nvm_all, total - nvm_all, " · %d selected" % len(guests) if len(guests) < total else "",
+        sum(1 for g in guests if g.pend_keys)))
     nodes = sorted({g.node for g in guests})
     pairs = sorted(set((vm.node, d.storage) for vm in vms for conf in (vm.cur, vm.nxt)
                        for d in drives(conf)[0] if d.storage))
 
     # Phase 2: everything slow, in parallel - one progress line per node
     online = online_nodes()
-    remote = [n for n in all_nodes if n != local and online.get(n) is not False]
+    # SSH only where selected guests live - plus, for the CPU rule, nodes whose CPU flags
+    # are not cached (only if VMs are selected)
+    remote = [n for n in all_nodes if n != local and online.get(n) is not False
+              and (n in nodes or (vms and cpus.needs(n)))]
     offline = set(n for n in nodes if n != local and online.get(n) is False)
     how = {}
     for n in nodes:
@@ -2149,7 +2167,7 @@ def gather(args, only_ids=None, progress=None):
                 P.tick("node:" + g.node)
         local_pairs = [p for p in pairs if p[0] == local or not use_ssh]
         f_media = [(p, ex.submit(media, p)) for p in local_pairs]
-        f_ksm = ex.submit(host_ksm_info) if local in nodes else None
+        f_ksm = ex.submit(host_ksm_info) if local in nodes and vms else None
         for f in as_completed(f_ssh):
             n = f_ssh[f]
             data, err = f.result()
@@ -2171,9 +2189,11 @@ def gather(args, only_ids=None, progress=None):
             found[p] = probe.media(*p)
             P.tick("storage")
         probe.ksm = (local, f_ksm.result()) if f_ksm else None
-        cpu_nodes = all_nodes or [local]
-        f_cpu = [(n, ex.submit(cpus.flags, n)) for n in cpu_nodes]
-        NODE_CPUS = dict((n, f.result()) for n, f in f_cpu)
+        if vms:                         # the CPU rule needs every node's CPU
+            f_cpu = [(n, ex.submit(cpus.flags, n)) for n in (all_nodes or [local])]
+            NODE_CPUS = dict((n, f.result()) for n, f in f_cpu)
+        else:
+            NODE_CPUS = {}
     for n in offline:
         P.done("node:" + n)
     for p in pairs:
@@ -2190,7 +2210,8 @@ def gather(args, only_ids=None, progress=None):
     t2 = time.time()
     probe.progress = P
     probe.cts = cts
-    probe.stats = {"vms": len(vms), "cts": len(cts), "nodes": nodes, "total": t2 - t0,
+    probe.stats = {"vms": len(vms), "cts": len(cts), "guests_all": total,
+                   "nodes": nodes, "total": t2 - t0,
                    "cluster": t1 - t0, "api_calls": PVESH_CALLS[0] - calls0,
                    "no_agent": args.no_agent, "how": how, "errors": errors,
                    "node_secs": dict((n, P.seconds("node:" + n)) for n in nodes)}
@@ -2206,8 +2227,12 @@ def print_collected(probe):
         tag = {"via SSH": " ssh", "offline": " offline"}.get(h, " api" if "API" in h else "")
         parts.append("%s %.1fs%s" % (node, st["node_secs"][node], tag)
                      if h != "offline" else "%s offline" % node)
-    what = "%d VMs" % st["vms"] + (", %d CT%s" % (st["cts"], "" if st["cts"] == 1 else "s")
-                                   if st["cts"] else "")
+    plural = lambda n, w: "%d %s%s" % (n, w, "" if n == 1 else "s")
+    parts_what = ([plural(st["vms"], "VM")] if st["vms"] or not st["cts"] else []) + \
+        ([plural(st["cts"], "CT")] if st["cts"] else [])
+    what = ", ".join(parts_what)
+    if st["vms"] + st["cts"] < st.get("guests_all", 0):
+        what += " (of %d guests)" % st["guests_all"]
     sys.stderr.write("%s Collected %s on %d node%s in %.1fs (%s%s)%s\n" % (
         paint("✓", OK), what, n, "" if n == 1 else "s", st["total"], " · ".join(parts),
         "" if st["api_calls"] else ", no API call",
@@ -3385,8 +3410,9 @@ def print_report(vms, args, probe, cts=()):
 # Target selection
 # --------------------------------------------------------------------------
 
-def resolve_targets(targets, vms):
-    """IDs for VMID / name / short name / unique prefix (VMs and containers)."""
+def resolve_targets(targets, vms, notes=None):
+    """IDs for VMID / name / short name / unique prefix (VMs and containers).
+    notes: list that collects the 'dc1 -> 101 dc1.example.com' lines instead of printing."""
     ids = []
     for t in targets:
         tl = t.lower()
@@ -3399,7 +3425,11 @@ def resolve_targets(targets, vms):
             if len(cand) == 1:
                 ids.append(cand[0].vmid)
                 if cand[0].name.lower() != tl:
-                    sys.stderr.write("  %s -> %d %s\n" % (t, cand[0].vmid, cand[0].name))
+                    line = "  %s -> %d %s\n" % (t, cand[0].vmid, cand[0].name)
+                    if notes is None:
+                        sys.stderr.write(line)
+                    else:
+                        notes.append(line)
                 break
             if len(cand) > 1:
                 sys.exit("'%s' is ambiguous: %s" % (
@@ -4838,11 +4868,26 @@ def main():
     upd = None
     if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
         upd = Updater(UPDATE_CFG["proxy"]).start()
-    result, progress = {}, Progress()
+    targets = list(args.targets) + list(args.fix or [])
+    if command == "show" and args.fix is not None:
+        sys.exit("'qmlint show' only displays; use 'qmlint --fix <vm>' to change things.")
+    if command == "show" and not targets:
+        sys.exit("Usage: qmlint show <vm|ct> [...]")
+    result, progress, sel = {}, Progress(), {"notes": []}
+
+    def select(guests):
+        """--vm / --ct / targets, applied before the slow part of the collection."""
+        if args.vm and not args.ct:
+            guests = [g for g in guests if g.kind == "qemu"]
+        elif args.ct and not args.vm:
+            guests = [g for g in guests if g.kind == "lxc"]
+        sel["ids"] = (resolve_targets(targets, guests, sel["notes"]) if targets
+                      else [g.vmid for g in guests])
+        return [g for g in guests if g.vmid in sel["ids"]]
 
     def collect():
         try:
-            result["data"] = gather(args, progress=progress)
+            result["data"] = gather(args, progress=progress, select=select)
         except BaseException as e:
             result["error"] = e
     collector = threading.Thread(target=collect, daemon=True)
@@ -4896,19 +4941,10 @@ def main():
     vms, storages, probe = result["data"]
     cts = getattr(probe, "cts", [])
     print_collected(probe)
-    if args.vm and not args.ct:
-        cts = []
-    elif args.ct and not args.vm:
-        vms = []
-
-    targets = list(args.targets) + list(args.fix or [])
-    if command == "show" and args.fix is not None:
-        sys.exit("'qmlint show' only displays; use 'qmlint --fix <vm>' to change things.")
-    if command == "show" and not targets:
-        sys.exit("Usage: qmlint show <vm|ct> [...]")
-    guests = list(vms) + list(cts)
-    ids = resolve_targets(targets, guests) if targets else [g.vmid for g in guests]
-    shown = [g for g in guests if g.vmid in ids]
+    for line in sel["notes"]:
+        sys.stderr.write(line)
+    ids = sel["ids"]
+    shown = list(vms) + list(cts)
     for g in shown:
         if g.kind == "lxc":
             assess_ct(g, storages)

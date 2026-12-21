@@ -106,6 +106,34 @@ class TestApiCalls(unittest.TestCase):
             self.assertIn("not included in any enabled backup job", details(p.stdout, 108))
 
 
+class TestSelectionLimitsCollection(unittest.TestCase):
+    """--vm / --ct / targets are applied before the slow part of the collection."""
+
+    def test_targets_on_one_node(self):
+        with Cluster() as c:
+            run(c)                                              # fills the CPU flag cache
+            n = len(c.ssh_calls())
+            p = run(c, "dc1", "smtp")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("Collected 1 VM, 1 CT (of 20 guests) on 1 node", p.stderr)
+            self.assertEqual(c.ssh_calls()[n:], [])              # pve2 not contacted
+            self.assertIn("dc1 -> 101 dc1.example.com", p.stderr)
+
+    def test_ct_only_skips_vm_work(self):
+        with Cluster() as c:
+            p = run(c, "--ct", "-v")
+            self.assertIn("Collected 11 CTs (of 20 guests) on 2 nodes", p.stderr)
+            self.assertNotIn("Storage media:", p.stdout)        # no VM disks to probe
+            self.assertNotIn("Node CPUs", p.stdout)
+            self.assertEqual(api_reads(c), [] if LINUX else ["get /cluster/resources"])
+
+    def test_cpu_flags_still_complete_for_vm_selection(self):
+        with Cluster() as c:
+            p = run(c, "testbox", "-v")                         # VM on pve1 only, no cache
+            self.assertEqual(len(c.ssh_calls()), 1)             # pve2: CPU flags only
+            self.assertIn("node CPUs differ (pve1 v4 · pve2 v3)", details(p.stdout, 108))
+
+
 class TestMediaCache(unittest.TestCase):
     def test_cache_reused_refreshed_and_invalidated(self):
         with Cluster() as c:

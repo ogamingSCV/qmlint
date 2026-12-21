@@ -38,6 +38,7 @@ qmlint                          # report for all VMs and containers of the clust
 qmlint -v                       # + details and findings per VM / CT
 qmlint dc1 105                  # only some guests (VMID, name, short hostname or unique prefix)
 qmlint --vm / --ct              # only VMs / only containers
+                                # (selections also limit what is collected: faster)
 qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
 qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
 

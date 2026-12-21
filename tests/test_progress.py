@@ -28,27 +28,28 @@ class TestProgress(unittest.TestCase):
         return run_pty(cmd, self.c.env(**(env or {})), list(answers))
 
     def test_no_animation_without_terminal(self):
-        p = run(self.c, "dc1")
+        p = run(self.c, "dc1", "ws11")                      # one guest per node
         self.assertNotIn("[+]", p.stderr)
         self.assertNotIn("\x1b[", p.stderr)
-        self.assertRegex(p.stderr, r"✓ Collected 9 VMs, 11 CTs on 2 nodes in [\d.]+s \(cluster "
-                                   r"[\d.]+s · pve1 [\d.]+s · pve2 [\d.]+s ssh(, no API call)?\)")
+        self.assertRegex(p.stderr, r"✓ Collected 2 VMs \(of 20 guests\) on 2 nodes in [\d.]+s "
+                                   r"\(cluster [\d.]+s · pve1 [\d.]+s · pve2 [\d.]+s ssh"
+                                   r"(, no API call)?\)")
 
     @unittest.skipUnless(PTY, "needs a pty")
     def test_live_block_collapses_to_summary(self):
-        raw = self.pty("--no-update-check", "dc1", env={"QMLINT_TEST_SSH_DELAY": "0.4"})
+        raw = self.pty("--no-update-check", "dc1", "ws11", env={"QMLINT_TEST_SSH_DELAY": "0.4"})
         self.assertIn("[+] Collecting data", raw)
         self.assertIn("via SSH", raw)
         self.assertIn("\x1b[?25l", raw)                    # cursor hidden while drawing ...
         self.assertIn("\x1b[?25h", raw)                    # ... and restored
         final = screen(raw)
         self.assertNotIn("[+] Collecting data", final)     # block removed
-        self.assertIn("✓ Collected 9 VMs, 11 CTs on 2 nodes", final)
+        self.assertIn("✓ Collected 2 VMs (of 20 guests) on 2 nodes", final)
         self.assertIn("101  dc1", final)
 
     @unittest.skipUnless(PTY, "needs a pty")
     def test_verbose_keeps_block(self):
-        final = screen(self.pty("--no-update-check", "-v", "dc1"))
+        final = screen(self.pty("--no-update-check", "-v", "dc1", "ws11"))
         for s in ("[+] Collecting data", "✔ Cluster config", "✔ Guest status", "✔ pve1",
                   "✔ pve2", "✔ Storage media"):
             self.assertIn(s, final)
@@ -101,7 +102,7 @@ class TestPromptOrder(unittest.TestCase):
         final = screen(raw)
         self.assertIn("9.9.0 available", final)
         self.assertNotIn("[+] Collecting data", final)
-        self.assertIn("✓ Collected 9 VMs", final)
+        self.assertIn("✓ Collected 1 VM (of 20 guests)", final)
         self.assertIn("101  dc1", final)
 
 

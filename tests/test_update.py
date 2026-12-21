@@ -149,7 +149,7 @@ class TestUpdateDuringRun(UpdateCase):
         self.assertIn("1.0.0 → 9.9.0 available", out)
         self.assertIn("Updated to qmlint 9.9.0", out)
         self.assertIn("Now running qmlint 9.9.0", out)
-        self.assertEqual(out.count("Collected 9 VMs"), 1)     # first collection discarded
+        self.assertEqual(out.count("✓ Collected"), 1)        # first collection discarded
         self.assertIn("101  dc1", out)
         self.assertEqual(self.installed(), "9.9.0")
 
