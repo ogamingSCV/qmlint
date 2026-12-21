@@ -351,7 +351,9 @@ CHECK_INFO = {
              "In a privileged CT, root is real root on the host: a kernel bug, a writable "
              "/proc or /sys or a careless bind mount means full host access.",
              "Back up the CT and restore it with 'pct restore <id> <backup> --unprivileged 1' "
-             "(file ownership is shifted on restore). Check bind mounts and NFS inside.", None),
+             "(file ownership is shifted on restore). Check bind mounts and NFS inside. "
+             "'qmlint --fix --only unpriv' does it per CT (with automatic rollback).",
+             "unpriv"),
     "nesting": ("Nesting", "Features",
                 "Unprivileged CTs with a systemd distro (Debian 12+, Ubuntu 22.04+, RHEL 9+, "
                 "Fedora, Arch, openSUSE) have nesting=1; privileged CTs do not.",
@@ -392,7 +394,9 @@ CHECK_INFO = {
 IGNORE = set()
 HIDE_ALWAYS = set()
 SNAP_CFG = {"warn_days": 30, "max_days": 90, "max_count": 5}
-CPU_CFG = {"prefer": "host"}          # --fix cpu: host where possible, or the common level
+CPU_CFG = {"prefer": "host"}
+UNPRIV_CFG = {"storage": None}        # backup storage for --fix --only unpriv
+CONFIG_IN_USE = [None]                # config file of this run (for saving settings)          # --fix cpu: host where possible, or the common level
 UPDATE_CFG = {"enabled": True, "proxy": None}
 
 FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
@@ -439,12 +443,21 @@ EXPLICIT = [
      "time to the node with the most free RAM and stay there. VMs that cannot be live-migrated "
      "(local disks, PCI/USB passthrough, single node, host CPU on different nodes) are "
      "RESTARTED instead (clean shutdown + start, never forced) - real downtime, marked per VM."),
+    ("unpriv", "privileged CT -> unprivileged (backup + restore)",
+     "The CT is shut down, backed up (stop mode, protected archive) to the [unpriv] storage "
+     "and restored with --unprivileged 1 onto the same storages (file ownership is shifted "
+     "by 100000), then nesting=1 is set and it is started again - DOWNTIME for the backup and "
+     "the restore (minutes per 10-20 GB). If the restore fails or the CT does not run "
+     "afterwards, the original backup is restored automatically. 'qmlint undo' restores the "
+     "archive later (changes made inside the CT since then are lost). CTs with bind mounts, "
+     "device passthrough, raw lxc.* lines, NFS/CIFS mounts, snapshots, HA or replication are "
+     "refused."),
     ("privnesting", "remove nesting=1 from privileged CTs",
      "systemd services in the CT may fail without nesting (sandboxing). The better fix is an "
      "unprivileged CT. Applies at the next CT restart."),
 ]
 # finding (check) each explicit category fixes - for exceptions ('a')
-EXPLICIT_CHECK = {"qemu": "qemu", "snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
+EXPLICIT_CHECK = {"unpriv": "priv", "qemu": "qemu", "snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
                   "bus": "bus", "winscsi": "scsihw", "machine": "machine", "raw": "raw",
                   "privnesting": "nesting"}
 EXPLICIT_CATEGORIES = [c for c, _, _ in EXPLICIT]
@@ -4160,7 +4173,7 @@ def plan_ct_items(ct, skip):
         add("nesting", OPT, "features: nesting=1 (%s)" % (det["label"] if det else oid),
             WHY["nesting"], _feat_op(nesting="1"))
     if not unpriv:
-        warns.append("privileged CT - convert manually (backup + restore with "
+        warns.append("privileged CT - convert with --only unpriv (backup + restore with "
                      "--unprivileged 1)")
     if "onboot" not in skip:
         _onboot_item(ct, conf, add)
@@ -4624,8 +4637,8 @@ def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
         return "%s with %d change(s)" % (", ".join(x for x in (
             "%d VM(s)" % nvm if nvm or not nct else "", "%d CT(s)" % nct if nct else "") if x),
             nchg)
-    print("Summary: %s   (not in a plain --fix: %s - only with --only <category>)" % (
-        summary(todo), ", ".join(EXPLICIT_CATEGORIES)))
+    print("Summary: %s   (explicit categories - snapshot, unused, bus, machine, qemu, unpriv "
+          "...: only with --only, see --help)" % summary(todo))
 
     present = [c for c in FIX_CATEGORIES if any(i.cat == c for p in todo for i in p[2])]
     try:
@@ -4866,7 +4879,7 @@ def explicit_items(g, cats, storages, now=False, timeout=300):
                 "a detached disk still uses storage space and is forgotten easily", None,
                 action=_delete_unused(g, k, vol))
     if g.kind == "lxc":
-        _explicit_ct(g, conf, cats, add)
+        _explicit_ct(g, conf, cats, add, timeout)
         return _with_snapshots(g, cats, items)
     win = g.family == "windows"
     if "qemu" in cats:
@@ -4937,6 +4950,7 @@ def ha_allowed_nodes(g):
 
 
 _NODE_FREE = {}
+EXPLICIT_NOTES = []               # guests an explicit category leaves out, with the reason
 _PLANNED_MIGRATIONS = {}          # target node -> VMs planned there in this run
 
 
@@ -5082,6 +5096,237 @@ def _qemu_items(vm, storages, add, timeout, planned):
             if vm.pend_keys else None)
 
 
+def _size_gib(size):
+    m = re.match(r"^\s*([\d.]+)\s*([KMGT]?)", str(size or ""), re.I)
+    if not m:
+        return 8
+    f = {"": 1.0 / 2 ** 30, "K": 1.0 / 2 ** 20, "M": 1.0 / 1024, "G": 1, "T": 1024}[
+        m.group(2).upper()]
+    return max(1, int(-(-float(m.group(1)) * f // 1)))
+
+
+def ct_volume_params(conf):
+    """rootfs / mpN parameters that restore every volume onto the storage it is on now."""
+    out = {}
+    keys = ["rootfs"] + [k for k in sorted(conf, key=lambda k: int(k[2:]) if MP_RE.match(k)
+                                           else -1) if MP_RE.match(k)]
+    for k in keys:
+        if k not in conf:
+            continue
+        first, o = parse_opts(conf[k])
+        vol = o.pop("volume", None) or first or ""
+        size = o.pop("size", None)
+        out[k] = build_opts("%s:%d" % (vol.split(":")[0], _size_gib(size)), o)
+    return out
+
+
+def unpriv_blocker(ct):
+    """Why a privileged CT cannot be converted automatically, or None."""
+    conf = ct.cur
+    why = []
+    for k, vol, opts, kind in ct_mounts(conf):
+        if kind != "volume":
+            why.append("%s is a %s mount" % (k, kind))
+    devs = sorted(k for k in conf if re.match(r"^dev\d+$", k))
+    if devs:
+        why.append("device passthrough (%s)" % ", ".join(devs))
+    if ct.raw:
+        why.append("raw lxc.* lines")
+    feats = parse_opts(conf.get("features") or "")[1]
+    if feats.get("mount"):
+        why.append("NFS/CIFS mounts inside (features: mount=%s)" % feats["mount"])
+    if ct.snapshots:
+        why.append("has snapshots (a restore deletes them)")
+    if ct.ha:
+        why.append("HA-managed (remove it from HA first)")
+    if ct.replication:
+        why.append("replication configured")
+    if conf.get("lock"):
+        why.append("locked (%s)" % conf["lock"])
+    return "; ".join(why) or None
+
+
+def storage_avail(node, sid):
+    try:
+        st = pvesh("get", "/nodes/%s/storage/%s/status" % (node, sid)) or {}
+        return int(st.get("avail"))
+    except (PveshError, ValueError, TypeError):
+        return None
+
+
+def newest_backup(node, sid, vmid):
+    try:
+        res = pvesh("get", "/nodes/%s/storage/%s/content" % (node, sid),
+                    {"content": "backup", "vmid": vmid}) or []
+    except PveshError:
+        return None
+    res = [r for r in res if str(r.get("vmid")) == str(vmid)]
+    return max(res, key=lambda r: (r.get("ctime", 0), r.get("volid", ""))).get("volid") \
+        if res else None
+
+
+def ct_restore(ct, volid, unpriv, params):
+    p = dict(params)
+    p.update({"vmid": ct.vmid, "ostemplate": volid, "restore": 1, "force": 1,
+              "unprivileged": 1 if unpriv else 0})
+    run_task("create", "/nodes/%s/lxc" % ct.node, p, timeout=6 * 3600)
+
+
+def ct_health(ct, timeout=90):
+    """(ok, text): running, and systemd inside reports running/degraded (when it can be
+    asked: pct locally, ssh on other nodes)."""
+    if not wait_status(ct, "running", timeout):
+        return False, "not running"
+    cmd = ["pct", "exec", str(ct.vmid), "--", "systemctl", "is-system-running"]
+    if ct.node != local_node():
+        cmd = ["ssh", "-e", "none", "-T", "-o", "BatchMode=yes", "-o",
+               "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "HostKeyAlias=%s" % ct.node,
+               "root@%s" % node_ip(ct.node)] + cmd
+    if not shutil.which(cmd[0]):
+        return True, "running"
+    state = "?"
+    for _ in range(12):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               universal_newlines=True, timeout=30)
+            state = (r.stdout.strip().splitlines() or ["?"])[-1]
+        except (OSError, subprocess.TimeoutExpired):
+            return True, "running (systemd state not readable)"
+        if state not in ("starting", "initializing"):
+            break
+        time.sleep(5)
+    if state in ("running", "degraded"):
+        return True, "running, systemd %s" % state
+    if state == "?":
+        return True, "running (systemd state not readable)"
+    return True, "running, but systemd reports '%s' - check the CT" % state
+
+
+def _unpriv_action(ct, timeout):
+    def action(rec):
+        sid = UNPRIV_CFG["storage"]
+        if not sid:
+            print(paint("  ✗ %d %s: no backup storage set ([unpriv] storage)" % (
+                ct.vmid, ct.name), BAD))
+            return False
+        busy = guest_busy(ct, refresh=True)
+        if busy:
+            print(paint("  ! %d %s: skipped - %s" % (ct.vmid, ct.name, busy), OPT))
+            return False
+        was_running = ct.status == "running"
+        params = ct_volume_params(ct.cur)
+        free = storage_avail(ct.node, sid)
+        print("  %d %s: privileged -> unprivileged (backup to %s%s)" % (
+            ct.vmid, ct.name, sid, ", %.0f GiB free" % (free / 2.0 ** 30) if free else ""))
+        if not _stop_for_change(ct, True, timeout):
+            return False
+        rec.backup(ct)
+
+        def start_again():
+            if was_running:
+                try:
+                    pvesh("create", api_base(ct) + "/status/start", timeout=180)
+                except PveshError as e:
+                    print(paint("    START FAILED: %s - check the CT now!" % e, BAD))
+        print("    backup (stop mode) ...")
+        try:
+            run_task("create", "/nodes/%s/vzdump" % ct.node, {
+                "vmid": ct.vmid, "storage": sid, "mode": "stop", "compress": "zstd",
+                "remove": 0, "protected": 1,
+                "notes-template": "qmlint: before the unprivileged conversion"},
+                timeout=6 * 3600)
+        except PveshError as e:
+            print(paint("    backup failed: %s - nothing changed" % e, BAD))
+            start_again()
+            return False
+        volid = newest_backup(ct.node, sid, ct.vmid)
+        if not volid:
+            print(paint("    backup archive not found on %s - nothing changed" % sid, BAD))
+            start_again()
+            return False
+        print("    backup: %s (protected)" % volid)
+
+        def rollback(reason):
+            print(paint("    %s - restoring the original backup ..." % reason, BAD))
+            try:
+                st = (pvesh("get", api_base(ct) + "/status/current") or {}).get("status")
+                if st == "running":
+                    pvesh("create", api_base(ct) + "/status/stop", timeout=120)
+                    wait_status(ct, "stopped", 60)
+                ct_restore(ct, volid, False, params)
+            except PveshError as e:
+                print(paint("    ROLLBACK FAILED: %s - restore manually: pct restore %d %s "
+                            "--force --unprivileged 0" % (e, ct.vmid, volid), BAD))
+                return False
+            print(paint("    original (privileged) CT restored", OPT))
+            start_again()
+            return False
+        print("    restore with --unprivileged 1 ...")
+        try:
+            ct_restore(ct, volid, True, params)
+        except PveshError as e:
+            return rollback("restore failed: %s" % e)
+        try:
+            f, o = parse_opts(ct.cur.get("features") or "")
+            o["nesting"] = "1"
+            pvesh("set", api_base(ct) + "/config", {"features": build_opts(f, o)})
+        except PveshError as e:
+            print(paint("    could not set nesting=1: %s" % e, OPT))
+        rec.record(ct, [("unprivileged", ct.cur.get("unprivileged"), "1", "")])
+        rec.event(ct, "(unpriv backup)", volid)
+        if was_running:
+            start_again()
+            ok, text = ct_health(ct)
+            if not ok:
+                rec.event(ct, "(unpriv rolled back)", text)
+                return rollback("CT %s after the conversion" % text)
+            print(paint("    ✓ unprivileged, %s" % text, OK if "check" not in text else OPT))
+        else:
+            print(paint("    ✓ unprivileged (left stopped, as before)", OK))
+        return True
+    return action
+
+
+def choose_unpriv_storage(storages):
+    """[unpriv] storage, or ask (list of backup storages) and save it in the config."""
+    backup = sorted(s for s, c in storages.items()
+                    if "backup" in str(c.get("content", "")).split(",")
+                    and not _truthy(c.get("disable", 0)))
+    cur = UNPRIV_CFG["storage"]
+    if cur and cur in storages:
+        return cur
+    if cur:
+        print(paint("[unpriv] storage = %s does not exist" % cur, OPT))
+    if not backup:
+        print(paint("No storage with content 'backup' found - unpriv skipped.", BAD))
+        return None
+    print()
+    print("Backup storage for the conversions (saved as [unpriv] storage):")
+    for s in backup:
+        print("   %-16s %s" % (s, storages[s].get("type", "")))
+    try:
+        ans = input("Storage name (Enter aborts): ").strip()
+    except EOFError:
+        ans = ""
+    if ans not in backup:
+        print("No valid storage - unpriv skipped." if ans else "unpriv skipped.")
+        return None
+    UNPRIV_CFG["storage"] = ans
+    path = CONFIG_IN_USE[0]
+    if path:
+        try:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError:
+                text = CONFIG_TEMPLATE
+            write_config(path, set_keys(text, "unpriv", {"storage": ans}))
+            print(paint("  saved: [unpriv] storage = %s  (%s)" % (ans, path), NA))
+        except OSError as e:
+            print(paint("  could not save it in %s: %s" % (path, e), OPT))
+    return ans
+
+
 MACHINE_NOTE = {
     "linux": "NIC names change (ens18 -> enp6s18): fix the network config before the restart",
     "windows": "new chipset/devices: NIC becomes a new adapter (static IP), reactivation "
@@ -5089,8 +5334,21 @@ MACHINE_NOTE = {
 }
 
 
-def _explicit_ct(g, conf, cats, add):
+def _explicit_ct(g, conf, cats, add, timeout=300):
     unpriv = conf.get("unprivileged") == "1"
+    if "unpriv" in cats and not unpriv:
+        why = unpriv_blocker(g)
+        if why:
+            EXPLICIT_NOTES.append("%d %s: not converted - %s" % (g.vmid, g.name, why))
+        else:
+            size = sum(_size_gib(parse_opts(conf[k])[1].get("size"))
+                       for k in ct_volume_params(conf))
+            add("unpriv", BAD, "privileged → unprivileged (backup + restore, %d GiB of "
+                               "volumes, DOWNTIME)" % size,
+                "root in a privileged CT is root on the host", None,
+                action=_unpriv_action(g, timeout), finding=_finding(g, "priv"),
+                note="Docker inside keeps working with nesting=1,keyctl=1 (set nesting now, "
+                     "keyctl via --fix)" if g.docker else None)
     if "raw" in cats:
         for k, v in g.raw:
             sev, label, text = raw_hint(k, v)
@@ -5140,9 +5398,12 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
                     "it." % names, OPT))
         return
     _PLANNED_MIGRATIONS.clear()
+    del EXPLICIT_NOTES[:]
     items = [i for v in sel for i in explicit_items(v, cats, storages, args.now,
                                                     args.shutdown_timeout)
              if not fix_item_accepted(i)]
+    for n in EXPLICIT_NOTES:
+        print(paint("   ! " + n, OPT))
     if not items:
         print("Nothing to do for %s." % names)
         return
@@ -5184,6 +5445,10 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
     print(paint("═══ Selected (%d) ═══" % len(chosen), "hdr"))
     for it in chosen:
         print("   %d %-16s %s" % (it.vm.vmid, trunc(it.vm.short, 16), it.change))
+    if any(i.cat == "unpriv" for i in chosen) and not choose_unpriv_storage(storages):
+        chosen = [i for i in chosen if i.cat != "unpriv"]
+        if not chosen:
+            return
     if not confirm("Type 'yes' to run these %d action(s): " % len(chosen)):
         print("Aborted, nothing changed.")
         return
@@ -5583,6 +5848,16 @@ def check_change(e, g, direction):
     now = _fmt_val(g.nxt.get(e["key"]))
     if now != expect:
         return "skip", "changed since (now %s, expected %s)" % (now, expect)
+    if e["key"] == "unprivileged":                 # converted by --only unpriv
+        if direction == "redo":
+            return "fail", "convert it again with 'qmlint --fix --only unpriv'"
+        volid = next((x["new"] for x in reversed(read_changes()) if x["run"] == e["run"]
+                      and x["vmid"] == e["vmid"] and x["key"] == "(unpriv backup)"), None)
+        if not volid:
+            return "fail", "backup archive of the conversion not logged"
+        if not volume_exists(g.node, volid):
+            return "fail", "%s no longer exists - cannot be restored" % volid
+        return "ok", "restore:" + volid
     if target != UNSET and "media=cdrom" in target:
         vol = target.split(",", 1)[0]
         if ":" in vol and not volume_exists(g.node, vol):
@@ -5666,6 +5941,28 @@ def guest_status(g):
     return st or "unknown"
 
 
+def restore_privileged(g, volid, e, rec, timeout):
+    """Undo of --only unpriv: the archive taken before the conversion, as privileged CT."""
+    g.status = guest_status(g)
+    was_running = g.status == "running"
+    if not _stop_for_change(g, True, timeout):
+        return False
+    rec.backup(g)
+    try:
+        ct_restore(g, volid, False, ct_volume_params(g.cur))
+    except PveshError as ex:
+        print(paint("  ✗ %d %s: restore failed: %s" % (g.vmid, g.name, ex), BAD))
+        return False
+    print(paint("  ✓ %d %s: %s restored (privileged)" % (g.vmid, g.name, volid), OK))
+    rec.record(g, [("unprivileged", "1", e["old"] if e["old"] != UNSET else None, e["run"])])
+    if was_running:
+        try:
+            pvesh("create", api_base(g) + "/status/start", timeout=180)
+        except PveshError as ex:
+            print(paint("    START FAILED: %s - check the CT now!" % ex, BAD))
+    return True
+
+
 def run_revert(direction, targets, args):
     title, res, notes = plan_revert(direction, targets)
     print()
@@ -5675,7 +5972,7 @@ def run_revert(direction, targets, args):
         print("Nothing to %s." % direction)
         return 1
     print(paint("═══ %s plan: %s ═══" % (direction.capitalize(), title), "hdr"))
-    work, nok, nskip, nfail, shown = [], 0, 0, 0, []
+    work, nok, nskip, nfail, shown, restores = [], 0, 0, 0, [], []
     ha = read_ha()["resources"]
     for e, g, status, val in res:
         if not shown or shown[-1] != e["vmid"]:
@@ -5683,7 +5980,14 @@ def run_revert(direction, targets, args):
             print(paint("%d %s" % (e["vmid"], g.name if g else e["name"]), "bold") +
                   ("  [%s]" % g.node if g else ""))
         frm, to = (e["new"], e["old"]) if direction == "undo" else (e["old"], e["new"])
-        if status == "ok":
+        if status == "ok" and str(val).startswith("restore:"):
+            nok += 1
+            print("   - %-10s %s → %s: restore %s from %s" % (e["key"], frm, to, val[8:],
+                                                           e["time"]))
+            print("     " + paint("CT is stopped, restored and started again - changes made "
+                                  "inside the CT since then are LOST", "warn"))
+            restores.append((e, g, val[8:]))
+        elif status == "ok":
             nok += 1
             print("   - %-10s %s → %s" % (e["key"], frm, to))
             if not work or work[-1][0] is not g:
@@ -5703,13 +6007,23 @@ def run_revert(direction, targets, args):
     if nfail or nskip:
         print(paint("  The original configs are in %s/<run>/ (manual recovery)" % backup_dir(),
                     NA))
-    if not work:
+    if not work and not restores:
         print("Nothing to %s." % direction)
         return 1
     if not confirm("Type 'yes' to %s these changes (anything else aborts): " % direction):
         print("Aborted, nothing changed.")
         return 1
     rec = ChangeLog(direction)
+    done = []
+    for e, g, volid in restores:
+        if restore_privileged(g, volid, e, rec, args.shutdown_timeout):
+            done.append(g.vmid)
+    rec.save()
+    if not work:
+        if rec.lines:
+            print(paint("  Logged as run %s" % rec.run, NA))
+        finish_changes(args, rec, [], done)
+        return 0
     restart = []
     for g, _ in work:
         g.ha = ha.get(g.vmid)
@@ -6208,6 +6522,11 @@ CONFIG_TEMPLATE = """\
 # supports. 'level' = always the common level (VMs can move to new, different nodes later).
 #prefer = host
 
+[unpriv]
+# Backup storage for 'qmlint --fix --only unpriv' (privileged -> unprivileged CTs). Asked
+# and saved here on first use.
+#storage = nas
+
 [snapshots]
 # Snapshots older than warn_days are optional (~), older than max_days must go (✗);
 # more than max_count snapshots per guest are optional (~).
@@ -6352,6 +6671,8 @@ def load_config(path):
             CPU_CFG["prefer"] = p
         else:
             warn("[cpu] prefer must be host or level")
+    if cp.has_section("unpriv"):
+        UNPRIV_CFG["storage"] = (cp["unpriv"].get("storage") or "").strip() or None
     if cp.has_section("snapshots"):
         for k in SNAP_CFG:
             if k in cp["snapshots"]:
@@ -7132,7 +7453,7 @@ def main():
         return
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
-                  "--hdd-storage", "--name-width", "--workers", "--reason", "--until"}
+                  "--hdd-storage", "--name-width", "--workers", "--reason", "--until", "--os"}
     while i < len(sys.argv):              # first positional word may be a sub-command
         a = sys.argv[i]
         if a.startswith("-"):
@@ -7155,6 +7476,7 @@ def main():
     args.config = resolve_config(args, interactive=args.init or (
         sys.stdin.isatty() and sys.stdout.isatty()))
     load_config(args.config)
+    CONFIG_IN_USE[0] = args.config
     if "name_width" in UPDATE_CFG and args.name_width == 24:
         args.name_width = UPDATE_CFG["name_width"]
 

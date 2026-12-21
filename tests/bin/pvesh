@@ -132,6 +132,19 @@ def main():
             out(res)
         if path in api:
             out(api[path])
+        m = re.match(r"^/nodes/([^/]+)/storage/([^/]+)/(status|content)(?:/(.+))?$", path)
+        if m and path not in api:
+            sid, what, volid = m.group(2), m.group(3), m.group(4)
+            backups = [b for b in state.get("backups", []) if b["volid"].startswith(sid + ":")]
+            if what == "status":
+                out({"avail": 500 * 2 ** 30, "total": 1000 * 2 ** 30, "active": 1})
+            if volid:
+                hit = next((b for b in backups if b["volid"] == volid), None)
+                if hit:
+                    out(hit)
+                fail("volume '%s' does not exist" % volid, 500)
+            out([b for b in backups if not params.get("vmid")
+                 or str(b["vmid"]) == str(params["vmid"])])
         m = re.match(r"^/nodes/([^/]+)/tasks/([^/]+)/(status|log)$", path)
         if m:
             fails = state.get("task_fail", {})
@@ -151,6 +164,42 @@ def main():
         if osinfo in api:
             out({})
         fail("QEMU guest agent is not running", 500)
+
+    m = re.match(r"^/nodes/([^/]+)/vzdump$", path)
+    if method == "create" and m:
+        import time
+        node, vmid = m.group(1), params["vmid"]
+        upid = "UPID:%s:fake:vzdump:%s" % (node, vmid)
+        if upid not in state.get("task_fail", {}):
+            n = len(state.setdefault("backups", []))
+            state["backups"].append({
+                "volid": "%s:backup/vzdump-lxc-%s-2026_12_21-00_00_%02d.tar.zst" % (
+                    params["storage"], vmid, n), "vmid": int(vmid), "ctime": int(time.time()) + n,
+                "content": "backup", "protected": int(params.get("protected", 0))})
+            with open(STATE, "w") as f:
+                json.dump(state, f)
+        out(upid)
+
+    m = re.match(r"^/nodes/([^/]+)/lxc$", path)
+    if method == "create" and m and params.get("restore"):
+        node, vmid = m.group(1), params["vmid"]
+        unpriv = params.get("unprivileged") == "1"
+        upid = "UPID:%s:fake:vzrestore:%s:%s" % (node, vmid, "u" if unpriv else "p")
+        if upid in state.get("task_fail", {}):
+            out(upid)
+        p = conf_path(node, vmid, "lxc")
+        secs, order = read_conf(p)
+        main = secs[None]
+        main.pop("unprivileged", None)
+        if unpriv:
+            main["unprivileged"] = "1"
+        for k in [k for k in main if k == "rootfs" or re.match(r"^mp\d+$", k)]:
+            if k in params:
+                sid = params[k].split(":")[0]
+                rest = params[k].split(",", 1)[1:]
+                main[k] = ",".join(["%s:subvol-%s-disk-%s" % (sid, vmid, k)] + rest)
+        write_conf(p, {None: main}, [None], "lxc")
+        out(upid)
 
     m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/migrate$", path)
     if method == "create" and m:

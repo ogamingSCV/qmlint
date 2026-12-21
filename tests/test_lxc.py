@@ -170,7 +170,7 @@ class TestCtFix(unittest.TestCase):
                            ("ostype", "ostype: ubuntu → debian (Debian 12)"),
                            ("onboot", "onboot: no → yes")):
                 self.assertRegex(plan, r"\+ \[%s\]\s+%s" % (cat, re.escape(s)))
-            for s in ("! privileged CT - convert manually",
+            for s in ("! privileged CT - convert with --only unpriv",
                       "CT is running: most changes become pending until a restart",
                       "Summary: 3 CT(s) with 4 change(s)"):
                 self.assertIn(s, plan)

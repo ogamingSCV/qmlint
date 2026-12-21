@@ -94,11 +94,12 @@ selection and runs it only after `yes`.
 | `machine` | i440fx → q35 (Windows keeps its version number); Linux NIC names change, Windows sees new hardware - `-v` and `qmlint explain machine` say what changes |
 | `raw` | removes `lxc.apparmor.profile: unconfined`, an empty `lxc.cap.drop` and the AppArmor `/dev/null` mount from CT configs |
 | `qemu` | VMs running an outdated QEMU binary (`Q!`): live migration to the node with the most free RAM (shared storage, CPU type and HA rules permitting; the VM pauses only for the final switch, the downtime is read from the task log) - otherwise a clean restart, marked RESTART/DOWNTIME per VM |
+| `unpriv` | privileged CT → unprivileged: shutdown, backup (stop mode, protected) to `[unpriv] storage` (asked and saved on first use), restore with `--unprivileged 1` onto the same storages, `nesting=1`, start, health check; automatic rollback to the original backup if the restore fails or the CT does not run. Refused for bind mounts, device passthrough, raw lines, NFS/CIFS mounts, snapshots, HA and replication. `qmlint undo` restores the archive (changes inside the CT since then are lost) |
 | `privnesting` | removes `nesting=1` from privileged CTs |
 
 Config changes of explicit categories are logged and can be undone; deleted snapshots and
 volumes, bus changes and removed raw lines cannot (the old config is still in the backup of
-the run). Combine with `--os` to convert only some guests, e.g.
+the run); an `unpriv` conversion is undone by restoring its backup archive. Combine with `--os` to convert only some guests, e.g.
 `qmlint --fix --only bus --os linux --now`.
 
 ```bash
