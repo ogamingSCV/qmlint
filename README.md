@@ -46,7 +46,9 @@ qmlint show dc1                 # one VM/CT in detail: facts, every check, how t
 qmlint accept web01 raw         # accept findings on purpose (exception, shown as °)
 qmlint accepted                 # list exceptions: active, expired, no longer needed
 qmlint log [dc1]                # every change qmlint made (who, when, old → new)
-qmlint undo                     # last runs; undo <run> | <guest> | <guest> <key> reverts
+qmlint undo last                # revert the newest qmlint run (again: one step further back)
+qmlint redo last                # re-apply what the last undo reverted
+qmlint <command> --help         # help for one command (show, accept, undo, ...)
 qmlint explain                  # list of all checks
 qmlint explain discard          # what a check means, why it matters, how to fix it
 
@@ -133,16 +135,21 @@ Every `--fix` (and `undo`) run saves the complete configs of the guests it touch
 cluster-wide, so `log` and `undo` work on every node.
 
 ```bash
-qmlint log                       # history, grouped by run
-qmlint undo                      # the last runs
-qmlint undo 20261221-140218      # revert a whole run
-qmlint undo snlas910             # revert the last qmlint run on this guest
-qmlint undo snlas910 onboot      # revert only this change
+qmlint log                       # history, grouped by run (undone changes are marked)
+qmlint undo                      # the last runs with their state (active / undone)
+qmlint undo last                 # newest run with active changes; again = further back
+qmlint undo 20261221-140218      # a whole run
+qmlint undo snlas910             # the newest run with active changes on this guest
+qmlint undo snlas910 onboot      # only this change
+qmlint redo last                 # re-apply the most recent undo; again = further forward
 ```
 
-Undo shows a plan and asks for `yes`, like `--fix` (`--now` works too). It sets exactly the
-changed keys back through the API (pending on running guests) and skips keys that were
-changed by someone else since. Backups older than 90 days and log lines beyond the newest
+Every change keeps its own state (active / undone), derived from the log: undo one key of a
+big run, and a later `undo last` reverts the rest of that run before going further back.
+Undo and redo show a plan and ask for `yes`, like `--fix` (`--now` works too). They set
+exactly the changed keys back through the API (pending on running guests). Changes that
+someone made since, ISOs that no longer exist and replaced or renamed guests are skipped
+and shown - the original configs stay in the backup for manual recovery. Backups older than 90 days and log lines beyond the newest
 5000 are removed automatically (`[fix] backup_days`, `log_lines`).
 
 ### Exceptions

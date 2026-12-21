@@ -4225,29 +4225,35 @@ def run_fix(vms, storages, args, ids):
             print("--now: no restart needed for this selection.")
 
     rec = ChangeLog("fix")
-    changed_ids = apply_changes([(v, changes, {}) for v, changes, its, warns in todo], rec)
+    changed_ids = apply_changes(
+        [(v, [(k, v.nxt.get(k), val, "") for k, val in sorted(changes.items())])
+         for v, changes, its, warns in todo], rec)
     finish_changes(args, rec, restart, changed_ids)
 
 
 def apply_changes(work, rec):
-    """work: [(guest, {key: new value}, {key: True} to delete)]. Backs up, writes, logs."""
+    """work: [(guest, [(key, old, new, ref)])]; new None = remove the key. Backs up the
+    configs first, writes through the API, logs every change."""
     changed_ids = []
-    for v, changes, deletes in work:
+    for v, items in work:
         rec.backup(v)
-        params = dict(changes)
-        if deletes:
-            params["delete"] = ",".join(sorted(deletes))
+        params = dict((k, new) for k, old, new, ref in items if new is not None)
+        dels = [k for k, old, new, ref in items if new is None]
+        if dels:
+            params["delete"] = ",".join(dels)
         try:
             pvesh("set", api_base(v) + "/config", params)
             print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))
             changed_ids.append(v.vmid)
-            rec.record(v, [(k, v.nxt.get(k), val) for k, val in sorted(changes.items())] +
-                       [(k, v.nxt.get(k), None) for k in sorted(deletes)])
+            rec.record(v, items)
         except PveshError as e:
             print(paint("  ✗ %d %s: %s" % (v.vmid, v.name, e), BAD))
     rec.save()
     if rec.lines:
-        print(paint("  Logged as run %s - revert with: qmlint undo %s" % (rec.run, rec.run), NA))
+        print(paint("  Logged as run %s - %s" % (rec.run, {
+            "fix": "qmlint undo last reverts it",
+            "undo": "qmlint redo last re-applies it",
+            "redo": "qmlint undo last reverts it again"}.get(rec.kind, "qmlint log")), NA))
     return changed_ids
 
 
@@ -4297,7 +4303,12 @@ def finish_changes(args, rec, restart, changed_ids):
 
 
 # --------------------------------------------------------------------------
-# Change log, config backups, undo
+# Change log, config backups, undo / redo
+#
+# Every change qmlint makes is one log line: run, guest, key, old -> new. Undo and redo
+# lines carry ref=<run of the original --fix change>. The state of each --fix change
+# (active / undone) is the last undo or redo event for it in the log - nothing else is
+# stored, so the log alone is the truth and cannot disagree with a state file.
 # --------------------------------------------------------------------------
 
 FIX_CFG = {"backup_days": 90, "log_lines": 5000}
@@ -4327,9 +4338,9 @@ def _fmt_val(v):
 
 
 class ChangeLog(object):
-    """One --fix / undo run: config backups before writing, one log line per change."""
+    """One --fix / undo / redo run: config backups before writing, one log line per change."""
 
-    def __init__(self, kind, note=""):
+    def __init__(self, kind):
         base = time.strftime("%Y%m%d-%H%M%S")
         taken = set(e["run"] for e in read_changes())
         try:
@@ -4340,7 +4351,7 @@ class ChangeLog(object):
         while self.run in taken:                # two runs within the same second
             n += 1
             self.run = "%s-%d" % (base, n)
-        self.kind, self.note = kind, note
+        self.kind = kind
         self.user, self.node = _who(), local_node()
         self.lines, self._saved, self._backed = [], 0, set()
 
@@ -4364,18 +4375,17 @@ class ChangeLog(object):
         except OSError as e:
             print(paint("  ! backup of %d failed: %s" % (g.vmid, e), OPT))
 
-    def _line(self, g, key, old, new):
+    def _line(self, g, key, old, new, ref):
         self.lines.append("\t".join([
             time.strftime("%Y-%m-%d %H:%M:%S"), "run=" + self.run, self.kind, self.node,
-            self.user, str(g.vmid), g.name, g.kind, key, _fmt_val(old), _fmt_val(new),
-            self.note]))
+            self.user, str(g.vmid), g.name, g.kind, key, _fmt_val(old), _fmt_val(new), ref]))
 
-    def record(self, g, changes):
-        for key, old, new in changes:
-            self._line(g, key, old, new)
+    def record(self, g, items):
+        for key, old, new, ref in items:
+            self._line(g, key, old, new, ref)
 
     def event(self, g, what, detail):
-        self._line(g, what, "", detail)
+        self._line(g, what, "", detail, "")
 
     def save(self):
         """Append the new lines (keeping the newest log_lines), drop old backups."""
@@ -4419,22 +4429,40 @@ def prune_backups():
 
 
 def read_changes():
-    """Log entries, oldest first: dicts with run, kind, node, user, vmid, name, gkind, key,
-    old, new, note, time."""
+    """Log entries, oldest first."""
     try:
         with open(changes_log_path(), encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return []
     out = []
-    for l in lines:
+    for n, l in enumerate(lines):
         p = l.split("\t")
         if len(p) < 11 or not p[1].startswith("run="):
             continue
-        out.append({"time": p[0], "run": p[1][4:], "kind": p[2], "node": p[3], "user": p[4],
-                    "vmid": int(p[5]) if p[5].isdigit() else 0, "name": p[6], "gkind": p[7],
-                    "key": p[8], "old": p[9], "new": p[10], "note": p[11] if len(p) > 11 else ""})
+        out.append({"n": n, "time": p[0], "run": p[1][4:], "kind": p[2], "node": p[3],
+                    "user": p[4], "vmid": int(p[5]) if p[5].isdigit() else 0, "name": p[6],
+                    "gkind": p[7], "key": p[8], "old": p[9], "new": p[10],
+                    "ref": p[11] if len(p) > 11 else ""})
     return out
+
+
+def change_history():
+    """(all entries, --fix changes in log order with 'state' and 'by'). state: active /
+    undone; by: the run of the last undo/redo event for it."""
+    entries = read_changes()
+    fixes = {}
+    for e in entries:
+        if e["kind"] == "fix" and not e["key"].startswith("("):
+            e["state"], e["by"] = "active", None
+            fixes[(e["run"], e["vmid"], e["key"])] = e
+    for e in entries:
+        if e["kind"] in ("undo", "redo") and e["ref"]:
+            t = fixes.get((e["ref"], e["vmid"], e["key"]))
+            if t is not None:
+                t["state"] = "undone" if e["kind"] == "undo" else "active"
+                t["by"] = e["run"]
+    return entries, list(fixes.values())
 
 
 def _entry_matches(e, target):
@@ -4443,7 +4471,8 @@ def _entry_matches(e, target):
 
 
 def run_log(targets):
-    entries = read_changes()
+    entries, fixes = change_history()
+    state = dict(((f["run"], f["vmid"], f["key"]), f["state"]) for f in fixes)
     if targets:
         entries = [e for e in entries if any(_entry_matches(e, t) for t in targets)]
     if not entries:
@@ -4457,99 +4486,248 @@ def run_log(targets):
         runs[-1][1].append(e)
     for run, es in runs:
         e0 = es[0]
+        refs = sorted(set(e["ref"] for e in es if e["ref"]))
         print(paint("Run %s" % run, "bold") + "  %s  %s on %s  (%s%s)" % (
             e0["time"], e0["user"], e0["node"], e0["kind"],
-            ", " + e0["note"] if e0["note"] else ""))
+            " of " + ", ".join(refs) if refs else ""))
         for e in es:
+            name = trunc(e["name"].split(".")[0], 16)
             if e["key"].startswith("("):
-                print("   %-5d %-16s %s %s" % (e["vmid"], trunc(e["name"].split(".")[0], 16),
-                                               e["key"], e["new"]))
-            else:
-                print("   %-5d %-16s %-10s %s → %s" % (
-                    e["vmid"], trunc(e["name"].split(".")[0], 16), e["key"], e["old"], e["new"]))
+                print("   %-5d %-16s %s %s" % (e["vmid"], name, e["key"], e["new"]))
+                continue
+            st = state.get((e["run"], e["vmid"], e["key"]))
+            print("   %-5d %-16s %-10s %s → %s%s" % (
+                e["vmid"], name, e["key"], e["old"], e["new"],
+                paint("   [undone]", NA) if st == "undone" else ""))
     return 0
 
 
 def list_runs():
-    entries = read_changes()
+    entries, fixes = change_history()
     if not entries:
         print("No changes logged yet (%s)." % changes_log_path())
         return 0
-    runs = {}
+    runs, order = {}, []
     for e in entries:
-        r = runs.setdefault(e["run"], {"e": e, "guests": set(), "n": 0})
+        if e["run"] not in runs:
+            runs[e["run"]] = {"e": e, "guests": set(), "n": 0, "refs": set()}
+            order.append(e["run"])
+        r = runs[e["run"]]
         r["guests"].add(e["vmid"])
-        r["n"] += 0 if e["key"].startswith("(") else 1
-    print(paint("Last runs", "bold") + "  (qmlint undo <run> | <guest> [<key>]; qmlint log for "
-                                       "details)")
-    for run in sorted(runs, reverse=True)[:15]:
+        if not e["key"].startswith("("):
+            r["n"] += 1
+        if e["ref"]:
+            r["refs"].add(e["ref"])
+    st = {}
+    for f in fixes:
+        st.setdefault(f["run"], []).append(f["state"])
+    print(paint("Last runs", "bold") + paint("   qmlint undo|redo last | <run> | <guest> [<key>]"
+                                             "   ·   qmlint log for the details", NA))
+    for run in list(reversed(order))[:15]:
         r = runs[run]
         e = r["e"]
-        print("  %s  %s  %-14s %-5s %3d guest(s), %3d change(s)%s" % (
+        if e["kind"] == "fix":
+            s = st.get(run, [])
+            und = s.count("undone")
+            info = ("all undone" if s and und == len(s) else
+                    "%d undone, %d active" % (und, len(s) - und) if und else "active")
+        else:
+            info = "%s of %s" % (e["kind"], ", ".join(sorted(r["refs"])))
+        print("  %-17s %s  %-14s %-5s %3d guest(s), %3d change(s)   %s" % (
             run, e["time"][:16], trunc(e["user"], 14), e["kind"], len(r["guests"]), r["n"],
-            "  (" + e["note"] + ")" if e["note"] else ""))
+            paint(info, NA)))
     return 0
 
 
-def undo_selection(targets):
-    """Which logged changes to revert: [(entry)] (newest value per guest+key), plus the
-    guest ids to collect. targets: [run] | [guest] | [guest, key]."""
-    entries = [e for e in read_changes() if not e["key"].startswith("(")]
-    if RUN_RE.match(targets[0]):
-        sel = [e for e in entries if e["run"] == targets[0]]
-        if not sel:
-            sys.exit("Run %s not found in the change log." % targets[0])
-        return sel, "run %s" % targets[0]
-    mine = [e for e in entries if _entry_matches(e, targets[0])]
-    if len(targets) > 1:
-        mine = [e for e in mine if e["key"] == targets[1]]
-    if not mine:
-        sys.exit("No logged change for %s." % " ".join(targets))
-    if len(targets) > 1:
-        return [mine[-1]], "last change of %s on %s" % (targets[1], mine[-1]["name"])
-    last = mine[-1]["run"]
-    return [e for e in mine if e["run"] == last], "run %s for %s" % (last, mine[-1]["name"])
+# --- planning: which changes, can they be reverted? ---------------------------------
+
+class _Guests(object):
+    """Current configs straight from /etc/pve (no collection), cached per VMID."""
+
+    def __init__(self):
+        self._cache, self._ids = {}, None
+
+    def get(self, vmid):
+        if vmid in self._cache:
+            return self._cache[vmid]
+        if self._ids is None:
+            try:
+                self._ids = json.loads(_pve_text(".vmlist")).get("ids", {})
+            except (OSError, ValueError, AttributeError):
+                self._ids = {}
+                try:
+                    for r in pvesh("get", "/cluster/resources", {"type": "vm"}) or []:
+                        self._ids[str(r["vmid"])] = {"node": r.get("node"),
+                                                     "type": r.get("type")}
+                except PveshError:
+                    pass
+        info = self._ids.get(str(vmid))
+        g = None
+        if info and info.get("type") in ("qemu", "lxc"):
+            g = (VM if info["type"] == "qemu" else CT)({"vmid": vmid, "node": info["node"]})
+            load_conf(g, {"jobs": []})
+            name = g.cur.get("name" if g.kind == "qemu" else "hostname")
+            if name:
+                g.name = name
+            if g.error:
+                g = None
+        self._cache[vmid] = g
+        return g
 
 
-def run_undo(sel, what, guests, args):
-    by_id = dict((g.vmid, g) for g in guests)
+def volume_exists(node, volid):
+    """For volumes an undo would put back (an ejected ISO). Unknown counts as existing."""
+    try:
+        pvesh("get", "/nodes/%s/storage/%s/content/%s" % (node, volid.split(":", 1)[0], volid))
+        return True
+    except PveshError as e:
+        return not re.search(r"does not exist|no such|not found", str(e), re.I)
+
+
+def check_change(e, g, direction):
+    """('ok', value to set or None = remove) | ('skip' | 'fail', reason)."""
+    expect, target = (e["new"], e["old"]) if direction == "undo" else (e["old"], e["new"])
+    if g is None:
+        return "fail", "guest %d no longer exists" % e["vmid"]
+    if g.kind != e["gkind"] or g.name != e["name"]:
+        return "fail", "VMID %d is now %s %s - renamed or replaced" % (g.vmid, g.kind, g.name)
+    now = _fmt_val(g.nxt.get(e["key"]))
+    if now != expect:
+        return "skip", "changed since (now %s, expected %s)" % (now, expect)
+    if target != UNSET and "media=cdrom" in target:
+        vol = target.split(",", 1)[0]
+        if ":" in vol and not volume_exists(g.node, vol):
+            return "fail", "%s no longer exists - cannot be restored" % vol
+    return "ok", None if target == UNSET else target
+
+
+def plan_revert(direction, targets):
+    """Pick the changes for 'undo' / 'redo' and check them.
+    Returns (title, [(entry, guest, status, value_or_reason)], notes)."""
+    entries, fixes = change_history()
+    want = "active" if direction == "undo" else "undone"
+    cands = [f for f in fixes if f["state"] == want]
+    guests = _Guests()
+    notes = []
+    target = targets[0] if targets else "last"
+
+    def check(es):
+        return [(e, guests.get(e["vmid"])) + check_change(e, guests.get(e["vmid"]), direction)
+                for e in es]
+
+    if RUN_RE.match(target):
+        es = [f for f in cands if f["run"] == target or
+              (direction == "redo" and f["by"] == target)]
+        if not es:
+            known = any(e["run"] == target for e in entries)
+            sys.exit("Run %s %s." % (target, "has nothing to %s" % direction if known
+                                     else "not found in the change log"))
+        return "run %s" % target, check(es), notes
+
+    if target != "last":
+        cands = [f for f in cands if _entry_matches(f, target)]
+        if len(targets) > 1:
+            cands = [f for f in cands if f["key"] == targets[1]]
+    if not cands:
+        sys.exit("Nothing to %s%s." % (direction, "" if target == "last" else
+                                       " for " + " ".join(targets)))
+    if len(targets) > 1:                         # one key of one guest: the newest one
+        e = max(cands, key=lambda f: (f["n"] if direction == "undo" else
+                                      _run_pos(entries, f["by"])))
+        return "%s of %s on %s" % ("last change" if direction == "undo" else "last undo",
+                                   e["key"], e["name"]), check([e]), notes
+    # whole groups, newest first: for undo a --fix run, for redo the undo run that undid
+    # them. Groups where nothing can be reverted are skipped (with a note), so 'last'
+    # never gets stuck on a run that is blocked by later manual changes.
+    gk = (lambda f: f["run"]) if direction == "undo" else (lambda f: f["by"])
+    groups = []
+    for f in cands:
+        if gk(f) not in groups:
+            groups.append(gk(f))
+    groups.sort(key=lambda r: _run_pos(entries, r), reverse=True)
+    for run in groups:
+        res = check([f for f in cands if gk(f) == run])
+        if any(r[2] == "ok" for r in res):
+            what = ("run %s" % run if direction == "undo" else
+                    "what run %s undid" % run)
+            if target != "last":
+                what += " for %s" % res[0][0]["name"]
+            return what, res, notes
+        notes.append("%s %s: nothing can be %s (%s) - skipped, looking further back" % (
+            "run" if direction == "undo" else "undo run", run,
+            "reverted" if direction == "undo" else "re-applied",
+            "; ".join(sorted(set(r[3] for r in res)))))
+    return None, [], notes
+
+
+def _run_pos(entries, run):
+    pos = [e["n"] for e in entries if e["run"] == run]
+    return max(pos) if pos else -1
+
+
+def guest_status(g):
+    st = None
+    if g.node == local_node():
+        st = local_vm_status(g.vmid) if g.kind == "qemu" else local_ct_status(g.vmid)
+    if st is None:
+        try:
+            st = (pvesh("get", api_base(g) + "/status/current") or {}).get("status")
+        except PveshError:
+            st = None
+    return st or "unknown"
+
+
+def run_revert(direction, targets, args):
+    title, res, notes = plan_revert(direction, targets)
     print()
-    print(paint("═══ Undo plan: %s ═══" % what, "hdr"))
-    work, nchg, restart = [], 0, []
-    for vmid in sorted(set(e["vmid"] for e in sel), key=lambda i: [e["vmid"] for e in sel]
-                       .index(i)):
-        g = by_id.get(vmid)
-        es = [e for e in sel if e["vmid"] == vmid]
-        if g is None:
-            print(paint("%d %s: guest not found - skipped" % (vmid, es[0]["name"]), OPT))
-            continue
-        print(paint("%d %s" % (g.vmid, g.name), "bold") + "  [%s, %s]" % (g.node, g.status))
-        sets, dels = {}, set()
-        for e in es:
-            now = g.nxt.get(e["key"])
-            if _fmt_val(now) != e["new"]:
-                print("   " + paint("! %s: changed since (now %s, qmlint set %s) - skipped" % (
-                    e["key"], _fmt_val(now), e["new"]), OPT))
-                continue
-            print("   - %-10s %s → %s" % (e["key"], e["new"], e["old"]))
-            if e["old"] == UNSET:
-                dels.add(e["key"])
-            else:
-                sets[e["key"]] = e["old"]
-        if sets or dels:
-            work.append((g, sets, dels))
-            nchg += len(sets) + len(dels)
-            if args.now and g.status == "running":
-                restart.append(g)
-    if not work:
-        print("Nothing to undo.")
+    for n in notes:
+        print(paint("  " + n, NA))
+    if not res:
+        print("Nothing to %s." % direction)
         return 1
+    print(paint("═══ %s plan: %s ═══" % (direction.capitalize(), title), "hdr"))
+    work, nok, nskip, nfail, shown = [], 0, 0, 0, []
+    ha = read_ha()["resources"]
+    for e, g, status, val in res:
+        if not shown or shown[-1] != e["vmid"]:
+            shown.append(e["vmid"])
+            print(paint("%d %s" % (e["vmid"], g.name if g else e["name"]), "bold") +
+                  ("  [%s]" % g.node if g else ""))
+        frm, to = (e["new"], e["old"]) if direction == "undo" else (e["old"], e["new"])
+        if status == "ok":
+            nok += 1
+            print("   - %-10s %s → %s" % (e["key"], frm, to))
+            if not work or work[-1][0] is not g:
+                work.append((g, []))
+            work[-1][1].append((e["key"], g.nxt.get(e["key"]), val, e["run"]))
+        elif status == "skip":
+            nskip += 1
+            print("   " + paint("! %-10s %s - skipped" % (e["key"], val), OPT))
+        else:
+            nfail += 1
+            print("   " + paint("✗ %-10s %s" % (e["key"], val), BAD))
     print()
-    print("Summary: %d guest(s) with %d change(s) to revert" % (len(work), nchg))
-    if not confirm("Type 'yes' to undo these changes (anything else aborts): "):
+    print("Summary: %d change(s) to %s%s%s" % (
+        nok, "revert" if direction == "undo" else "re-apply",
+        " · %d skipped" % nskip if nskip else "", " · %d cannot be restored" % nfail
+        if nfail else ""))
+    if nfail or nskip:
+        print(paint("  The original configs are in %s/<run>/ (manual recovery)" % backup_dir(),
+                    NA))
+    if not work:
+        print("Nothing to %s." % direction)
+        return 1
+    if not confirm("Type 'yes' to %s these changes (anything else aborts): " % direction):
         print("Aborted, nothing changed.")
         return 1
-    rec = ChangeLog("undo", "undo of " + what)
+    rec = ChangeLog(direction)
+    restart = []
+    for g, _ in work:
+        g.ha = ha.get(g.vmid)
+        if args.now:
+            g.status = guest_status(g)
+            if g.status == "running":
+                restart.append(g)
     changed_ids = apply_changes(work, rec)
     finish_changes(args, rec, restart, changed_ids)
     return 0
@@ -5452,6 +5630,231 @@ def offer_update(upd, args, explicit=False):
 # Main
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Command line: one parser per sub-command, options grouped by purpose
+# --------------------------------------------------------------------------
+
+COMMANDS = [
+    ("show", "one or more guests in detail: facts, every check, how to fix each finding"),
+    ("explain", "what a check means, why it matters, how to fix it"),
+    ("accept", "accept findings on purpose (exception: shown as °, not counted)"),
+    ("unaccept", "remove an exception"),
+    ("accepted", "list all exceptions with their status"),
+    ("log", "every change qmlint made (who, when, old → new)"),
+    ("undo", "revert qmlint changes: the last run, a run, a guest, one key"),
+    ("redo", "re-apply what undo reverted"),
+]
+GUESTS_HELP = ("VMID, name, short hostname (dc1 -> dc1.example.com) or unique name prefix; "
+               "VMs and containers")
+ARG_DEFAULTS = {
+    "targets": [], "fix": None, "now": False, "interactive": False, "only": None,
+    "skip": None, "shutdown_timeout": 300, "ssd_storage": None, "hdd_storage": None,
+    "verbose": False, "no_agent": False, "refresh": False, "vm": False, "ct": False,
+    "reason": None, "until": None, "no_ssh": False, "fqdn": False, "wide": False,
+    "color": "auto", "name_width": 24, "workers": 8, "config": CONFIG_PATH,
+    "print_config": False, "init": False, "update": False, "yes": False,
+    "no_update_check": False,
+}
+
+
+def _grp_selection(ap):
+    g = ap.add_argument_group("Selection")
+    g.add_argument("--vm", action="store_true", help="only VMs")
+    g.add_argument("--ct", action="store_true", help="only containers")
+
+
+def _grp_output(ap):
+    g = ap.add_argument_group("Output")
+    g.add_argument("-v", "--verbose", action="store_true",
+                   help="details and every finding per guest")
+    g.add_argument("--wide", action="store_true",
+                   help="nothing shortened: FQDN, full boot order, all columns")
+    g.add_argument("--fqdn", action="store_true", help="full guest names")
+    g.add_argument("--name-width", type=int, default=24, metavar="N",
+                   help="width of the name column (default 24)")
+
+
+def _grp_fix(ap):
+    g = ap.add_argument_group(
+        "Fixing", "--fix shows a plan and applies it only after 'yes' (or category names).\n"
+                  "-i, --only, --skip and --now work together with --fix.")
+    g.add_argument("--fix", nargs="*", metavar="GUEST",
+                   help="plan and apply the safe fixes (all guests, or the given ones)")
+    g.add_argument("-i", "--interactive", action="store_true",
+                   help="y/N per change (needed first, then optional); a = accept")
+    g.add_argument("--only", nargs="?", const="?", metavar="CATS",
+                   help="only these fix categories (comma list); no value: menu")
+    g.add_argument("--skip", metavar="CATS", help="leave these fix categories out")
+    _now(g, "running guests")
+
+
+def _now(g, what):
+    g.add_argument("--now", action="store_true",
+                   help="also shut down + start %s so pending changes apply (asks again)"
+                        % what)
+    g.add_argument("--shutdown-timeout", type=int, default=300, metavar="SEC",
+                   help="clean shutdown timeout for --now, never forced (default 300)")
+
+
+def _grp_collect(ap):
+    g = ap.add_argument_group("Collection")
+    g.add_argument("--no-agent", action="store_true", help="skip guest agent queries (faster)")
+    g.add_argument("--no-ssh", action="store_true",
+                   help="read other nodes via the API instead of SSH (slower)")
+    g.add_argument("--refresh", action="store_true",
+                   help="re-detect storage media and node CPUs (otherwise cached 24 h)")
+    g.add_argument("--ssd-storage", metavar="IDS", help="treat these storages as SSD")
+    g.add_argument("--hdd-storage", metavar="IDS", help="treat these storages as HDD")
+    g.add_argument("--workers", type=int, default=8, metavar="N",
+                   help="parallel workers (default 8)")
+
+
+def _grp_common(ap, setup=False):
+    g = ap.add_argument_group("Setup and updates" if setup else "General")
+    if setup:
+        g.add_argument("--init", action="store_true",
+                       help="interactive setup: declare SSD/HDD storages, writes the config")
+        g.add_argument("--print-config", action="store_true",
+                       help="print a commented config template")
+        g.add_argument("--update", action="store_true",
+                       help="check for a new signed release and offer to install it")
+        g.add_argument("--yes", action="store_true", help="with --update: install without asking")
+    g.add_argument("--config", default=CONFIG_PATH, metavar="FILE",
+                   help="config file (default %s)" % CONFIG_PATH)
+    g.add_argument("--color", choices=["auto", "always", "never"], default="auto")
+    g.add_argument("--no-update-check", action="store_true", help="skip the update check")
+    g.add_argument("-V", "--version", action="version", version="qmlint " + __version__)
+    g.add_argument("-h", "--help", action="help", help="show this help")
+
+
+def _wrap_par(text):
+    """Wrap each paragraph to the terminal (help descriptions are otherwise kept raw)."""
+    import textwrap
+    width = max(60, min(shutil.get_terminal_size((100, 20)).columns, 100) - 2)
+    return "\n".join(l if l.startswith("  ") else "\n".join(textwrap.wrap(l, width)) or l
+                     for l in text.split("\n"))
+
+
+def build_parser(command):
+    F = argparse.RawDescriptionHelpFormatter
+
+    def mk(**kw):
+        if "description" in kw:
+            kw["description"] = _wrap_par(kw["description"])
+        return argparse.ArgumentParser(formatter_class=F, add_help=False, **kw)
+    if command is None:
+        ap = mk(prog="qmlint",
+                usage="qmlint [guest ...] [options]\n       qmlint <command> ...    "
+                      "(qmlint <command> --help)",
+                description="Lint and fix Proxmox VE guests (VMs and containers) against "
+                            "best practices.\n\nCommands:\n" + "\n".join(
+                                "  %-9s %s" % c for c in COMMANDS),
+                epilog="Examples:\n"
+                       "  qmlint                     report for all guests\n"
+                       "  qmlint dc1 105 -v          two guests with details\n"
+                       "  qmlint --ct                only containers\n"
+                       "  qmlint --fix -i            fix interactively, y/N per change\n"
+                       "  qmlint --fix web01 --only discard,tag --now\n"
+                       "\nFix categories: " + ", ".join(FIX_CATEGORIES))
+        ap.add_argument_group("Guests").add_argument("targets", nargs="*", metavar="guest",
+                                                     help=GUESTS_HELP)
+        _grp_selection(ap)
+        _grp_output(ap)
+        _grp_fix(ap)
+        _grp_collect(ap)
+        _grp_common(ap, setup=True)
+        return ap
+    if command == "show":
+        ap = mk(prog="qmlint show", usage="qmlint show <guest> [guest ...] [options]",
+                description="One or more guests in detail: facts, every check with its "
+                            "status, and how to fix each finding.",
+                epilog="Example:\n  qmlint show dc1 snlas910")
+        ap.add_argument_group("Guests").add_argument("targets", nargs="*", metavar="guest",
+                                                     help=GUESTS_HELP)
+        _grp_selection(ap)
+        _grp_collect(ap)
+    elif command == "explain":
+        ap = mk(prog="qmlint explain", usage="qmlint explain [check ...]",
+                description="Without a check: the list of all checks. With checks: what "
+                            "they mean, why they matter, how to fix them.",
+                epilog="Example:\n  qmlint explain discard mpbackup")
+        ap.add_argument_group("Checks").add_argument(
+            "targets", nargs="*", metavar="check", help="e.g. discard, mpbackup, raw")
+    elif command in ("accept", "unaccept"):
+        what = ("Accept findings on purpose. Accepted findings are shown with °, are not "
+                "counted and --fix leaves them alone. Without a check: pick from the open "
+                "findings. With a check: every current finding of it (one line each)."
+                if command == "accept" else
+                "Remove exceptions of a guest (all, of one check, or matching the words).")
+        ap = mk(prog="qmlint " + command,
+                usage="qmlint %s <guest> [<check> [<finding words>]] [options]" % command,
+                description=what + "\nStored cluster-wide in /etc/pve/qmlint/accepted (one "
+                                   "line per exception, editable by hand).",
+                epilog=("Examples:\n  qmlint accept snlas910\n"
+                        "  qmlint accept snlas910 raw --reason \"Docker AppArmor workaround\"\n"
+                        "  qmlint accept db01 cpu --until 2027-06-30"
+                        if command == "accept" else
+                        "Examples:\n  qmlint unaccept snlas910 raw\n"
+                        "  qmlint unaccept snlas910 raw apparmor"))
+        ap.add_argument_group("Arguments").add_argument(
+            "targets", nargs="*", metavar="arg",
+            help="<guest> (%s), then optional <check> and <finding words>" % GUESTS_HELP)
+        if command == "accept":
+            g = ap.add_argument_group("Exception")
+            g.add_argument("--reason", help="why (optional; asked for if missing)")
+            g.add_argument("--until", metavar="YYYY-MM-DD",
+                           help="expires at this date; then the finding counts again")
+        _grp_collect(ap)
+    elif command == "accepted":
+        ap = mk(prog="qmlint accepted", usage="qmlint accepted [options]",
+                description="All exceptions with their status: active, expired, no longer "
+                            "needed, guest not found.")
+        _grp_selection(ap)
+        _grp_collect(ap)
+    elif command == "log":
+        ap = mk(prog="qmlint log", usage="qmlint log [guest ...] [options]",
+                description="Every change qmlint made (--fix, undo, redo), grouped by run: "
+                            "time, user, node, guest, key, old → new. Changes that were "
+                            "undone are marked.",
+                epilog="Example:\n  qmlint log snlas910")
+        ap.add_argument_group("Guests").add_argument("targets", nargs="*", metavar="guest",
+                                                     help=GUESTS_HELP)
+    else:                                                       # undo / redo
+        undo = command == "undo"
+        ap = mk(prog="qmlint " + command,
+                usage="qmlint %s [last | <run> | <guest> [<key>]] [options]" % command,
+                description=(
+                    "Revert changes qmlint made. 'last' takes the newest run that still has "
+                    "active changes; run it again to go further back. Changes someone "
+                    "changed since, ISOs that no longer exist and replaced guests are "
+                    "skipped and shown." if undo else
+                    "Re-apply what undo reverted. 'last' takes the most recent undo; run it "
+                    "again to go further forward.") +
+                "\nShows a plan first and asks for 'yes'. Without arguments: the last runs.",
+                epilog="Examples:\n  qmlint %s                     list the last runs\n"
+                       "  qmlint %s last\n  qmlint %s 20261221-140618\n"
+                       "  qmlint %s snlas910            %s\n"
+                       "  qmlint %s snlas910 onboot     only this key" % (
+                           command, command, command, command,
+                           "newest run on this guest" if undo else "newest undo on this guest",
+                           command))
+        ap.add_argument_group("Arguments").add_argument(
+            "targets", nargs="*", metavar="arg",
+            help="last | <run> (from 'qmlint %s') | <guest> [<key>]" % command)
+        _now(ap.add_argument_group("Restart"), "running guests")
+    _grp_common(ap)
+    return ap
+
+
+def parse_args(command):
+    ap = build_parser(command)
+    args = ap.parse_args()
+    for k, v in ARG_DEFAULTS.items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
+    return ap, args
+
+
 def main():
     global USE_COLOR, WIDE
     if len(sys.argv) == 3 and sys.argv[1] == "--_collect":     # remote side of ssh_collect
@@ -5465,74 +5868,14 @@ def main():
         if a.startswith("-"):
             i += 2 if a in value_opts else 1
             continue
-        if a in ("show", "explain", "accept", "unaccept", "accepted", "log", "undo"):
+        if a in ("show", "explain", "accept", "unaccept", "accepted", "log", "undo", "redo"):
             command = sys.argv.pop(i)
         break
+    ap, args = parse_args(command)
     if command == "explain":
-        rest, mode = sys.argv[1:], "auto"
-        if "--color" in rest and rest.index("--color") + 1 < len(rest):
-            i = rest.index("--color")
-            mode = rest[i + 1]
-            del rest[i:i + 2]
-        USE_COLOR = mode == "always" or (mode == "auto" and sys.stdout.isatty()
-                                         and os.environ.get("NO_COLOR") is None)
-        sys.exit(explain([a for a in rest if not a.startswith("-")]))
-    ap = argparse.ArgumentParser(
-        prog="qmlint" if not command else "qmlint " + command,
-        description="Lint and fix Proxmox VE VMs against best practices.",
-        epilog="Targets: VMID, full name, short hostname (dc1 -> dc1.domain.com) or "
-               "unique name prefix. Fix categories for --skip: " + ",".join(FIX_CATEGORIES) +
-               ". More: 'qmlint show <guest>' (one guest in detail), 'qmlint explain [check]', "
-               "'qmlint accept <guest> [check [finding]]' (exception), 'qmlint unaccept ...', "
-               "'qmlint accepted' (list), 'qmlint log [guest]' (changes made by qmlint), "
-               "'qmlint undo [run | guest [key]]'.")
-    ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
-    ap.add_argument("--fix", nargs="*", metavar="VM",
-                    help="plan and apply safe fixes (all VMs and CTs, or the given ones)")
-    ap.add_argument("--now", action="store_true",
-                    help="with --fix: shut down + start running VMs so changes take effect")
-    ap.add_argument("-i", "--interactive", action="store_true",
-                    help="with --fix: ask y/N for every single change (needed first, "
-                         "then optional)")
-    ap.add_argument("--only", nargs="?", const="?", metavar="CATS",
-                    help="with --fix: only these fix categories (comma list); without a "
-                         "value: pick from a menu with affected VM counts")
-    ap.add_argument("--skip", metavar="CATS", help="comma list of fix categories to leave out")
-    ap.add_argument("--shutdown-timeout", type=int, default=300, metavar="SEC")
-    ap.add_argument("--ssd-storage", metavar="IDS", help="treat these storages as SSD-backed")
-    ap.add_argument("--hdd-storage", metavar="IDS", help="treat these storages as HDD-backed")
-    ap.add_argument("-v", "--verbose", action="store_true", help="details + findings per VM")
-    ap.add_argument("--no-agent", action="store_true", help="skip guest agent queries (faster)")
-    ap.add_argument("--refresh", action="store_true",
-                    help="re-detect storage media and node CPUs instead of using the 24 h cache")
-    ap.add_argument("--vm", action="store_true", help="only VMs (no containers)")
-    ap.add_argument("--ct", action="store_true", help="only containers (no VMs)")
-    ap.add_argument("--reason", help="with accept: why the finding is accepted (optional)")
-    ap.add_argument("--until", metavar="YYYY-MM-DD",
-                    help="with accept: the exception expires at this date")
-    ap.add_argument("--no-ssh", action="store_true",
-                    help="collect data of other nodes via the API instead of SSH (slower)")
-    ap.add_argument("--fqdn", action="store_true", help="show full VM names")
-    ap.add_argument("--wide", action="store_true",
-                    help="show everything unshortened: FQDN, full boot order, all disk "
-                         "names, no columns hidden to fit the terminal")
-    ap.add_argument("--color", choices=["auto", "always", "never"], default="auto")
-    ap.add_argument("--name-width", type=int, default=24, metavar="N")
-    ap.add_argument("--workers", type=int, default=8, help="parallel pvesh calls (default 8)")
-    ap.add_argument("--config", default=CONFIG_PATH, metavar="FILE",
-                    help="config file (default %s)" % CONFIG_PATH)
-    ap.add_argument("--print-config", action="store_true",
-                    help="print a commented config template and exit")
-    ap.add_argument("--init", action="store_true",
-                    help="interactive setup: declare storage media (SSD/HDD), writes the config")
-    ap.add_argument("--update", action="store_true",
-                    help="check for a new signed release and offer to install it")
-    ap.add_argument("--yes", action="store_true",
-                    help="with --update: install without asking (for scripted rollouts)")
-    ap.add_argument("--no-update-check", action="store_true",
-                    help="skip the background update check")
-    ap.add_argument("-V", "--version", action="version", version="qmlint " + __version__)
-    args = ap.parse_args()
+        USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
+                                               and os.environ.get("NO_COLOR") is None)
+        sys.exit(explain(args.targets))
 
     if args.print_config:
         sys.stdout.write(CONFIG_TEMPLATE)
@@ -5546,7 +5889,7 @@ def main():
     USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
                                            and os.environ.get("NO_COLOR") is None)
     WIDE = args.wide
-    if args.now and args.fix is None and command != "undo":
+    if args.now and args.fix is None and command not in ("undo", "redo"):
         ap.error("--now requires --fix or undo")
     if args.only and args.fix is None:
         ap.error("--only requires --fix")
@@ -5574,16 +5917,15 @@ def main():
     if UPDATE_CFG["enabled"] and not args.no_update_check and not just_updated:
         upd = Updater(UPDATE_CFG["proxy"]).start()
     targets = list(args.targets) + list(args.fix or [])
-    extra, undo_sel = [], None
+    extra = []
     if command == "log":
         sys.exit(run_log(args.targets))
-    if command == "undo":
+    if command in ("undo", "redo"):
         if args.fix is not None:
-            sys.exit("'qmlint undo' cannot be combined with --fix")
+            sys.exit("'qmlint %s' cannot be combined with --fix" % command)
         if not args.targets:
             sys.exit(list_runs())
-        undo_sel = undo_selection(args.targets)
-        targets = []
+        sys.exit(run_revert(command, args.targets, args))
     if command in ("accept", "unaccept"):
         if not args.targets:
             sys.exit("Usage: qmlint %s <guest> [<check> [<finding>]]" % command)
@@ -5611,9 +5953,7 @@ def main():
 
     def collect():
         try:
-            result["data"] = gather(
-                args, progress=progress, select=select,
-                only_ids=set(e["vmid"] for e in undo_sel[0]) if undo_sel else None)
+            result["data"] = gather(args, progress=progress, select=select)
         except BaseException as e:
             result["error"] = e
     collector = threading.Thread(target=collect, daemon=True)
@@ -5676,8 +6016,6 @@ def main():
             assess_ct(g, storages)
         else:
             assess(g, storages)
-    if command == "undo":
-        sys.exit(run_undo(undo_sel[0], undo_sel[1], shown, args))
     if command == "accept":
         sys.exit(run_accept(shown[0], extra, args))
     if command == "unaccept":
