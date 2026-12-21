@@ -60,12 +60,25 @@ class TestPveFiles(unittest.TestCase):
 
 
 class TestApiCalls(unittest.TestCase):
-    def test_multi_node_only_resources_from_api(self):
+    def test_multi_node_over_ssh(self):
+        """Other nodes over SSH: no API call at all (without /proc only the guest list)."""
         with Cluster() as c:
             p = run(c)
             self.assertEqual(p.returncode, 0, p.stderr)
             reads = api_reads(c)
-            self.assertEqual(reads.count("get /cluster/resources"), 1)
+            self.assertEqual(reads, [] if LINUX else ["get /cluster/resources"])
+            self.assertEqual(len(c.ssh_calls()), 1)                         # one per node
+            self.assertRegex(p.stderr, r"pve2 [\d.]+s ssh, no API call" if LINUX else r"pve2 [\d.]+s ssh")
+
+    def test_multi_node_api_fallback(self):
+        with Cluster() as c:
+            for env in ({"QMLINT_TEST_SSH_FAIL": "pve2"}, None):
+                p = run(c, "--no-ssh") if env is None else run(c, env=env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+            reads = api_reads(c)
+            self.assertEqual(reads.count("get /cluster/resources"), 2)
+            self.assertIn("get /nodes/pve2/qemu/201/agent/get-osinfo", reads)
+            self.assertFalse([r for r in reads if "/nodes/pve1/" in r], reads)   # local: no API
             self.assertNotIn("get /storage", reads)
             self.assertNotIn("get /cluster/backup", reads)
             self.assertFalse([r for r in reads if "/nodes/pve1/" in r], reads)   # local: no API
@@ -77,7 +90,7 @@ class TestApiCalls(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(api_reads(c), [])
             self.assertIn("no API call", p.stderr)
-            self.assertIn("Collected 7 VMs on 1 node in", p.stderr)
+            self.assertIn("Collected 7 VMs, 8 CTs on 1 node in", p.stderr)
             self.assertIn("stopped", row(p.stdout, 108))           # stale pid file
             self.assertIn("Server 2019", row(p.stdout, 102))       # running, agent asked
             self.assertIsNone(row(p.stdout, 900))                  # template from config

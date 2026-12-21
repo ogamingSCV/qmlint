@@ -107,7 +107,8 @@ _qmlint() {
   local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ "${COMP_WORDS[1]}" == "explain" && $COMP_CWORD -ge 2 ]]; then
     COMPREPLY=( $(compgen -W "agent eol qemu ostype tag machine cpu fw scsihw bus unused cache
-      discard iothread ssd balloon ksm cd nic boot onboot backup ha" -- "$cur") )
+      discard iothread ssd balloon ksm cd nic boot onboot backup ha lock priv nesting docker
+      mpbackup bind raw" -- "$cur") )
     return
   fi
   case "$prev" in
@@ -120,12 +121,13 @@ _qmlint() {
   if [[ "$cur" == -* ]]; then
     COMPREPLY=( $(compgen -W "--fix --only --skip --now -i --interactive -v --verbose --wide --fqdn
       --no-agent --color --config --update --yes --version --print-config --no-update-check
+      --vm --ct --no-ssh --refresh
       --ssd-storage --hdd-storage --shutdown-timeout --name-width --workers --help" -- "$cur") )
     return
   fi
   local names
-  names=$(grep -h '^name:' /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null \
-          | sed 's/^name: *//; s/\..*//' | sort -u)
+  names=$(grep -h -e '^name:' -e '^hostname:' /etc/pve/nodes/*/qemu-server/*.conf \
+          /etc/pve/nodes/*/lxc/*.conf 2>/dev/null | sed 's/^[a-z]*: *//; s/\..*//' | sort -u)
   [[ $COMP_CWORD -eq 1 ]] && names="show explain $names"
   COMPREPLY=( $(compgen -W "$names" -- "$cur") )
 }

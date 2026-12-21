@@ -11,6 +11,7 @@ pve2 is a remote node (agent and status via the fake pvesh).
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -186,6 +187,161 @@ scsi0: local-zfs:base-900-disk-0,size=8G
 """),
 }
 
+# --------------------------------------------------------------------------
+# Containers: node, status, config. Edge cases for every CT check.
+# --------------------------------------------------------------------------
+CTS = {
+    # compliant
+    300: ("pve1", "running", """\
+arch: amd64
+cores: 1
+features: nesting=1
+hostname: dns01
+memory: 512
+net0: name=eth0,bridge=vmbr0,ip=dhcp,type=veth
+onboot: 1
+ostype: debian
+rootfs: local-zfs:subvol-300-disk-0,size=8G
+startup: order=1
+tags: debian12
+unprivileged: 1
+"""),
+    # Docker without keyctl, volume mount point not in backup
+    301: ("pve1", "running", """\
+features: nesting=1
+hostname: docker1
+mp0: local-zfs:subvol-301-disk-1,mp=/var/lib/docker,size=50G
+onboot: 1
+ostype: ubuntu
+rootfs: local-zfs:subvol-301-disk-0,size=16G
+tags: ubuntu24
+unprivileged: 1
+"""),
+    # remote (SSH): bind mount without shared=1 in a cluster, device lines, UID map
+    302: ("pve2", "running", """\
+features: nesting=1
+hostname: jellyfin
+mp0: ceph:vm-302-disk-1,mp=/config,backup=1,size=10G
+mp1: /mnt/media,mp=/media
+onboot: 1
+ostype: debian
+rootfs: ceph:vm-302-disk-0,size=8G
+tags: debian12
+unprivileged: 1
+lxc.cgroup2.devices.allow: c 226:* rwm
+lxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir
+lxc.idmap: u 0 100000 1000
+lxc.idmap: u 1000 1000 1
+"""),
+    # remote, privileged + nesting, EOL, AppArmor off, all capabilities
+    303: ("pve2", "running", """\
+features: nesting=1
+hostname: vpn
+onboot: 1
+ostype: debian
+rootfs: ceph:vm-303-disk-0,size=4G
+tags: debian11
+lxc.apparmor.profile: unconfined
+lxc.cap.drop:
+lxc.cgroup2.devices.allow: c 10:200 rwm
+"""),
+    # stopped on ZFS (OS read from the subvol), bind mount on a shared storage with shared=1
+    304: ("pve1", "stopped", """\
+features: nesting=1
+hostname: nassync
+mp0: /mnt/pve/nas/sync,mp=/sync,shared=1
+onboot: 0
+ostype: debian
+rootfs: local-zfs:subvol-304-disk-0,size=8G
+tags: debian12;test
+unprivileged: 1
+"""),
+    # stopped on LVM-thin (OS not readable), OS tag says EOL, excluded from backup
+    305: ("pve1", "stopped", """\
+hostname: oldapp
+onboot: 0
+ostype: centos
+rootfs: local-lvm:vm-305-disk-0,size=8G
+tags: centos7
+unprivileged: 1
+"""),
+    # unmanaged OS: OS checks skipped
+    306: ("pve1", "running", """\
+hostname: router
+onboot: 1
+ostype: unmanaged
+rootfs: local-zfs:subvol-306-disk-0,size=2G
+startup: order=0
+unprivileged: 1
+lxc.cgroup2.devices.allow: c 10:200 rwm
+"""),
+    # remote, privileged Docker without nesting
+    307: ("pve2", "running", """\
+hostname: cirunner
+mp0: ceph:vm-307-disk-1,mp=/builds,backup=1,size=20G
+onboot: 1
+ostype: ubuntu
+rootfs: ceph:vm-307-disk-0,size=16G
+tags: ubuntu22
+"""),
+    # Alpine: no systemd, no nesting needed
+    309: ("pve1", "running", """\
+hostname: smtp
+onboot: 1
+ostype: alpine
+rootfs: local-zfs:subvol-309-disk-0,size=2G
+tags: alpine3.22
+unprivileged: 1
+"""),
+    # prod, HA with local rootfs, lock left over
+    310: ("pve1", "running", """\
+features: nesting=1
+hostname: db01
+lock: backup
+mp0: ceph:vm-310-disk-1,mp=/var/lib/postgresql,backup=1,size=50G
+onboot: 1
+ostype: debian
+rootfs: local-zfs:subvol-310-disk-0,size=8G
+tags: debian12;prod
+unprivileged: 1
+"""),
+    # wrong ostype, unused volume, pending change
+    311: ("pve1", "running", """\
+features: nesting=1
+hostname: wiki
+memory: 1024
+onboot: 1
+ostype: ubuntu
+rootfs: local-zfs:subvol-311-disk-0,size=8G
+tags: debian12
+unprivileged: 1
+unused0: local-zfs:subvol-311-disk-1
+
+[pve:pending]
+memory: 2048
+"""),
+    # template: ignored
+    399: ("pve1", "stopped", """\
+hostname: tpl-ct
+ostype: debian
+rootfs: local-zfs:basevol-399-disk-0,size=2G
+template: 1
+"""),
+}
+
+_DEB12 = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nNAME="Debian GNU/Linux"\nVERSION_ID="12"\nID=debian\n'
+_DEB11 = 'PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"\nNAME="Debian GNU/Linux"\nVERSION_ID="11"\nID=debian\n'
+_UBU24 = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n'
+_UBU22 = 'PRETTY_NAME="Ubuntu 22.04.5 LTS"\nNAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\n'
+_ALP = 'NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.22.1\nPRETTY_NAME="Alpine Linux v3.22"\n'
+# What is inside each CT: os-release, how /etc/os-release links to it, dockerd
+CT_FILES = {
+    300: (_DEB12, "relative", False), 301: (_UBU24, "absolute", True),
+    302: (_DEB12, "file", False), 303: (_DEB11, "file", False), 304: (_DEB12, "relative", False),
+    306: ("ID=openwrt\n", "file", False), 307: (_UBU22, "file", True),
+    309: (_ALP, "file", False), 310: (_DEB12, "file", False), 311: (_DEB12, "file", False),
+}
+
 # Guest agent behaviour per local VM: osinfo dict, "nobsd" (no osinfo), "dead"
 AGENTS_LOCAL = {
     102: {"id": "mswindows", "name": "Microsoft Windows", "pretty-name": "Windows Server 2019 Standard",
@@ -200,6 +356,15 @@ AGENTS_LOCAL = {
 # QMP balloon driver state per local VM (True = driver reports stats)
 QMP_LOCAL = {101: True, 102: False, 103: True, 105: True, 106: True}
 OUTDATED_QEMU_LOCAL = {106}
+# pve2 seen from pve2 itself (the SSH collector): same answers as the API below
+AGENTS_PVE2 = {
+    107: {"id": "mswindows", "name": "Microsoft Windows", "pretty-name": "Windows 10 Pro",
+          "kernel-release": "26100", "variant-id": "client"},
+    201: {"id": "debian", "name": "Debian GNU/Linux", "version-id": "10",
+          "kernel-release": "4.19.0-27-amd64"},
+}
+QMP_PVE2 = {107: True, 201: False}
+OUTDATED_QEMU_PVE2 = {201}
 
 # Host CPU flags: pve1 (local) supports x86-64-v4, pve2 only v3 -> CPUs differ
 _V3 = ("fpu vme sse sse2 ssse3 sse4_1 sse4_2 cx16 lahf_lm popcnt aes avx avx2 bmi1 bmi2 f16c "
@@ -219,7 +384,7 @@ API = {
         {"storage": "nas", "type": "nfs", "content": "images,backup", "shared": 1},
     ],
     "/cluster/backup": [
-        {"id": "backup-daily", "all": 1, "exclude": "108", "enabled": 1},
+        {"id": "backup-daily", "all": 1, "exclude": "108,305", "enabled": 1},
         {"id": "backup-off", "vmid": "108", "enabled": 0},
     ],
     "/nodes/pve1/qemu/101/status/current": {"status": "running",
@@ -293,7 +458,7 @@ vzdump: backup-daily
 \tschedule 21:00
 \tall 1
 \tenabled 1
-\texclude 108
+\texclude 108,305
 \tmode snapshot
 \tstorage nas
 
@@ -310,6 +475,9 @@ realm-sync: sync-ldap
 # HA: 102 replicated to pve2 (ok), 107 on Ceph (ok), 201 local without replication + error,
 # 103 ignored. 106 is prod on Ceph without HA -> recommendation.
 HA_RESOURCES = """\
+ct: 310
+\tstate started
+
 vm: 102
 \tstate started
 \tgroup prefer-pve1
@@ -328,7 +496,8 @@ HA_STATUS = {"master_node": "pve1", "node_status": {"pve1": "online", "pve2": "o
              "service_status": {"vm:102": {"node": "pve1", "state": "started", "running": 1},
                                 "vm:103": {"node": "pve1", "state": "started"},
                                 "vm:107": {"node": "pve2", "state": "started", "running": 1},
-                                "vm:201": {"node": "pve2", "state": "error"}}}
+                                "vm:201": {"node": "pve2", "state": "error"},
+                                "ct:310": {"node": "pve1", "state": "started", "running": 1}}}
 HA_GROUPS = """\
 group: prefer-pve1
 \tnodes pve1:2,pve2:1
@@ -368,7 +537,13 @@ def resources():
         if "template: 1" in conf:
             r["template"] = 1
         out.append(r)
-    out.append({"type": "lxc", "vmid": 300, "node": "pve1", "status": "running", "name": "ct1"})
+    for vmid, (node, status, conf) in CTS.items():
+        name = next(l.split(":", 1)[1].strip() for l in conf.splitlines()
+                    if l.startswith("hostname:"))
+        r = {"type": "lxc", "vmid": vmid, "node": node, "status": status, "name": name}
+        if "template: 1" in conf:
+            r["template"] = 1
+        out.append(r)
     return out
 
 
@@ -379,6 +554,7 @@ class Cluster(object):
         """single: only node pve1 (no pvesh needed at all); files: write storage.cfg etc."""
         self.single = single
         self.vms = dict((k, v) for k, v in VMS.items() if not single or v[0] == "pve1")
+        self.cts = dict((k, v) for k, v in CTS.items() if not single or v[0] == "pve1")
         self.dir = tempfile.mkdtemp(prefix="qmlint-test.")
         self.pve = os.path.join(self.dir, "pve")
         self.run = os.path.join(self.dir, "run")
@@ -390,6 +566,19 @@ class Cluster(object):
         with open(self.cpuinfo, "w") as f:
             f.write("processor\t: 0\nmodel name\t: AMD EPYC\nflags\t\t: %s\n\n"
                     % CPU_FLAGS["pve1"])
+        with open(self.cpuinfo + "-pve2", "w") as f:
+            f.write("processor\t: 0\nmodel name\t: Xeon\nflags\t\t: %s\n\n" % CPU_FLAGS["pve2"])
+        self.run2 = os.path.join(self.dir, "run-pve2")
+        os.makedirs(self.run2)
+        self.fs = os.path.join(self.dir, "fs")
+        self._build_cts()
+        self.sshcfg = os.path.join(self.dir, "ssh.json")
+        self.sshlog = os.path.join(self.dir, "ssh.log")
+        with open(self.sshcfg, "w") as f:
+            json.dump({n: {"QMLINT_RUN_DIR": self.run if n == "pve1" else self.run2,
+                           "QMLINT_CPUINFO": self.cpuinfo + ("" if n == "pve1" else "-pve2"),
+                           "QMLINT_CGROUP_DIR": self.cg(n), "QMLINT_PROC_DIR": self.proc(n)}
+                       for n in ("pve1", "pve2")}, f)
         self._procs = []
         self._servers = []
         os.makedirs(self.run)
@@ -399,10 +588,16 @@ class Cluster(object):
             with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
                 f.write(conf)
         os.makedirs(os.path.join(self.pve, "nodes", "pve1", "lxc"), exist_ok=True)
+        for vmid, (node, status, conf) in self.cts.items():
+            d = os.path.join(self.pve, "nodes", node, "lxc")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
+                f.write(conf)
         os.symlink("nodes/pve1", os.path.join(self.pve, "local"))
         vmlist = dict((str(k), {"node": v[0], "type": "qemu", "version": 1})
                       for k, v in self.vms.items())
-        vmlist["300"] = {"node": "pve1", "type": "lxc", "version": 1}
+        vmlist.update((str(k), {"node": v[0], "type": "lxc", "version": 1})
+                      for k, v in self.cts.items())
         self.write(".vmlist", json.dumps({"version": 1, "ids": vmlist}))
         if files and not single:
             os.makedirs(os.path.join(self.pve, "ha"))
@@ -414,11 +609,55 @@ class Cluster(object):
             self.write("storage.cfg", STORAGE_CFG)
             self.write("jobs.cfg", JOBS_CFG)
             self.write("user.cfg", USER_CFG)
-        res = [r for r in resources() if r["vmid"] in self.vms or r["type"] == "lxc"]
+        res = [r for r in resources() if r["vmid"] in self.vms or r["vmid"] in self.cts]
         state = {"api": API, "resources": res, "local": LOCAL}
         with open(self.state, "w") as f:
             json.dump(state, f)
         self._start_fakes()
+
+    def cg(self, node):
+        return os.path.join(self.dir, "cg-" + node)
+
+    def proc(self, node):
+        return os.path.join(self.dir, "proc-" + node)
+
+    def _build_cts(self):
+        """cgroup + /proc layout of running CTs, the ZFS subvol of stopped ones."""
+        for n in ("pve1", "pve2"):
+            os.makedirs(self.cg(n))
+            os.makedirs(self.proc(n))
+        for vmid, (node, status, conf) in self.cts.items():
+            files = CT_FILES.get(vmid)
+            if status == "running":
+                pid = 40000 + vmid
+                ns = os.path.join(self.cg(node), str(vmid), "ns")
+                os.makedirs(os.path.join(ns, "init.scope"))
+                open(os.path.join(ns, "cgroup.procs"), "w").close()        # empty, as on PVE
+                with open(os.path.join(ns, "init.scope", "cgroup.procs"), "w") as f:
+                    f.write("%d\n" % pid)
+                root = os.path.join(self.proc(node), str(pid), "root")
+            elif "local-zfs:subvol-" in conf:
+                vol = re.search(r"local-zfs:(subvol-[\w-]+)", conf).group(1)
+                root = os.path.join(self.fs, "rpool", "data", vol)
+            else:
+                continue
+            if not files:
+                continue
+            text, link, docker = files
+            os.makedirs(os.path.join(root, "etc"))
+            os.makedirs(os.path.join(root, "usr", "lib"))
+            os.makedirs(os.path.join(root, "usr", "bin"))
+            target = os.path.join(root, "etc", "os-release")
+            if link == "file":
+                with open(target, "w") as f:
+                    f.write(text)
+            else:
+                with open(os.path.join(root, "usr", "lib", "os-release"), "w") as f:
+                    f.write(text)
+                os.symlink("../usr/lib/os-release" if link == "relative" else "/usr/lib/os-release",
+                           target)
+            if docker:
+                open(os.path.join(root, "usr", "bin", "dockerd"), "w").close()
 
     def write(self, name, text):
         with open(os.path.join(self.pve, name), "w") as f:
@@ -433,6 +672,7 @@ class Cluster(object):
         # pid files: a process looking like QEMU ('-id <vmid>' in its command line);
         # an outdated QEMU is a deleted binary copy. Stopped VMs get a stale pid file.
         self.outdated_qemu = False          # could a deleted-binary QEMU be simulated here?
+        self.outdated_qemu_pve2 = False
         for vmid, (node, status, _) in self.vms.items():
             if node != "pve1":
                 continue
@@ -448,6 +688,25 @@ class Cluster(object):
                 self._procs.append(pid)
             with open(os.path.join(self.run, "%d.pid" % vmid), "w") as f:
                 f.write(str(pid))
+        if self.single:
+            return
+        # pve2 as seen by the SSH collector running "there"
+        for vmid, mode in AGENTS_PVE2.items():
+            self._servers.append(fakes.serve_qga(os.path.join(self.run2, "%d.qga" % vmid), mode))
+        for vmid, active in QMP_PVE2.items():
+            self._servers.append(fakes.serve_qmp(os.path.join(self.run2, "%d.qmp" % vmid), active))
+        for vmid, (node, status, _) in self.vms.items():
+            if node != "pve2":
+                continue
+            pid = None
+            if vmid in OUTDATED_QEMU_PVE2 and sys.platform.startswith("linux"):
+                pid = fakes.spawn_deleted_binary(self.dir, vmid)
+                self.outdated_qemu_pve2 = pid is not None
+            if pid is None:
+                pid = fakes.spawn_qemu_like(vmid)
+            self._procs.append(pid)
+            with open(os.path.join(self.run2, "%d.pid" % vmid), "w") as f:
+                f.write(str(pid))
 
     def env(self, **extra):
         env = dict(os.environ)
@@ -461,6 +720,11 @@ class Cluster(object):
             "QMLINT_TEST_READLOG": self.readlog,
             "QMLINT_CACHE_DIR": self.cache,
             "QMLINT_CPUINFO": self.cpuinfo,
+            "QMLINT_CGROUP_DIR": self.cg("pve1"),
+            "QMLINT_PROC_DIR": self.proc("pve1"),
+            "QMLINT_FS_PREFIX": self.fs,
+            "QMLINT_TEST_SSH": self.sshcfg,
+            "QMLINT_TEST_SSH_LOG": self.sshlog,
             "PYTHONDONTWRITEBYTECODE": "1",
             "NO_COLOR": "1",
             "COLUMNS": "400",
@@ -483,9 +747,18 @@ class Cluster(object):
             return [l.strip() for l in f if l.strip()]
 
     def conf(self, vmid):
-        node = VMS[vmid][0]
-        with open(os.path.join(self.pve, "nodes", node, "qemu-server", "%d.conf" % vmid)) as f:
+        if vmid in CTS:
+            path = os.path.join(self.pve, "nodes", CTS[vmid][0], "lxc", "%d.conf" % vmid)
+        else:
+            path = os.path.join(self.pve, "nodes", VMS[vmid][0], "qemu-server", "%d.conf" % vmid)
+        with open(path) as f:
             return f.read()
+
+    def ssh_calls(self):
+        if not os.path.exists(self.sshlog):
+            return []
+        with open(self.sshlog) as f:
+            return [l.strip() for l in f if l.strip()]
 
     def close(self):
         for s in self._servers:

@@ -24,15 +24,15 @@ class TestReport(unittest.TestCase):
 
     def test_runs_and_counts(self):
         self.assertEqual(self.rc, 0, self.err)
-        self.assertIn("Collected 9 VMs on 2 nodes", self.err)
+        self.assertIn("Collected 9 VMs, 11 CTs on 2 nodes", self.err)
         self.assertIn("── Windows (3)", self.out)
         self.assertIn("── Linux (4)", self.out)
         self.assertIn("── BSD / appliances (2)", self.out)
         self.assertIn("9 VMs:", self.out)
 
-    def test_templates_and_containers_skipped(self):
+    def test_templates_skipped(self):
         self.assertIsNone(row(self.out, 900))
-        self.assertIsNone(row(self.out, 300))
+        self.assertIsNone(row(self.out, 399))
 
     def test_bad_windows_vm(self):
         r = row(self.out, 101)
@@ -98,8 +98,10 @@ class TestReport(unittest.TestCase):
 
     def test_remote_eol_legacy_boot_and_qemu(self):
         r = row(self.out, 201)
-        for s in ("Debian 10 EOL", "legacy:cdn", "Q!", "virtio0"):
+        for s in ("Debian 10 EOL", "legacy:cdn", "virtio0"):
             self.assertIn(s, r)
+        if self.c.outdated_qemu_pve2:           # deleted-binary QEMU possible here (Linux)
+            self.assertIn("Q!", r)
 
     def test_storage_media(self):
         for s in ("local-zfs@pve1       ssd", "hddpool@pve1         hdd",
@@ -130,7 +132,7 @@ class TestTargetsAndConfig(unittest.TestCase):
         self.assertIn("ambiguous", p.stderr)
         p = run(self.c, "nosuchvm")
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("No VM matches", p.stderr)
+        self.assertIn("No VM or container matches", p.stderr)
 
     def test_config_ignore_hide_storage_and_tags(self):
         with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:

@@ -165,12 +165,15 @@ class TestReportCpu(unittest.TestCase):
             r = run(c, "-v")
             self.assertIn("Node CPUs: pve1 v4 · pve2 v3  (differ · highest common level v3)",
                           r.stdout)
+            self.assertNotIn("get /nodes/pve2/status", c.api_calls())      # flags via SSH
+            os.remove(os.path.join(c.cache, "cpu.json"))
+            run(c, "--no-ssh")
             self.assertIn("get /nodes/pve2/status", c.api_calls())
             calls = len(c.api_calls())
-            run(c)
+            run(c, "--no-ssh")
             self.assertNotIn("get /nodes/pve2/status", c.api_calls()[calls:])   # cached
             calls = len(c.api_calls())
-            run(c, "--refresh")
+            run(c, "--no-ssh", "--refresh")
             self.assertIn("get /nodes/pve2/status", c.api_calls()[calls:])
 
     def test_single_node_no_api_call(self):

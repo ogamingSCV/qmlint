@@ -49,6 +49,7 @@ import json
 import os
 import re
 import random
+import shlex
 import shutil
 import socket
 import subprocess
@@ -57,7 +58,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 __version__ = "1.7.0"
 
@@ -107,7 +108,7 @@ TAG_RULES = {
     "almalinux": "alma{major}", "ol": "ol{major}", "fedora": "fedora{major}",
     "sles": "sles{major}", "opensuse-leap": "opensuse{major}",
     "freebsd": "freebsd{major}", "openbsd": "openbsd{major}",
-    "netbsd": "netbsd{major}",
+    "netbsd": "netbsd{major}", "alpine": "alpine{major}.{minor}",
 }
 WIN_TAGS = {
     "Windows 10": "win10", "Windows 11": "win11", "Server 2012": "win2k12",
@@ -120,6 +121,7 @@ SHORT_OS_NAMES = [
     ("Oracle Linux", "OL"), ("SUSE Linux Enterprise Server", "SLES"),
     ("SLES", "SLES"), ("openSUSE Leap", "openSUSE"), ("CentOS Stream", "CentOS Stream"),
     ("CentOS Linux", "CentOS"), ("Debian", "Debian"), ("Ubuntu", "Ubuntu"),
+    ("Alpine Linux", "Alpine"), ("Arch Linux", "Arch"), ("Fedora Linux", "Fedora"),
 ]
 
 # Which existing tags count as "OS tags" (only these are compared/replaced)
@@ -127,7 +129,7 @@ OS_TAG_RE = re.compile(
     r"^(win(\d{1,2}|2k\d{1,2}(r2)?)|windows[\w.-]*|deb(ian)?\d*|ubuntu[\d.]*|"
     r"centos\d*|rhel\d*|rocky\d*|alma(linux)?\d*|ol\d+|oracle[\w.-]*|sles\d*|"
     r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
-    r"opnsense[\w.-]*|pfsense[\w.-]*)$")
+    r"opnsense[\w.-]*|pfsense[\w.-]*|alpine[\d.]*|arch(linux)?|gentoo|nixos[\d.]*)$")
 
 # End of vendor support (Debian: end of LTS; Windows Server: end of extended
 # support). Verify dates before relying on them.
@@ -153,9 +155,16 @@ CAT_DESC = {
 }
 
 # Check names usable in [checks] ignore = ... (config file)
-CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
-              "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
-              "boot", "onboot", "backup", "ha"]
+VM_CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
+                 "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
+                 "boot", "onboot", "backup", "ha", "lock"]
+CT_CHECK_KEYS = ["eol", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
+                 "unused", "onboot", "backup", "ha", "lock"]
+CHECK_KEYS = VM_CHECK_KEYS + [k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS]
+CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
+                    "nesting": "feat", "docker": "docker", "mpbackup": "mps", "bind": "mps",
+                    "unused": "mps", "raw": "raw", "onboot": "onboot", "backup": "backup",
+                    "ha": "ha"}
 CELL_OF_CHECK = {"ha": "ha", "ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
                  "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
                  "boot": "boot", "onboot": "onboot", "backup": "backup"}
@@ -175,7 +184,8 @@ CHECK_INFO = {
               "qemu-guest-agent (Linux) or the virtio-win guest tools (Windows), then a full "
               "stop/start. Appliances without an agent: tag them 'appliance'.", "agent"),
     "eol": ("Guest OS end of life", "Guest OS / agent",
-            "The guest OS reported by the agent is still supported by its vendor.",
+            "The guest OS (guest agent for VMs, /etc/os-release for CTs) is still supported by "
+            "its vendor.",
             "End-of-life systems get no security updates any more.",
             "Plan an OS upgrade. Dates can be adjusted in [eol] of the config file.", None),
     "qemu": ("Outdated QEMU", "Guest OS / agent (Q!)",
@@ -184,9 +194,10 @@ CHECK_INFO = {
              "restarted - bug and security fixes do not reach them.",
              "Full stop/start, or live-migrate the VM to another node and back.", None),
     "ostype": ("OS type", "OSType",
-               "The OS type in the VM options matches the OS the guest agent reports.",
+               "The OS type in the VM/CT options matches the OS the guest reports.",
                "Proxmox enables guest-specific optimisations based on it (Hyper-V enlightenments "
-               "and machine version pinning for Windows).",
+               "and machine version pinning for Windows). For CTs, PVE writes network and "
+               "hostname settings for that distro at every start - wrong type, broken config.",
                "'qm set <id> --ostype win11|win10|l26|other', applies after a full stop/start.",
                "ostype"),
     "tag": ("OS tag", "OS tag",
@@ -234,7 +245,7 @@ CHECK_INFO = {
             "a small temporary SCSI disk, install the vioscsi driver, then switch the boot disk.",
             None),
     "unused": ("Unused disks", "Disks (+Nu)",
-               "No detached disks (unusedN) are left in the VM configuration.",
+               "No detached disks/volumes (unusedN) are left in the VM/CT configuration.",
                "Detached disks still use storage space and get forgotten.",
                "Delete them in Hardware (or re-attach them if still needed).", None),
     "cache": ("Disk cache", "CDISBK (C)",
@@ -292,11 +303,56 @@ CHECK_INFO = {
                "Datacenter -> Backup: add the VM to a job (or 'all'); check excluded disks.",
                None),
     "ha": ("High availability", "HA",
-           "HA-managed VMs are healthy and can actually move: disks on shared storage or "
-           "replicated. prod VMs in clusters whose disks would allow HA are HA-managed.",
-           "HA with local disks gives a false sense of safety - the VM cannot start on another "
+           "HA-managed VMs/CTs are healthy and can actually move: disks on shared storage or "
+           "replicated. prod guests in clusters whose disks would allow HA are HA-managed.",
+           "HA with local disks gives a false sense of safety - the guest cannot start on another "
            "node. HA errors need attention.",
-           "Datacenter -> HA (or 'ha-manager add vm:<id>'); replication for local ZFS.", None),
+           "Datacenter -> HA (or 'ha-manager add vm:<id>' / 'ct:<id>'); replication for local "
+           "ZFS.", None),
+    "lock": ("Lock", "S (L)",
+             "No lock left in the config (backup, migrate, snapshot, clone, mounted ...).",
+             "A lock left behind by an aborted job blocks backups, migration and config changes. "
+             "'suspended' marks a VM hibernated to disk.",
+             "Make sure no such job is running, then 'qm unlock <id>' / 'pct unlock <id>'.", None),
+    "priv": ("Unprivileged CT", "Priv",
+             "Containers run unprivileged (root in the CT is mapped to an unprivileged host UID).",
+             "In a privileged CT, root is real root on the host: a kernel bug, a writable "
+             "/proc or /sys or a careless bind mount means full host access.",
+             "Back up the CT and restore it with 'pct restore <id> <backup> --unprivileged 1' "
+             "(file ownership is shifted on restore). Check bind mounts and NFS inside.", None),
+    "nesting": ("Nesting", "Features",
+                "Unprivileged CTs with a systemd distro (Debian 12+, Ubuntu 22.04+, RHEL 9+, "
+                "Fedora, Arch, openSUSE) have nesting=1; privileged CTs do not.",
+                "Recent systemd needs nesting for its sandboxing - without it services fail and "
+                "logins are slow. On privileged CTs nesting exposes more of /proc and /sys.",
+                "'pct set <id> --features nesting=1' (takes effect after a restart).", None),
+    "docker": ("Docker in CT", "Docker",
+               "CTs with Docker have the features it needs: nesting=1, and keyctl=1 on "
+               "unprivileged CTs.",
+               "Without them Docker fails to start containers. Proxmox recommends running Docker "
+               "in a VM (kernel/AppArmor updates can break Docker in LXC); qmlint only shows it.",
+               "'pct set <id> --features nesting=1,keyctl=1', then restart the CT.", None),
+    "mpbackup": ("Mount point backup", "Mounts",
+                 "Volume mount points (mp0, mp1, ...) have backup=1.",
+                 "vzdump always backs up the rootfs, but mount points only with backup=1. The "
+                 "GUI ticks it, the API, pct and automation do not - data is silently missing "
+                 "from every backup.",
+                 "'pct set <id> --mpN <volume>,mp=<path>,backup=1' (same values plus backup=1). "
+                 "Leave it off only for deliberate cache/scratch volumes.", None),
+    "bind": ("Bind mounts", "Mounts",
+             "No host directories mounted into CTs; in clusters at least shared=1 when the path "
+             "exists on every node.",
+             "Bind mounts are never backed up. In a cluster, PVE refuses to migrate a CT with a "
+             "bind mount (HA cannot move it) unless shared=1 says the path exists on all nodes.",
+             "Use a volume mount point, or the share as PVE storage; if a bind mount is needed "
+             "and the path exists on every node: shared=1.", None),
+    "raw": ("Raw LXC config", "Raw",
+            "No raw lxc.* lines that weaken security (AppArmor unconfined, empty cap.drop). "
+            "Device lines and UID maps are listed as information.",
+            "Raw lines bypass Proxmox: often copied from forum posts, they switch off AppArmor or "
+            "keep all capabilities, and can break on upgrades.",
+            "Remove them; for devices use 'devN: /dev/...' (PVE 8+), e.g. dev0: "
+            "/dev/dri/renderD128,gid=<render group>.", None),
 }
 IGNORE = set()
 HIDE_ALWAYS = set()
@@ -372,7 +428,11 @@ class PveshError(Exception):
     pass
 
 
+PVESH_CALLS = [0]          # number of pvesh processes started (for "no API call")
+
+
 def pvesh(method, path, params=None, timeout=60):
+    PVESH_CALLS[0] += 1
     cmd = ["pvesh", method, path, "--output-format", "json"]
     for k, v in (params or {}).items():
         cmd += ["--" + k, str(v)]
@@ -437,6 +497,23 @@ def parse_tags(s):
 
 def os_tags(tags):
     return [t for t in tags if OS_TAG_RE.match(t.lower())]
+
+
+TAG_FAMILY_ALIAS = {"deb": "debian", "almalinux": "alma", "windows": "win", "archlinux": "arch"}
+
+
+def _tag_family(t):
+    fam = re.sub(r"[\d.].*$", "", t.lower())
+    return TAG_FAMILY_ALIAS.get(fam, fam)
+
+
+def tag_mismatch(otags, exp_tag, label):
+    """(severity, message) when the OS tags differ from the expected one: only the
+    version missing (debian instead of debian13) is optional, anything else is wrong."""
+    txt = ",".join(otags)
+    if all(not re.search(r"\d", t) and _tag_family(t) == _tag_family(exp_tag) for t in otags):
+        return OPT, "OS tag '%s' without version -> '%s'" % (txt, exp_tag)
+    return BAD, "OS tag '%s' does not match %s -> '%s'" % (txt, label, exp_tag)
 
 
 def tag_family(t):
@@ -646,7 +723,7 @@ class MediaProbe(object):
         self.notes = {}
         self._locks, self._lock = {}, threading.Lock()
         self._file = os.path.join(CACHE_DIR, "media.json")
-        self._persist, self._new = {}, {}
+        self._persist, self._new, self._remote = {}, {}, {}
         if not refresh:
             try:
                 with open(self._file) as f:
@@ -729,6 +806,19 @@ class MediaProbe(object):
                 self._cache[key] = None
         return self._cache[key]
 
+    def needs(self, node, sid):
+        """Would media(node, sid) have to look at the node (no override, no fresh cache)?"""
+        cfg = self.storages.get(sid) or {}
+        if sid in self.overrides or cfg.get("type") not in CACHED_MEDIA_TYPES:
+            return False
+        hit = self._persist.get("%s|%s" % (node, sid))
+        return not (hit and hit.get("sig") == _storage_sig(cfg)
+                    and time.time() - hit.get("ts", 0) < MEDIA_CACHE_TTL)
+
+    def remember(self, node, sid, media, how):
+        """Result detected on another node (via SSH)."""
+        self._remote[(node, sid)] = (media, how)
+
     def media(self, node, sid):
         key = (node, sid)
         if key in self._cache:
@@ -745,6 +835,8 @@ class MediaProbe(object):
             self._cache[key] = hit["media"]
             self.notes[key] = hit.get("how", "") + " (cached)"
             return hit["media"]
+        elif key in self._remote:
+            res, how = self._remote[key]
         elif t in ("zfspool", "lvm", "lvmthin") and node == self.local and self._local(cfg):
             res, how = self._local(cfg)
         elif t == "zfspool":
@@ -791,6 +883,8 @@ class MediaProbe(object):
 # --------------------------------------------------------------------------
 
 class VM(object):
+    kind = "qemu"
+
     def __init__(self, res):
         self.vmid = int(res["vmid"])
         self.name_from_api = bool(res.get("name"))
@@ -808,7 +902,9 @@ class VM(object):
         self.balloon_active = None    # balloon driver reports stats
         self.agent_version = None
         self.agent_state = "n/a"  # up / down / off / n/a
+        self.osinfo = None        # raw guest-get-osinfo answer
         self.detected = None
+        self.source = None        # how runtime data was collected: local / ssh / api / offline
         self.backup_jobs = []
         self.media = {}
         self.error = None
@@ -873,6 +969,74 @@ class VM(object):
     @property
     def short(self):
         return self.name.split(".")[0]
+
+
+CT_OSTYPE = {"debian": "debian", "devuan": "devuan", "ubuntu": "ubuntu", "centos": "centos",
+             "rhel": "centos", "rocky": "centos", "almalinux": "centos", "ol": "centos",
+             "fedora": "fedora", "opensuse-leap": "opensuse", "opensuse-tumbleweed": "opensuse",
+             "sles": "opensuse", "arch": "archlinux", "alpine": "alpine", "gentoo": "gentoo",
+             "nixos": "nixos"}
+# systemd distros that need nesting=1 in unprivileged CTs, from this major version on
+CT_SYSTEMD = {"debian": 12, "ubuntu": 22, "fedora": 0, "arch": 0, "rhel": 9, "rocky": 9,
+              "almalinux": 9, "centos": 9, "ol": 9, "opensuse-leap": 15,
+              "opensuse-tumbleweed": 0, "sles": 15}
+TAG_OS_ID = [("debian", "debian"), ("deb", "debian"), ("ubuntu", "ubuntu"), ("rhel", "rhel"),
+             ("rocky", "rocky"), ("almalinux", "almalinux"), ("alma", "almalinux"),
+             ("centos", "centos"), ("ol", "ol"), ("fedora", "fedora"), ("alpine", "alpine"),
+             ("archlinux", "arch"), ("arch", "arch")]
+MP_RE = re.compile(r"^mp(\d+)$")
+
+
+def tag_os(tags):
+    """(os id, major) from an OS tag like debian12 / rocky9, or (None, None)."""
+    for t in os_tags(tags):
+        for prefix, oid in TAG_OS_ID:
+            m = re.match(r"^%s(\d*)" % prefix, t.lower())
+            if m:
+                return oid, m.group(1)
+    return None, None
+
+
+class CT(VM):
+    """An LXC container. Shares tags/env/HA/backup handling with VMs."""
+    kind = "lxc"
+
+    def __init__(self, res):
+        VM.__init__(self, res)
+        if not res.get("name"):
+            self.name = "CT %d" % self.vmid
+        self.raw = []                 # raw lxc.* lines (key, value) of the current config
+        self.os_source = None         # proc (running CT) / disk (stopped CT on ZFS)
+        self.docker = None            # dockerd found inside (None = could not look)
+
+    @property
+    def family(self):
+        return "linux"
+
+    @property
+    def unmanaged(self):
+        return self.nxt.get("ostype") == "unmanaged"
+
+    @property
+    def exempt(self):
+        return self.unmanaged
+
+    def os_id_major(self):
+        if self.detected:
+            return self.detected.get("id"), self.detected.get("major")
+        return tag_os(self.tags)
+
+
+def ct_mounts(conf):
+    """[(key, volume_or_path, opts, kind)] for mpN; kind = volume / bind / device."""
+    out = []
+    for k in sorted((k for k in conf if MP_RE.match(k)), key=lambda k: int(k[2:])):
+        first, opts = parse_opts(conf[k])
+        vol = opts.pop("volume", None) or first or ""
+        kind = ("device" if vol.startswith("/dev/") else "bind" if vol.startswith("/")
+                else "volume")
+        out.append((k, vol, opts, kind))
+    return out
 
 
 PVE_DIR = os.environ.get("QMLINT_PVE_DIR", "/etc/pve")          # test override
@@ -1002,15 +1166,16 @@ def local_vm_status(vmid):
     return "stopped"
 
 
-def local_resources(local):
-    """VM list with status without pvesh - only when every VM lives on this node."""
+def local_resources(local, remote_ok=False):
+    """Guest list with status without pvesh. Guests on other nodes get status 'unknown'
+    (filled in over SSH later) - only allowed with remote_ok, otherwise None (-> API)."""
     if not os.path.isdir("/proc/self"):
         return None
     try:
         ids = json.loads(_pve_text(".vmlist")).get("ids", {})
     except (OSError, ValueError, AttributeError):
         return None
-    if any(v.get("node") != local for v in ids.values()):
+    if not remote_ok and any(v.get("node") != local for v in ids.values()):
         return None                               # other nodes: need the cluster API
     try:
         pools = read_pools()
@@ -1019,7 +1184,11 @@ def local_resources(local):
     res = []
     for vmid, v in ids.items():
         vmid = int(vmid)
-        status = local_vm_status(vmid) if v.get("type") == "qemu" else None
+        if v.get("node") != local:
+            status = None
+        else:
+            status = (local_vm_status(vmid) if v.get("type") == "qemu" else
+                      local_ct_status(vmid) if v.get("type") == "lxc" else None)
         res.append({"vmid": vmid, "node": v.get("node"), "type": v.get("type"),
                     "status": status or "unknown", "pool": pools.get(vmid)})
     return res
@@ -1039,15 +1208,16 @@ def read_ha():
     ha = {"resources": {}, "status": {}, "groups": {}, "rules": [], "replication": {}}
     try:
         for sec in parse_section_config(_pve_text("ha/resources.cfg")):
-            if sec["_type"] == "vm" and sec["_id"].isdigit():
+            if sec["_type"] in ("vm", "ct") and sec["_id"].isdigit():
                 ha["resources"][int(sec["_id"])] = sec
     except (OSError, ValueError):
         pass
     try:
         st = json.loads(_pve_text("ha/manager_status"))
         for sid, v in (st.get("service_status") or {}).items():
-            if sid.startswith("vm:") and sid[3:].isdigit():
-                ha["status"][int(sid[3:])] = v
+            typ, _, num = sid.partition(":")
+            if typ in ("vm", "ct") and num.isdigit():
+                ha["status"][int(num)] = v
     except (OSError, ValueError, AttributeError):
         pass
     for name, key in (("ha/groups.cfg", "groups"), ("ha/rules.cfg", "rules")):
@@ -1069,9 +1239,13 @@ def read_ha():
     return ha
 
 
-def read_conf_file(node, vmid):
-    """Read current + [PENDING] config straight from pmxcfs (no pvesh process)."""
-    path = os.path.join(PVE_DIR, "nodes", node, "qemu-server", "%d.conf" % vmid)
+CONF_DIRS = {"qemu": "qemu-server", "lxc": "lxc"}
+
+
+def read_conf_file(node, vmid, kind="qemu", raw=None):
+    """Read current + [PENDING] config straight from pmxcfs (no pvesh process).
+    raw: list that receives repeated raw keys (lxc.*) of the current config."""
+    path = os.path.join(PVE_DIR, "nodes", node, CONF_DIRS[kind], "%d.conf" % vmid)
     cur, pend, deletes, section = {}, {}, set(), None
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -1082,12 +1256,16 @@ def read_conf_file(node, vmid):
             if m:
                 section = m.group(1)
                 continue
-            if section not in (None, "PENDING"):
+            if section in ("PENDING", "pve:pending"):
+                section = "PENDING"
+            elif section is not None:
                 continue  # snapshot sections
             k, sep, v = line.partition(":")
             if not sep:
                 continue
             k, v = k.strip(), v.strip()
+            if raw is not None and section is None and k.startswith("lxc."):
+                raw.append((k, v))
             if section == "PENDING":
                 if k == "delete":
                     deletes |= set(x.lstrip("!") for x in re.split(r"[,;\s]+", v) if x)
@@ -1098,9 +1276,9 @@ def read_conf_file(node, vmid):
     return cur, pend, deletes
 
 
-def read_conf_api(node, vmid):
+def read_conf_api(node, vmid, kind="qemu"):
     cur, pend, deletes = {}, {}, set()
-    for it in pvesh("get", "/nodes/%s/qemu/%d/pending" % (node, vmid)) or []:
+    for it in pvesh("get", "/nodes/%s/%s/%d/pending" % (node, kind, vmid)) or []:
         k = it.get("key")
         if k in (None, "digest"):
             continue
@@ -1153,7 +1331,8 @@ def query_agent(vm, ctx):
     base = "/nodes/%s/qemu/%d" % (vm.node, vm.vmid)
     if vm.node == ctx["local"] and os.path.exists(QGA_SOCK % vm.vmid):
         try:
-            vm.detected = detect_os(qga_call(vm.vmid, "guest-get-osinfo"))
+            vm.osinfo = qga_call(vm.vmid, "guest-get-osinfo")
+            vm.detected = detect_os(vm.osinfo)
             vm.agent_state = "up"
         except QgaError:      # agent answers, but has no osinfo (e.g. BSD)
             vm.agent_state = "up"
@@ -1167,7 +1346,8 @@ def query_agent(vm, ctx):
         return
     try:
         info = pvesh("get", base + "/agent/get-osinfo", timeout=15)
-        vm.detected = detect_os((info or {}).get("result"))
+        vm.osinfo = (info or {}).get("result")
+        vm.detected = detect_os(vm.osinfo)
         vm.agent_state = "up"
     except PveshError:
         try:  # osinfo may be unsupported (e.g. BSD) - is the agent there at all?
@@ -1236,11 +1416,14 @@ def node_qemu_version(node):
 
 
 def load_conf(vm, ctx):
+    raw = [] if vm.kind == "lxc" else None
     try:
         try:
-            cur, pend, deletes = read_conf_file(vm.node, vm.vmid)
+            cur, pend, deletes = read_conf_file(vm.node, vm.vmid, vm.kind, raw)
         except (OSError, IOError):
-            cur, pend, deletes = read_conf_api(vm.node, vm.vmid)
+            cur, pend, deletes = read_conf_api(vm.node, vm.vmid, vm.kind)
+        if raw is not None:
+            vm.raw = raw
         vm.cur = cur
         vm.nxt = dict((k, v) for k, v in cur.items() if k not in deletes)
         vm.nxt.update(pend)
@@ -1278,6 +1461,130 @@ def load_runtime(vm, ctx):
         vm.agent_state = "off"
     elif not ctx["no_agent"]:
         query_agent(vm, ctx)
+
+
+# --------------------------------------------------------------------------
+# Containers on this node: status, init process, files inside (os-release, dockerd)
+# --------------------------------------------------------------------------
+
+CGROUP_DIR = os.environ.get("QMLINT_CGROUP_DIR", "/sys/fs/cgroup/lxc")   # test override
+PROC_DIR = os.environ.get("QMLINT_PROC_DIR", "/proc")                   # test override
+FS_PREFIX = os.environ.get("QMLINT_FS_PREFIX", "")                      # test override
+DOCKERD = ("usr/bin/dockerd", "usr/sbin/dockerd", "usr/local/bin/dockerd")
+
+
+def _lxc_info(vmid, opt):
+    try:
+        return _run(["lxc-info", "-n", str(vmid), opt, "-H"], timeout=5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def local_ct_status(vmid):
+    """'running'/'stopped' from the CT's cgroup (lxc-info as fallback), None if unknown."""
+    if os.path.isdir(os.path.join(CGROUP_DIR, str(vmid))):
+        return "running"
+    if os.path.isdir(CGROUP_DIR):
+        return "stopped"
+    st = _lxc_info(vmid, "-s")
+    return {"RUNNING": "running", "STOPPED": "stopped"}.get(st or "")
+
+
+def ct_init_pid(vmid):
+    """Any process of the CT (all share its root filesystem): first PID in its cgroup."""
+    base = os.path.join(CGROUP_DIR, str(vmid), "ns")
+    for dirpath, dirs, files in os.walk(base):
+        dirs.sort()
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                    for line in f:
+                        if line.strip().isdigit():
+                            return int(line)
+            except OSError:
+                pass
+    pid = _lxc_info(vmid, "-p")
+    return int(pid) if pid and pid.isdigit() else None
+
+
+def in_root(root, path):
+    """path inside a CT root; absolute symlinks resolve inside the CT, not on the host."""
+    parts, cur, hops = [p for p in path.split("/") if p], [], 0
+    while parts:
+        p = parts.pop(0)
+        if p == ".":
+            continue
+        if p == "..":
+            cur = cur[:-1]
+            continue
+        full = os.path.join(root, *(cur + [p]))
+        if os.path.islink(full):
+            hops += 1
+            if hops > 16:
+                return None
+            target = os.readlink(full)
+            if target.startswith("/"):
+                cur = []
+            parts = [x for x in target.split("/") if x] + parts
+            continue
+        cur.append(p)
+    return os.path.join(root, *cur)
+
+
+def parse_os_release(text):
+    """os-release -> the keys guest-get-osinfo uses (so detect_os works for both)."""
+    kv = {}
+    for line in text.splitlines():
+        k, sep, v = line.strip().partition("=")
+        if sep and k and not k.startswith("#"):
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            kv[k] = v
+    out = {"id": kv.get("ID", ""), "name": kv.get("NAME", ""),
+           "pretty-name": kv.get("PRETTY_NAME", ""), "version-id": kv.get("VERSION_ID", "")}
+    if kv.get("VERSION"):
+        out["version"] = kv["VERSION"]
+    return out
+
+
+def ct_root(ct, storages):
+    """(directory with the CT's files, source): running -> via its init process,
+    stopped on ZFS -> the subvol (stays mounted on the host). (None, None) otherwise."""
+    if ct.status == "running":
+        pid = ct_init_pid(ct.vmid)
+        if pid:
+            p = os.path.join(PROC_DIR, str(pid), "root")
+            if os.path.isdir(p):
+                return p, "proc"
+    vol = parse_opts(ct.cur.get("rootfs") or "")[0] or ""
+    sid, _, volname = vol.partition(":")
+    cfg = storages.get(sid) or {}
+    if cfg.get("type") == "zfspool" and volname.startswith("subvol-"):
+        mp = cfg.get("mountpoint") or "/" + (cfg.get("pool") or "")
+        p = FS_PREFIX + mp.rstrip("/") + "/" + volname
+        if os.path.isdir(p):
+            return p, "disk"
+    return None, None
+
+
+def inspect_ct(ct, storages):
+    """OS (os-release) and Docker of a CT on this node, without entering it."""
+    root, src = ct_root(ct, storages)
+    if not root:
+        return
+    try:
+        for rel in ("etc/os-release", "usr/lib/os-release"):
+            p = in_root(root, rel)
+            if p and os.path.isfile(p):
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    ct.osinfo = parse_os_release(f.read())
+                break
+        ct.docker = any(os.path.exists(in_root(root, d) or "/nonexistent") for d in DOCKERD)
+        ct.os_source = src
+    except OSError:
+        pass
+    ct.detected = detect_os(ct.osinfo) if ct.osinfo else None
 
 
 def host_ksm_info():
@@ -1365,7 +1672,7 @@ class CpuProbe(object):
     def __init__(self, local, refresh=False):
         self.local, self.refresh = local, refresh
         self._file = os.path.join(CACHE_DIR, "cpu.json")
-        self._new, self._lock = {}, threading.Lock()
+        self._new, self._lock, self._mem = {}, threading.Lock(), {}
         try:
             with open(self._file) as f:
                 self._cache = json.load(f).get("entries", {})
@@ -1373,9 +1680,17 @@ class CpuProbe(object):
             self._cache = {}
         self._online = online_nodes()
 
+    def remember(self, node, flags):
+        """Flags read on the node itself (via SSH)."""
+        with self._lock:
+            self._mem[node] = set(flags.split())
+            self._new[node] = {"ts": time.time(), "flags": flags}
+
     def flags(self, node):
         if node == self.local:
             return local_cpu_flags()
+        if node in self._mem:
+            return self._mem[node]
         hit = self._cache.get(node) or {}
         offline = self._online.get(node) is False
         if hit.get("flags") and (offline or (not self.refresh and
@@ -1533,6 +1848,112 @@ def backup_jobs_for(vm, jobs):
     return hits
 
 
+# --------------------------------------------------------------------------
+# Other nodes: qmlint runs itself there over SSH (cluster nodes trust each other as
+# root) and collects what only that node can see - one connection per node instead
+# of several pvesh calls per guest. Falls back to the API if SSH does not work.
+# --------------------------------------------------------------------------
+
+COLLECT_MARK = "QMLINT-COLLECT "
+COLLECT_CFG = {"ssh": True}
+SSH_CONNECT_TIMEOUT = 3
+SSH_TIMEOUT = 90
+
+
+def collect_node(spec):
+    """Remote side: runtime data of this node's guests as JSON on stdout."""
+    node = spec["node"]
+    try:
+        storages = dict((s["storage"], s) for s in read_storages())
+    except (OSError, ValueError):
+        storages = {}
+    ctx = {"jobs": [], "no_agent": spec.get("no_agent"), "local": node}
+    out = {"version": __version__, "vms": {}, "cts": {}, "media": {}, "cpu": None}
+
+    known = spec.get("status") or {}        # status the main side already has (API)
+
+    def vm_task(vmid):
+        vm = VM({"vmid": vmid, "node": node})
+        vm.status = local_vm_status(vmid) or known.get(str(vmid)) or "unknown"
+        try:
+            vm.cur = read_conf_file(node, vmid)[0]
+        except OSError:
+            return
+        load_runtime(vm, ctx)
+        out["vms"][str(vmid)] = {
+            "status": vm.status, "qemu_outdated": vm.qemu_outdated,
+            "balloon_active": vm.balloon_active, "agent_state": vm.agent_state,
+            "osinfo": vm.osinfo, "agent_version": vm.agent_version}
+
+    def ct_task(vmid):
+        ct = CT({"vmid": vmid, "node": node})
+        ct.status = local_ct_status(vmid) or known.get(str(vmid)) or "unknown"
+        try:
+            ct.cur = read_conf_file(node, vmid, "lxc")[0]
+        except OSError:
+            return
+        inspect_ct(ct, storages)
+        out["cts"][str(vmid)] = {"status": ct.status, "osinfo": ct.osinfo,
+                                 "os_source": ct.os_source, "docker": ct.docker}
+
+    probe = MediaProbe(storages, {}, local=node, refresh=True)
+
+    def media_task(sid):
+        out["media"][sid] = [probe.media(node, sid), probe.notes.get((node, sid), "")]
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = ([ex.submit(vm_task, i) for i in spec.get("vms", [])] +
+                [ex.submit(ct_task, i) for i in spec.get("cts", [])] +
+                [ex.submit(media_task, s) for s in spec.get("media", [])])
+        for f in futs:
+            f.result()
+    flags = local_cpu_flags()
+    out["cpu"] = " ".join(sorted(flags)) if flags else None
+    sys.stdout.write(COLLECT_MARK + json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def node_ip(node):
+    try:
+        nl = json.loads(_pve_text(".members")).get("nodelist") or {}
+        return (nl.get(node) or {}).get("ip") or node
+    except (OSError, ValueError, AttributeError):
+        return node
+
+
+def ssh_collect(node, spec):
+    """Main side: run the collector on another node. Returns (data, error)."""
+    if not shutil.which("ssh"):
+        return None, "ssh not installed"
+    try:
+        with open(self_path(), "rb") as f:
+            script = f.read()
+    except OSError as e:
+        return None, str(e)
+    cmd = ["ssh", "-e", "none", "-T", "-o", "BatchMode=yes",
+           "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "HostKeyAlias=%s" % node]
+    known = os.path.join(PVE_DIR, "nodes", node, "ssh_known_hosts")
+    if os.path.exists(known):                 # PVE 8+: per-node known_hosts
+        cmd += ["-o", "UserKnownHostsFile=%s" % known]
+    cmd += ["root@%s" % node_ip(node), "python3", "-", "--_collect",
+            shlex.quote(json.dumps(spec, separators=(",", ":")))]
+    try:
+        r = subprocess.run(cmd, input=script, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=SSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, "timeout after %ds" % SSH_TIMEOUT
+    except OSError as e:
+        return None, str(e)
+    for line in reversed(r.stdout.decode("utf-8", "replace").splitlines()):
+        if line.startswith(COLLECT_MARK):
+            try:
+                return json.loads(line[len(COLLECT_MARK):]), None
+            except ValueError:
+                break
+    err = [l for l in r.stderr.decode("utf-8", "replace").splitlines() if l.strip()]
+    return None, (err[-1].strip() if err else "exit code %d" % r.returncode)[:120]
+
+
 CLUSTER_NODES = 1
 
 
@@ -1540,11 +1961,13 @@ def gather(args, only_ids=None, progress=None):
     global CLUSTER_NODES, NODE_CPUS, CPU_MODELS
     P = progress or Progress()
     t0 = time.time()
+    calls0 = PVESH_CALLS[0]
     local = local_node()
-    # Phase 1: VM list, storages, backup jobs - from /etc/pve where possible,
-    # pvesh only for what the files cannot answer (status of VMs on other nodes).
+    use_ssh = COLLECT_CFG["ssh"] and not getattr(args, "no_ssh", False)
+    # Phase 1: guest list, storages, backup jobs - from /etc/pve where possible. With SSH
+    # the status of guests on other nodes comes from those nodes, otherwise from the API.
     P.start("config", "Cluster config", "/etc/pve")
-    res = local_resources(local)
+    res = local_resources(local, remote_ok=use_ssh)
     try:
         sto = read_storages()
     except (OSError, ValueError):
@@ -1564,7 +1987,8 @@ def gather(args, only_ids=None, progress=None):
         calls["jobs"] = ("/cluster/backup", None)
     from_api = sto is None
     if calls:
-        P.start("status", "VM status", "%d API call%s" % (len(calls), "s" if len(calls) > 1 else ""))
+        P.start("status", "Guest status", "%d API call%s" % (len(calls),
+                                                             "s" if len(calls) > 1 else ""))
         with ThreadPoolExecutor(max_workers=3) as ex:
             futs = dict((k, ex.submit(pvesh, "get", path, params))
                         for k, (path, params) in calls.items())
@@ -1575,15 +1999,15 @@ def gather(args, only_ids=None, progress=None):
     t1 = time.time()
     all_nodes = cluster_nodes() or sorted({r.get("node") for r in res if r.get("node")})
     CLUSTER_NODES = len(all_nodes) or 1
-    qemu = [r for r in res if r.get("type") == "qemu" and not r.get("template")]
+    wanted = [r for r in res if r.get("type") in ("qemu", "lxc") and not r.get("template")]
     if only_ids is not None:
-        qemu = [r for r in qemu if int(r["vmid"]) in only_ids]
+        wanted = [r for r in wanted if int(r["vmid"]) in only_ids]
     if calls:
-        P.done("status", "%d API call%s · %d VMs" % (len(calls), "s" if len(calls) > 1 else "",
-                                                     len(qemu)))
+        P.done("status", "%d API call%s · %d guests" % (
+            len(calls), "s" if len(calls) > 1 else "", len(wanted)))
     else:
-        P.start("status", "VM status")
-        P.done("status", "local processes · %d VMs" % len(qemu))
+        P.start("status", "Guest status")
+        P.done("status", "local processes · %d guests" % len(wanted))
     storages = dict((s["storage"], s) for s in sto)
     ha = read_ha()
     ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
@@ -1597,41 +2021,73 @@ def gather(args, only_ids=None, progress=None):
     cpus = CpuProbe(local, refresh=args.refresh)
     CPU_MODELS = read_cpu_models()
 
-    P.start("configs", "VM configs")
-    vms = [VM(r) for r in qemu]
-    for vm in vms:                      # plain file reads, fast
-        load_conf(vm, ctx)
-        if "name" in vm.cur and not vm.name_from_api:
-            vm.name = vm.cur["name"]
-    vms = [vm for vm in vms if vm.cur.get("template") != "1"]
-    qemu = vms
-    for vm in vms:
-        vm.ha = ha["resources"].get(vm.vmid)
-        vm.ha_status = ha["status"].get(vm.vmid)
-        vm.replication = ha["replication"].get(vm.vmid, [])
-        if vm.ha:
-            vm.ha_rules = [r["_id"] for r in ha["rules"]
-                           if "vm:%d" % vm.vmid in str(r.get("resources", "")).split(",")]
-            if vm.ha.get("group"):
-                vm.ha_rules.insert(0, "group " + vm.ha["group"])
-    P.done("configs", "%d VMs · %d with pending changes" % (
-        len(vms), sum(1 for v in vms if v.pend_keys)))
-    nodes = sorted({vm.node for vm in vms})
+    P.start("configs", "Configs")
+    guests = [(VM if r["type"] == "qemu" else CT)(r) for r in wanted]
+    for g in guests:                    # plain file reads, fast
+        load_conf(g, ctx)
+        name = g.cur.get("name" if g.kind == "qemu" else "hostname")
+        if name and not g.name_from_api:
+            g.name = name
+    guests = [g for g in guests if g.cur.get("template") != "1"]
+    for g in guests:
+        g.ha = ha["resources"].get(g.vmid)
+        g.ha_status = ha["status"].get(g.vmid)
+        g.replication = ha["replication"].get(g.vmid, [])
+        if g.ha:
+            sid = "%s:%d" % ("vm" if g.kind == "qemu" else "ct", g.vmid)
+            g.ha_rules = [r["_id"] for r in ha["rules"]
+                          if sid in str(r.get("resources", "")).split(",")]
+            if g.ha.get("group"):
+                g.ha_rules.insert(0, "group " + g.ha["group"])
+    vms = [g for g in guests if g.kind == "qemu"]
+    cts = [g for g in guests if g.kind == "lxc"]
+    P.done("configs", "%d VMs · %d CTs · %d with pending changes" % (
+        len(vms), len(cts), sum(1 for g in guests if g.pend_keys)))
+    nodes = sorted({g.node for g in guests})
     pairs = sorted(set((vm.node, d.storage) for vm in vms for conf in (vm.cur, vm.nxt)
                        for d in drives(conf)[0] if d.storage))
 
     # Phase 2: everything slow, in parallel - one progress line per node
+    online = online_nodes()
+    remote = [n for n in all_nodes if n != local and online.get(n) is not False]
+    offline = set(n for n in nodes if n != local and online.get(n) is False)
+    how = {}
     for n in nodes:
-        how = "local sockets" if n == local else "via API"
-        P.counter("node:" + n, n, sum(1 for vm in vms if vm.node == n),
-                  lambda i, t, how=how: "%d/%d VMs · %s" % (i, t, how) if i < t
-                  else "%d VMs · %s" % (t, how))
+        how[n] = ("local" if n == local else "offline" if n in offline else
+                  "via SSH" if use_ssh else "via API")
+        P.counter("node:" + n, n, sum(1 for g in guests if g.node == n),
+                  lambda i, t, n=n: "%d/%d guests · %s" % (i, t, how[n]) if i < t
+                  else "%d guests · %s" % (t, how[n]))
+    P.counter("storage", "Storage media", len(pairs),
+              lambda i, t: "%d/%d storages" % (i, t) if i < t else "%d storages" % t)
+    status_api = {}
+    status_lock = threading.Lock()
 
-    def runtime(vm):
+    def api_status(g):
+        """Status from /cluster/resources (one call, only if needed for a fallback)."""
+        if res_from_vmlist:
+            with status_lock:
+                if not status_api:
+                    try:
+                        for r in pvesh("get", "/cluster/resources", {"type": "vm"}) or []:
+                            status_api[int(r["vmid"])] = r.get("status", "unknown")
+                    except PveshError:
+                        status_api[-1] = "failed"
+            g.status = status_api.get(g.vmid, g.status)
+
+    res_from_vmlist = not calls.get("res")
+
+    def runtime(g):                     # local node, or API fallback for another node
         try:
-            load_runtime(vm, ctx)
+            if g.node != local:
+                api_status(g)
+            if g.kind == "qemu":
+                load_runtime(g, ctx)
+            elif g.node == local:
+                inspect_ct(g, storages)
+            g.source = "local" if g.node == local else "api"
         finally:
-            P.tick("node:" + vm.node)
+            P.tick("node:" + g.node)
 
     def media(p):
         try:
@@ -1639,30 +2095,96 @@ def gather(args, only_ids=None, progress=None):
         finally:
             P.tick("storage")
 
-    P.counter("storage", "Storage media", len(pairs),
-              lambda i, t: "%d/%d storages" % (i, t) if i < t else "%d storages" % t)
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        f_media = [(p, ex.submit(media, p)) for p in pairs]
-        f_cpu = [(n, ex.submit(cpus.flags, n)) for n in (all_nodes or [local])]
-        f_rt = [ex.submit(runtime, vm) for vm in vms]
+    def apply_remote(n, data):
+        for g in guests:
+            if g.node != n:
+                continue
+            d = (data["vms"] if g.kind == "qemu" else data["cts"]).get(str(g.vmid))
+            if d:
+                if d.get("status") not in (None, "unknown"):
+                    g.status = d["status"]
+                g.osinfo = d.get("osinfo")
+                g.detected = detect_os(g.osinfo) if g.osinfo else None
+                if g.kind == "qemu":
+                    g.qemu_outdated = d.get("qemu_outdated")
+                    g.balloon_active = d.get("balloon_active")
+                    g.agent_state = d.get("agent_state") or "n/a"
+                    g.agent_version = d.get("agent_version")
+                else:
+                    g.os_source, g.docker = d.get("os_source"), d.get("docker")
+            g.source = "ssh"
+            P.tick("node:" + n)
+        for sid, (m, note) in (data.get("media") or {}).items():
+            probe.remember(n, sid, m, note)
+        if data.get("cpu"):
+            cpus.remember(n, data["cpu"])
+
+    errors, ssh_flags = {}, {}
+    work = []
+    with ThreadPoolExecutor(max_workers=args.workers) as ex, \
+            ThreadPoolExecutor(max_workers=max(1, len(remote))) as ssh_ex:
+        f_ssh = {}
+        if use_ssh:
+            for n in remote:
+                spec = {"node": n, "no_agent": bool(args.no_agent),
+                        "vms": [g.vmid for g in vms if g.node == n],
+                        "cts": [g.vmid for g in cts if g.node == n],
+                        "media": sorted(s for (pn, s) in pairs if pn == n and probe.needs(pn, s)),
+                        "status": dict((str(g.vmid), g.status) for g in guests
+                                       if g.node == n and g.status not in (None, "unknown"))}
+                f_ssh[ssh_ex.submit(ssh_collect, n, spec)] = n
+        for g in guests:
+            if g.node == local or (not use_ssh and g.node not in offline):
+                work.append(ex.submit(runtime, g))
+            elif g.node in offline:
+                g.source = "offline"
+                P.tick("node:" + g.node)
+        local_pairs = [p for p in pairs if p[0] == local or not use_ssh]
+        f_media = [(p, ex.submit(media, p)) for p in local_pairs]
         f_ksm = ex.submit(host_ksm_info) if local in nodes else None
-        for f in f_rt:
+        for f in as_completed(f_ssh):
+            n = f_ssh[f]
+            data, err = f.result()
+            if data:
+                apply_remote(n, data)
+                ssh_flags[n] = data.get("cpu")
+                continue
+            errors[n] = err
+            how[n] = "via API (SSH failed)"
+            for g in guests:
+                if g.node == n:
+                    work.append(ex.submit(runtime, g))
+            f_media += [(p, ex.submit(media, p)) for p in pairs if p[0] == n]
+        for f in work:
             f.result()
+        remote_pairs = [p for p in pairs if p not in dict(f_media) and p[0] not in offline]
         found = dict((p, f.result()) for p, f in f_media)
+        for p in remote_pairs:
+            found[p] = probe.media(*p)
+            P.tick("storage")
         probe.ksm = (local, f_ksm.result()) if f_ksm else None
+        cpu_nodes = all_nodes or [local]
+        f_cpu = [(n, ex.submit(cpus.flags, n)) for n in cpu_nodes]
         NODE_CPUS = dict((n, f.result()) for n, f in f_cpu)
+    for n in offline:
+        P.done("node:" + n)
+    for p in pairs:
+        if p[0] in offline:
+            P.tick("storage")
     cached = sum(1 for k in pairs if probe.notes.get(k, "").endswith("(cached)"))
     P.done("storage", "%d storages%s" % (len(pairs), " · %d cached" % cached if cached else ""))
-    for vm in vms:
+    for g in guests:
         for (node, sid), m in found.items():
-            if node == vm.node:
-                vm.media[sid] = m
+            if node == g.node:
+                g.media[sid] = m
     probe.save_cache()
     cpus.save_cache()
     t2 = time.time()
     probe.progress = P
-    probe.stats = {"vms": len(qemu), "nodes": nodes, "total": t2 - t0, "cluster": t1 - t0,
-                   "api_calls": len(calls), "no_agent": args.no_agent,
+    probe.cts = cts
+    probe.stats = {"vms": len(vms), "cts": len(cts), "nodes": nodes, "total": t2 - t0,
+                   "cluster": t1 - t0, "api_calls": PVESH_CALLS[0] - calls0,
+                   "no_agent": args.no_agent, "how": how, "errors": errors,
                    "node_secs": dict((n, P.seconds("node:" + n)) for n in nodes)}
     return vms, storages, probe
 
@@ -1670,11 +2192,21 @@ def gather(args, only_ids=None, progress=None):
 def print_collected(probe):
     st = probe.stats
     n = len(st["nodes"])
-    parts = ["cluster %.1fs%s" % (st["cluster"], "" if st["api_calls"] else ", no API call")]
-    parts += ["%s %.1fs" % (node, st["node_secs"][node]) for node in st["nodes"]]
-    sys.stderr.write("%s Collected %d VMs on %d node%s in %.1fs (%s)%s\n" % (
-        paint("✓", OK), st["vms"], n, "" if n == 1 else "s", st["total"], " · ".join(parts),
+    parts = ["cluster %.1fs" % st["cluster"]]
+    for node in st["nodes"]:
+        h = st["how"].get(node, "")
+        tag = {"via SSH": " ssh", "offline": " offline"}.get(h, " api" if "API" in h else "")
+        parts.append("%s %.1fs%s" % (node, st["node_secs"][node], tag)
+                     if h != "offline" else "%s offline" % node)
+    what = "%d VMs" % st["vms"] + (", %d CT%s" % (st["cts"], "" if st["cts"] == 1 else "s")
+                                   if st["cts"] else "")
+    sys.stderr.write("%s Collected %s on %d node%s in %.1fs (%s%s)%s\n" % (
+        paint("✓", OK), what, n, "" if n == 1 else "s", st["total"], " · ".join(parts),
+        "" if st["api_calls"] else ", no API call",
         " - without guest agent" if st["no_agent"] else ""))
+    for node, err in sorted(st["errors"].items()):
+        sys.stderr.write(paint("! %s: SSH failed (%s) - used the API instead (slower)\n"
+                               % (node, err), OPT))
 
 
 # --------------------------------------------------------------------------
@@ -1811,6 +2343,59 @@ def iothread_applicable(d, hw):
     return d.bus == "virtio" or (d.bus == "scsi" and hw == "virtio-scsi-single")
 
 
+def ha_checks(g, cells, add, local_disks, has_disks):
+    """HA cell + findings, shared by VMs and CTs."""
+    what = "VM" if g.kind == "qemu" else "CT"
+    if g.ha:
+        want = g.ha.get("state", "started")
+        state = (g.ha_status or {}).get("state", "")
+        if want in ("ignored", "disabled"):
+            cells["ha"] = C({"ignored": "ign", "disabled": "dis"}[want], OPT)
+            add(OPT, "HA does not manage this %s right now (requested state '%s')" % (what, want))
+        elif state in ("error", "fence"):
+            cells["ha"] = C("err" if state == "error" else "fence", BAD)
+            add(BAD, "HA state '%s' -> check 'ha-manager status' / the HA log" % state)
+        elif state in ("migrate", "relocate"):
+            cells["ha"] = C("mig", PEND)
+        elif state in ("recovery", "freeze", "request_stop"):
+            cells["ha"] = C({"recovery": "rec", "freeze": "frz", "request_stop": "stop"}[state],
+                            PEND)
+        elif want == "stopped" or state == "stopped":
+            cells["ha"] = C("stop", OK)
+        else:
+            cells["ha"] = C("✓", OK)
+        if local_disks and g.ha_active:
+            cells["ha"] = Cell(cells["ha"].segs + [("!", BAD)])
+            add(BAD, "HA-managed, but %s on local storage (%s) without replication -> "
+                     "cannot be recovered on another node" % (
+                         "disks" if g.kind == "qemu" else "volumes", ", ".join(local_disks)))
+    else:
+        cells["ha"] = C("–", NA)
+        if g.env == "prod" and CLUSTER_NODES > 1 and has_disks and not local_disks:
+            cells["ha"] = C("–", OPT)
+            add(OPT, "prod %s not HA-managed, all %s on shared/replicated storage -> "
+                     "consider adding it to HA" % (what, "disks" if what == "VM" else "volumes"))
+
+
+def lock_check(g, conf, add):
+    lk = conf.get("lock")
+    if not lk:
+        return
+    tool = "qm" if g.kind == "qemu" else "pct"
+    if lk == "suspended":
+        add(OPT, "VM is hibernated (lock 'suspended') -> resume or stop it")
+    else:
+        add(BAD, "locked '%s' - left over from an aborted job? -> %s unlock %d (only if no "
+                 "%s is running)" % (lk, tool, g.vmid, lk))
+
+
+def local_storages(g, vols, storages):
+    """Storages among vols that are neither shared nor replicated (ZFS + replication)."""
+    return sorted(set(sid for sid in vols if sid and not storage_shared(
+        storages.get(sid) or {}) and not (g.replication and (storages.get(
+            sid) or {}).get("type") == "zfspool")))
+
+
 def evaluate(vm, conf, storages, live_agent):
     """Returns (cells, flags, findings) for one config view (current or next)."""
     cells, finds = {}, []
@@ -1833,6 +2418,8 @@ def evaluate(vm, conf, storages, live_agent):
         add(BAD, "guest agent not enabled in VM options -> enable%s" % (
             " (appliance: enable anyway, shown as 'appliance' if it does not answer)"
             if vm.appliance else " + install agent in guest"))
+    elif vm.source == "offline":
+        cells["os"] = C("node offline", NA)
     elif vm.status != "running":
         cells["os"] = C("stopped", NA)
     elif not live_agent:
@@ -1894,9 +2481,10 @@ def evaluate(vm, conf, storages, live_agent):
             ck[0] = "tag"
             add(OPT, "OS tag missing -> '%s'" % exp_tag)
         else:
-            cells["tag"] = C(txt, BAD)
+            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
+            cells["tag"] = C(txt, sev)
             ck[0] = "tag"
-            add(BAD, "OS tag '%s' does not match %s -> '%s'" % (txt, det["label"], exp_tag))
+            add(sev, msg)
     else:
         cells["tag"] = C(txt, PLAIN if otags else NA)
 
@@ -1936,9 +2524,7 @@ def evaluate(vm, conf, storages, live_agent):
     # CPU type (rules: see cpu_verdict)
     vols = [d.storage for d in disks] + [
         (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0") if k in conf]
-    local_disks = sorted(set(sid for sid in vols if sid and not storage_shared(
-        storages.get(sid) or {}) and not (vm.replication and (storages.get(
-            sid) or {}).get("type") == "zfspool")))
+    local_disks = local_storages(vm, vols, storages)
     movable = vm.ha_active or not local_disks
     txt, cpu_out, _ = cpu_verdict(conf.get("cpu"), vm.nested, win, is_rhel10(det, vm.tags),
                                   movable, vm.node, NODE_CPUS or {vm.node: None},
@@ -2157,34 +2743,11 @@ def evaluate(vm, conf, storages, live_agent):
 
     # HA
     ck[0] = "ha"
-    if vm.ha:
-        want = vm.ha.get("state", "started")
-        state = (vm.ha_status or {}).get("state", "")
-        if want in ("ignored", "disabled"):
-            cells["ha"] = C({"ignored": "ign", "disabled": "dis"}[want], OPT)
-            add(OPT, "HA does not manage this VM right now (requested state '%s')" % want)
-        elif state in ("error", "fence"):
-            cells["ha"] = C("err" if state == "error" else "fence", BAD)
-            add(BAD, "HA state '%s' -> check 'ha-manager status' / the HA log" % state)
-        elif state in ("migrate", "relocate"):
-            cells["ha"] = C("mig", PEND)
-        elif state in ("recovery", "freeze", "request_stop"):
-            cells["ha"] = C({"recovery": "rec", "freeze": "frz", "request_stop": "stop"}[state],
-                            PEND)
-        elif want == "stopped" or state == "stopped":
-            cells["ha"] = C("stop", OK)
-        else:
-            cells["ha"] = C("✓", OK)
-        if local_disks and vm.ha_active:
-            cells["ha"] = Cell(cells["ha"].segs + [("!", BAD)])
-            add(BAD, "HA-managed, but disks on local storage (%s) without replication -> "
-                     "cannot be recovered on another node" % ", ".join(local_disks))
-    else:
-        cells["ha"] = C("–", NA)
-        if vm.env == "prod" and CLUSTER_NODES > 1 and disks and not local_disks:
-            cells["ha"] = C("–", OPT)
-            add(OPT, "prod VM not HA-managed, all disks on shared/replicated storage -> "
-                     "consider adding it to HA")
+    ha_checks(vm, cells, add, local_disks, bool(disks))
+
+    # Lock
+    ck[0] = "lock"
+    lock_check(vm, conf, add)
 
     for k in IGNORE:            # ignored checks: shown, but neutral
         c = CELL_OF_CHECK.get(k)
@@ -2243,6 +2806,290 @@ def assess(vm, storages):
 
 
 # --------------------------------------------------------------------------
+# Containers: checks
+# --------------------------------------------------------------------------
+
+FEAT_SHORT = {"nesting": "nest", "keyctl": "keyctl", "fuse": "fuse", "mknod": "mknod",
+              "mount": "mount", "force_rw_sys": "rwsys"}
+
+
+def raw_hint(k, v):
+    """(severity, cell label, text) for a raw lxc.* line; severity None = information."""
+    if k == "lxc.apparmor.profile" and v.strip() == "unconfined":
+        return OPT, "aa", "raw %s: %s - AppArmor off -> remove" % (k, v)
+    if k == "lxc.cap.drop" and not v.strip():
+        return OPT, "cap", "raw lxc.cap.drop: (empty) - keeps all capabilities incl. " \
+                           "sys_admin -> remove"
+    if k == "lxc.idmap":
+        return None, "map", "raw %s: %s   (custom UID mapping, e.g. for bind mount " \
+                            "permissions)" % (k, v)
+    if k == "lxc.mount.entry":
+        src, tgt = (v.split() + ["", ""])[:2]
+        if src == "/dev/null" and "apparmor" in tgt:
+            return OPT, "aa", "raw %s: %s - hides AppArmor from the CT (Docker workaround) " \
+                              "-> remove (Docker belongs in a VM)" % (k, v)
+        if src == "/dev/null":
+            return None, "mask", "raw %s: %s   (masks %s inside the CT)" % (k, v, tgt)
+        if src.startswith("/") and not src.startswith("/dev/"):
+            return OPT, "mnt", "raw %s: %s - host directory mounted behind PVE's back: not " \
+                               "backed up, missing on other nodes -> mount point (mpN)" % (k, v)
+    if "devices.allow" in k or (k == "lxc.mount.entry" and "/dev/" in v):
+        dev = ("dev0: /dev/dri/renderD128,gid=<render group>" if ("226:" in v or "dri" in v)
+               else "dev0: /dev/net/tun" if ("10:200" in v or "net/tun" in v)
+               else "devN: /dev/<device>")
+        return None, "dev", "raw %s: %s -> PVE 8+: %s" % (k, v, dev)
+    return None, "raw", "raw %s: %s" % (k, v)
+
+
+def evaluate_ct(ct, conf, storages):
+    """Returns (cells, findings) for one config view of a container."""
+    cells, finds = {}, []
+    ct.keyed = []
+    ct.info = []                       # information lines (raw config), not counted
+    ck = [None]
+
+    def add(sev, msg):
+        if ck[0] not in IGNORE:
+            finds.append((sev, msg))
+            ct.keyed.append((ck[0], sev, msg))
+    det = ct.detected
+    unmanaged = conf.get("ostype") == "unmanaged"
+    today = datetime.date.today()
+
+    # OS (inside the CT)
+    if unmanaged:
+        cells["os"] = C("unmanaged", PLAIN)
+    elif det:
+        lbl, eol = det["label"], det.get("eol")
+        ck[0] = "eol"
+        if eol and eol < today:
+            cells["os"] = C(lbl + " EOL", BAD)
+            add(BAD, "%s is end of life since %s - plan an OS upgrade" % (lbl, eol))
+        elif eol and (eol - today).days <= EOL_WARN_DAYS:
+            cells["os"] = C(lbl + " eol " + eol.strftime("%m/%y"), OPT)
+            add(OPT, "%s reaches end of life on %s" % (lbl, eol))
+        else:
+            cells["os"] = C(lbl, OK)
+    else:
+        why = ("node offline" if ct.source == "offline" else
+               "stopped" if ct.status != "running" else
+               "no SSH" if ct.source == "api" else "not readable")
+        cells["os"] = C("? " + why, NA)
+        oid, major = tag_os(ct.tags)
+        eol = _date(EOL_DATES.get((oid, major))) if oid else None
+        if eol and eol < today:
+            ck[0] = "eol"
+            add(OPT, "OS unknown (%s) - the OS tag says %s %s, end of life since %s" % (
+                why, oid, major, eol))
+
+    # OS type
+    ot = conf.get("ostype") or "?"
+    exp = CT_OSTYPE.get(det.get("id")) if det else None
+    ck[0] = "ostype"
+    if exp and ot != exp and not unmanaged:
+        cells["ostype"] = C(ot, BAD)
+        add(BAD, "OSType '%s' does not match %s -> '%s' (PVE applies network/hostname "
+                 "settings for the wrong distro)" % (ot, det["label"], exp))
+    else:
+        cells["ostype"] = C(ot, OK if exp else PLAIN)
+
+    # OS tag
+    otags = os_tags(parse_tags(conf.get("tags")))
+    txt = ",".join(otags) or "–"
+    exp_tag = det.get("tag") if det else None
+    ck[0] = "tag"
+    if exp_tag and not unmanaged:
+        if otags == [exp_tag]:
+            cells["tag"] = C(txt, OK)
+        elif not otags:
+            cells["tag"] = C("–", OPT)
+            add(OPT, "OS tag missing -> '%s'" % exp_tag)
+        else:
+            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
+            cells["tag"] = C(txt, sev)
+            add(sev, msg)
+    else:
+        cells["tag"] = C(txt, PLAIN if otags else NA)
+
+    # Unprivileged
+    unpriv = conf.get("unprivileged") == "1"
+    ck[0] = "priv"
+    if unpriv:
+        cells["priv"] = C("unpr", OK)
+    else:
+        cells["priv"] = C("priv", BAD)
+        add(BAD, "privileged container -> unprivileged (backup + restore with --unprivileged 1)")
+
+    # Features / nesting
+    feats = parse_opts(conf.get("features") or "")[1]
+    on = lambda f: str(feats.get(f, "0")) not in ("0", "")
+    nesting, keyctl = on("nesting"), on("keyctl")
+    flist = [FEAT_SHORT.get(f, f) for f in feats if on(f)]
+    fsev = OK
+    ck[0] = "nesting"
+    oid, major = ct.os_id_major()
+    systemd = False
+    if oid in CT_SYSTEMD:
+        minv = CT_SYSTEMD[oid]
+        systemd = minv == 0 or (str(major or "").isdigit() and int(major) >= minv)
+    if nesting and not unpriv:
+        fsev = BAD
+        add(BAD, "nesting=1 on a privileged CT exposes more of /proc and /sys -> unprivileged, "
+                 "or remove nesting")
+    elif unpriv and not nesting and systemd and not unmanaged:
+        fsev = OPT
+        add(OPT, "nesting=1 missing - systemd in %s needs it (failing services, slow logins) "
+                 "-> features: nesting=1" % (det["label"] if det else "%s %s" % (oid, major)))
+    cells["feat"] = C(",".join(flist) or "–", fsev if flist or fsev != OK else NA)
+
+    # Docker
+    ck[0] = "docker"
+    if ct.docker:
+        need = (["nesting=1"] if not nesting else []) + \
+            (["keyctl=1"] if unpriv and not keyctl else [])
+        if need:
+            cells["docker"] = C("✗", BAD)
+            add(BAD, "Docker found, but %s missing -> features: %s" % (
+                " and ".join(need), ",".join(
+                    ["nesting=1"] + (["keyctl=1"] if unpriv else []))))
+        else:
+            cells["docker"] = C("✓", OK)
+    elif ct.docker is None and not unmanaged:
+        cells["docker"] = C("?", NA)
+    else:
+        cells["docker"] = C("–", NA)
+
+    # Mount points
+    segs = []
+    for key, vol, opts, kind in ct_mounts(conf):
+        target = opts.get("mp", "?")
+        if kind == "volume":
+            ck[0] = "mpbackup"
+            if _truthy(opts.get("backup", 0)):
+                segs.append((key, OK))
+            else:
+                segs.append((key + "✗", BAD))
+                add(BAD, "%s (%s -> %s) not in backup -> backup=1" % (key, vol, target))
+        elif kind == "bind":
+            ck[0] = "bind"
+            shared = _truthy(opts.get("shared", 0))
+            m = re.match(r"^/mnt/pve/([^/]+)", vol)
+            on_shared = bool(m and storage_shared(storages.get(m.group(1)) or {}))
+            if CLUSTER_NODES > 1 and not shared:
+                segs.append(("bind✗", BAD))
+                add(BAD, "%s bind mount %s -> %s without shared=1: blocks migration, never "
+                         "backed up -> volume mount point, or shared=1 if the path exists on "
+                         "every node" % (key, vol, target))
+            else:
+                segs.append(("bind~", OPT))
+                extra = ""
+                if CLUSTER_NODES > 1 and not on_shared:
+                    extra = " - shared=1 set: make sure %s exists on every node" % vol
+                elif CLUSTER_NODES > 1:
+                    extra = " (shared=1, storage '%s' is shared)" % m.group(1)
+                add(OPT, "%s bind mount %s -> %s: never backed up%s" % (key, vol, target, extra))
+        else:
+            segs.append(("dev", PLAIN))
+    unused = sorted(k for k in conf if re.match(r"^unused\d+$", k))
+    if unused:
+        ck[0] = "unused"
+        segs.append(("+%du" % len(unused), OPT))
+        for k in unused:
+            add(OPT, "%s: %s (not attached) -> delete or re-attach" % (k, conf[k]))
+    cells["mps"] = Cell(sum(([(" ", PLAIN), s] if i else [s] for i, s in enumerate(segs)),
+                            [])) if segs else C("–", NA)
+
+    # Raw lxc.* lines (current config only - they have no pending state)
+    labels = []
+    ck[0] = "raw"
+    for k, v in ct.raw:
+        sev, label, text = raw_hint(k, v)
+        if sev:
+            add(sev, text)
+        else:
+            ct.info.append(text)
+        lab = (label + "~") if sev == OPT else label
+        if (lab, sev) not in labels:
+            labels.append((lab, sev))
+    if labels:
+        cells["raw"] = Cell(sum(([(" ", PLAIN), (l, s or PLAIN)] if i else [(l, s or PLAIN)]
+                                 for i, (l, s) in enumerate(labels)), []))
+    else:
+        cells["raw"] = C("–", NA)
+
+    # Startup order
+    first, so = parse_opts(conf.get("startup") or "")
+    if first and "order" not in so:
+        so["order"] = first
+    cells["startup"] = C(so["order"], PLAIN) if so.get("order") else C("–", NA)
+
+    # Start at boot
+    on_boot = conf.get("onboot") == "1"
+    env = ct.env
+    ck[0] = "onboot"
+    if ct.ha_active:
+        cells["onboot"] = C("ha", PLAIN)
+    elif env == "nonprod":
+        cells["onboot"] = C("yes" if on_boot else "no", OPT if on_boot else OK)
+        if on_boot:
+            add(OPT, "start at boot enabled on a test/dev CT -> turn off")
+    elif on_boot:
+        cells["onboot"] = C("yes", OK)
+    elif env == "prod":
+        cells["onboot"] = C("no", BAD)
+        add(BAD, "start at boot disabled on a prod CT -> turn on")
+    else:
+        cells["onboot"] = C("no", OPT)
+        add(OPT, "start at boot disabled")
+
+    # Backup
+    ck[0] = "backup"
+    if not ct.backup_jobs:
+        cells["backup"] = C("✗", BAD)
+        add(BAD, "not included in any enabled backup job")
+    else:
+        cells["backup"] = C("✓", OK)
+
+    # HA (rootfs + volume mount points)
+    ck[0] = "ha"
+    vols = ct_volume_storages(conf)
+    ha_checks(ct, cells, add, local_storages(ct, vols, storages), bool(vols))
+
+    ck[0] = "lock"
+    lock_check(ct, conf, add)
+
+    for k in IGNORE:            # ignored checks: shown, but neutral
+        c = CT_CELL_OF_CHECK.get(k)
+        if c in cells:
+            cells[c] = Cell([(t, PLAIN if sv in (OK, OPT, BAD) else sv)
+                             for t, sv in cells[c].segs])
+    return cells, finds
+
+
+def ct_volume_storages(conf):
+    """Storage ids of rootfs and volume mount points."""
+    out = []
+    vol = parse_opts(conf.get("rootfs") or "")[0] or ""
+    if ":" in vol and not vol.startswith("/"):
+        out.append(vol.split(":", 1)[0])
+    for _, v, _, kind in ct_mounts(conf):
+        if kind == "volume" and ":" in v:
+            out.append(v.split(":", 1)[0])
+    return out
+
+
+def assess_ct(ct, storages):
+    if ct.error:
+        ct.cells = {"os": C("ERROR: " + trunc(ct.error, 50), BAD)}
+        ct.findings, ct.keyed, ct.info = [(BAD, ct.error)], [], []
+        return
+    c_cells, _ = evaluate_ct(ct, ct.cur, storages)
+    n_cells, finds = evaluate_ct(ct, ct.nxt, storages)
+    ct.cells = merge_cells(c_cells, n_cells)
+    ct.findings = finds
+
+
+# --------------------------------------------------------------------------
 # Table output
 # --------------------------------------------------------------------------
 
@@ -2259,6 +3106,24 @@ BOOT_WIDTH = 18
 HIDE_ORDER = ["startup", "fw", "cd", "nic", "cpu", "ha", "machine"]
 
 
+def state_cell(g):
+    st = g.status
+    segs = [("▶", OK)] if st == "running" else [("■", NA)] if st == "stopped" else [("?", NA)]
+    if g.cur.get("lock") and "lock" not in IGNORE:
+        segs.append(("L", OPT if g.cur.get("lock") == "suspended" else BAD))
+    return Cell(segs)
+
+
+def result_cell(g):
+    nbad = sum(1 for s, _ in g.findings if s == BAD)
+    nopt = sum(1 for s, _ in g.findings if s == OPT)
+    if nbad:
+        return C("✗%d" % nbad + (" ~%d" % nopt if nopt else ""), BAD)
+    if nopt:
+        return C("~%d" % nopt, OPT)
+    return C("✓ OK", OK)
+
+
 def row_for(vm, args):
     r = dict(vm.cells)
     r["id"] = C(str(vm.vmid), NA if vm.error else "bold")
@@ -2268,25 +3133,22 @@ def row_for(vm, args):
     else:
         r["name"] = C(trunc(vm.name if args.fqdn else vm.short, args.name_width), "bold")
         r["node"] = C(vm.node.split(".")[0], PLAIN)
-    r["state"] = C("▶", OK) if vm.status == "running" else C("■", NA)
+    r["state"] = state_cell(vm)
     b = r.get("boot")
     if b is not None and not WIDE and len(b.plain) > BOOT_WIDTH:
         r["boot"] = C(trunc(b.plain, BOOT_WIDTH), b.sev)
     r["pending"] = C("⟳", PEND) if vm.pend_keys else C("", NA)
-    nbad = sum(1 for s, _ in vm.findings if s == BAD)
-    nopt = sum(1 for s, _ in vm.findings if s == OPT)
-    if nbad:
-        r["result"] = C("✗%d" % nbad + (" ~%d" % nopt if nopt else ""), BAD)
-    elif nopt:
-        r["result"] = C("~%d" % nopt, OPT)
-    else:
-        r["result"] = C("✓ OK", OK)
+    r["result"] = result_cell(vm)
     return r
 
 
 def print_details(vm, probe):
+    if vm.kind == "lxc":
+        return print_ct_details(vm)
     print(paint("%d %s" % (vm.vmid, vm.name), "bold") +
-          "  [%s, %s, %s]" % (vm.node, vm.status, vm.family))
+          "  [%s]" % ", ".join([vm.node, vm.status, vm.family] +
+                               (["data via SSH"] if vm.source == "ssh" else []) +
+                               (["node offline"] if vm.source == "offline" else [])))
     if vm.error:
         print("   " + paint("✗ " + vm.error, BAD))
         return
@@ -2335,14 +3197,95 @@ def print_details(vm, probe):
         print("   " + paint("⟳ pending: " + ", ".join(sorted(vm.pend_keys)), PEND))
 
 
-def print_report(vms, args, probe):
+CT_COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
+              ("os", "OS"), ("ostype", "OSType"), ("tag", "OS tag"), ("priv", "Priv"),
+              ("feat", "Features"), ("docker", "Docker"), ("mps", "Mounts"), ("raw", "Raw"),
+              ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"), ("ha", "HA"),
+              ("pending", "P"), ("result", "Result")]
+CT_HIDE_ORDER = ["startup", "feat", "raw", "ha", "ostype"]
+
+
+def print_ct_details(ct):
+    src = {"proc": "OS from the running CT", "disk": "OS read from the ZFS subvol"}.get(
+        ct.os_source, "")
+    bits = [ct.node, ct.status, "unprivileged" if ct.nxt.get("unprivileged") == "1"
+            else "privileged"]
+    if ct.source == "ssh":
+        bits.append("data via SSH")
+    elif ct.source == "offline":
+        bits.append("node offline")
+    if src:
+        bits.append(src)
+    print(paint("%d %s" % (ct.vmid, ct.name), "bold") + "  [%s]" % ", ".join(bits))
+    if ct.error:
+        print("   " + paint("✗ " + ct.error, BAD))
+        return
+    c = ct.nxt
+    print("   %-7s %s" % ("rootfs", c.get("rootfs", "?")))
+    for key, vol, opts, kind in ct_mounts(c):
+        print("   %-7s %s -> %s  [%s]%s" % (key, vol, opts.get("mp", "?"), kind, "".join(
+            " %s=%s" % (k, opts[k]) for k in ("backup", "shared", "size") if k in opts)))
+    for k in sorted(k for k in c if re.match(r"^dev\d+$", k)):
+        print("   %-7s %s" % (k, c[k]))
+    print("   ostype: %s   features: %s   cores: %s   memory: %s   swap: %s" % (
+        c.get("ostype", "?"), c.get("features") or "–", c.get("cores", "all"),
+        c.get("memory", "512"), c.get("swap", "512")))
+    print("   startup: %s   tags: %s" % (c.get("startup") or "–", c.get("tags") or "–"))
+    if ct.ha:
+        st = ct.ha_status or {}
+        bits = ["requested %s" % ct.ha.get("state", "started")]
+        if st:
+            bits.append("state %s on %s" % (st.get("state", "?"), st.get("node", "?")))
+        print("   HA: " + " · ".join(bits + ct.ha_rules))
+    if ct.replication:
+        print("   replication -> " + ",".join(ct.replication))
+    for s, msg in sorted(ct.findings, key=lambda f: -RANK[f[0]]):
+        print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
+    for line in ct.info:
+        print("   " + paint("·", NA) + " " + line)
+    if ct.pend_keys:
+        print("   " + paint("⟳ pending: " + ", ".join(sorted(ct.pend_keys)) +
+                          "  (applies at the next restart)", PEND))
+
+
+def layout(cols, rows, args, hide_order):
+    """Widths per column; drops columns (hide_order) that do not fit the terminal."""
+    widths = dict((key, max([len(hdr)] + [len(r.get(key, C("")).plain) for r in rows]))
+                  for key, hdr in cols)
+    total = lambda: sum(widths[k] for k, _ in cols) + 2 * (len(cols) - 1)
+    hidden = []
+    if not args.wide and sys.stdout.isatty():
+        term = shutil.get_terminal_size((200, 40)).columns
+        for k in hide_order:
+            if total() <= term:
+                break
+            if any(c == k for c, _ in cols):
+                hidden.append(dict(cols)[k])
+                cols = [c for c in cols if c[0] != k]
+    return cols, widths, total(), hidden
+
+
+def summary_line(what, gs, pend_word):
+    nbad = sum(1 for g in gs if any(s == BAD for s, _ in g.findings))
+    nopt = sum(1 for g in gs if not any(s == BAD for s, _ in g.findings)
+               and any(s == OPT for s, _ in g.findings))
+    npend = sum(1 for g in gs if g.pend_keys)
+    return "%d %s:  %s   %s   %s   %s" % (
+        len(gs), what, paint("✓ %d compliant" % (len(gs) - nbad - nopt), OK),
+        paint("~ %d optional only" % nopt, OPT), paint("✗ %d need changes" % nbad, BAD),
+        paint("⟳ %d pending %s" % (npend, pend_word), PEND))
+
+
+def print_report(vms, args, probe, cts=()):
     groups = []
     for fam, title in GROUPS:
         g = sorted((v for v in vms if v.family == fam), key=lambda v: v.name.lower())
         if g:
             groups.append((title, g, [row_for(v, args) for v in g]))
-    if not groups:
-        print("No VMs found.")
+    cts = sorted(cts, key=lambda c: c.name.lower())
+    ct_rows = [row_for(c, args) for c in cts]
+    if not groups and not cts:
+        print("No VMs or containers found.")
         return
 
     if args.verbose:
@@ -2359,51 +3302,63 @@ def print_report(vms, args, probe):
         for _, g, _ in groups:
             for v in g:
                 print_details(v, probe)
+        for c in cts:
+            print_ct_details(c)
         print()
 
-    cols = [c for c in COLUMNS if c[0] not in HIDE_ALWAYS]
-    if not any(v.ha for v in vms) and not any(r.get("ha") and r["ha"].sev == OPT
-                                               for _, _, rows in groups for r in rows):
-        cols = [c for c in cols if c[0] != "ha"]        # no HA in use: no column
-    widths = {}
-    for key, hdr in cols:
-        widths[key] = max([len(hdr)] + [len(r.get(key, C("")).plain)
-                                         for _, _, rows in groups for r in rows])
-    total = lambda: sum(widths[k] for k, _ in cols) + 2 * (len(cols) - 1)
-    hidden = []
-    if not args.wide and sys.stdout.isatty():
-        term = shutil.get_terminal_size((200, 40)).columns
-        for k in HIDE_ORDER:
-            if total() <= term:
-                break
-            if any(c == k for c, _ in cols):
-                cols = [c for c in cols if c[0] != k]
-                hidden.append(dict(COLUMNS)[k])
-    total = total()
-    print()
-    print("  ".join(paint(h.ljust(widths[k]), "bold") for k, h in cols))
-    for title, g, rows in groups:
-        label = "── %s (%d) " % (title, len(g))
+    total, hidden = 0, []
+    if groups:
+        cols = [c for c in COLUMNS if c[0] not in HIDE_ALWAYS]
+        if not any(v.ha for v in vms) and not any(r.get("ha") and r["ha"].sev == OPT
+                                                   for _, _, rows in groups for r in rows):
+            cols = [c for c in cols if c[0] != "ha"]        # no HA in use: no column
+        cols, widths, total, hidden = layout(
+            cols, [r for _, _, rows in groups for r in rows], args, HIDE_ORDER)
+        print()
+        print("  ".join(paint(h.ljust(widths[k]), "bold") for k, h in cols))
+        for title, g, rows in groups:
+            label = "── %s (%d) " % (title, len(g))
+            print(paint(label + "─" * max(0, total - len(label)), "hdr"))
+            for r in rows:
+                print("  ".join(r.get(k, C("")).render(widths[k]) for k, _ in cols).rstrip())
+    if cts:
+        cols = list(CT_COLUMNS)
+        if not any(c.docker for c in cts):
+            cols = [c for c in cols if c[0] != "docker"]
+        if not any(c.raw for c in cts):
+            cols = [c for c in cols if c[0] != "raw"]
+        if not any(c.ha for c in cts) and not any(r.get("ha") and r["ha"].sev == OPT
+                                                  for r in ct_rows):
+            cols = [c for c in cols if c[0] != "ha"]
+        cols, widths, ct_total, ct_hidden = layout(cols, ct_rows, args, CT_HIDE_ORDER)
+        hidden += [h for h in ct_hidden if h not in hidden]
+        total = max(total, ct_total)
+        print()
+        print("  ".join(paint(h.ljust(widths[k]), "bold") for k, h in cols))
+        label = "── Containers (%d) " % len(cts)
         print(paint(label + "─" * max(0, total - len(label)), "hdr"))
-        for r in rows:
+        for r in ct_rows:
             print("  ".join(r.get(k, C("")).render(widths[k]) for k, _ in cols).rstrip())
 
-    nbad = sum(1 for v in vms if any(s == BAD for s, _ in v.findings))
-    nopt = sum(1 for v in vms if not any(s == BAD for s, _ in v.findings)
-               and any(s == OPT for s, _ in v.findings))
-    npend = sum(1 for v in vms if v.pend_keys)
     print("─" * total)
-    print("%d VMs:  %s   %s   %s   %s" % (
-        len(vms), paint("✓ %d compliant" % (len(vms) - nbad - nopt), OK),
-        paint("~ %d optional only" % nopt, OPT), paint("✗ %d need changes" % nbad, BAD),
-        paint("⟳ %d pending reboot" % npend, PEND)))
-    print("CDISBK = disk cache / discard / iothread / ssd / balloon / KSM  (letter = ok, "
-          "✗ = must change, ~ = optional, · = n/a)")
-    print("Q! = VM runs an outdated QEMU binary   +Nu = unused disks   CPU * = not set "
-          "(default kvm64), +n = nested virtualisation")
-    if CLUSTER_NODES > 1 and NODE_CPUS:
+    if vms:
+        print(summary_line("VMs", vms, "reboot"))
+    if cts:
+        print(summary_line("CTs", cts, "restart"))
+    if vms:
+        print("CDISBK = disk cache / discard / iothread / ssd / balloon / KSM  (letter = ok, "
+              "✗ = must change, ~ = optional, · = n/a)")
+        print("Q! = VM runs an outdated QEMU binary   +Nu = unused disks   CPU * = not set "
+              "(default kvm64), +n = nested virtualisation")
+    if cts:
+        print("Mounts: mpN = volume (✗ not in backup), bind = host path, +Nu = unused   "
+              "Raw: aa = AppArmor off/hidden, cap = all capabilities, mnt = raw host mount, "
+              "dev = devices, map = UID map, mask = masked path")
+    if any(g.cur.get("lock") for g in list(vms) + list(cts)):
+        print("S: L = locked (backup, migrate, snapshot ...)")
+    if CLUSTER_NODES > 1 and NODE_CPUS and vms:
         print("Node CPUs: %s" % node_cpu_summary())
-    if probe and probe.ksm and probe.ksm[1]:
+    if probe and probe.ksm and probe.ksm[1] and vms:
         node, k = probe.ksm
         print("KSM on %s: %s, %.1f GiB shared (ksmtuned: %s)" % (
             node, "running" if k["running"] else "idle", k["shared"] / 2.0 ** 30, k["ksmtuned"]))
@@ -2421,6 +3376,7 @@ def print_report(vms, args, probe):
 # --------------------------------------------------------------------------
 
 def resolve_targets(targets, vms):
+    """IDs for VMID / name / short name / unique prefix (VMs and containers)."""
     ids = []
     for t in targets:
         tl = t.lower()
@@ -2439,7 +3395,7 @@ def resolve_targets(targets, vms):
                 sys.exit("'%s' is ambiguous: %s" % (
                     t, ", ".join("%d %s" % (v.vmid, v.name) for v in cand)))
         else:
-            sys.exit("No VM matches '%s'" % t)
+            sys.exit("No VM or container matches '%s'" % t)
     return list(dict.fromkeys(ids))
 
 
@@ -2587,7 +3543,7 @@ def plan_items(vm, storages, skip):
                     new.append(t)
             if not placed:
                 new.append(det["tag"])
-            add("tag", BAD if otags else OPT,
+            add("tag", tag_mismatch(otags, det["tag"], det["label"])[0] if otags else OPT,
                 "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
                 WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
 
@@ -2930,10 +3886,14 @@ def _wrap(label, text, width, indent=10):
 def explain(keys):
     width = min(shutil.get_terminal_size((100, 20)).columns, 100)
     if not keys:
-        print(paint("Checks", "bold") + "  (qmlint explain <check> for details)\n")
-        for k in CHECK_KEYS:
-            title, col, what = CHECK_INFO[k][:3]
-            print("  %-9s %-20s %s" % (k, title, trunc(what, max(20, width - 34))))
+        print(paint("Checks", "bold") + "  (qmlint explain <check> for details)")
+        for head, ks in (("VMs", VM_CHECK_KEYS), ("Containers", [
+                k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS])):
+            print("\n" + paint(head + (" (plus eol ostype tag unused onboot backup ha lock)"
+                                       if head == "Containers" else ""), "hdr"))
+            for k in ks:
+                title, col, what = CHECK_INFO[k][:3]
+                print("  %-9s %-20s %s" % (k, title, trunc(what, max(20, width - 34))))
         return 0
     rc = 0
     for k in keys:
@@ -2983,6 +3943,8 @@ def _ok_text(k, vm):
         return "started by HA"
     if k == "boot":
         return vm.nxt.get("boot", "")
+    if k == "lock":
+        return "no lock"
     if k in FLAG_OF_CHECK:
         if (getattr(vm, "flags", {}).get(FLAG_OF_CHECK[k]) or (OK,))[0] == NA:
             return "n/a"
@@ -3071,7 +4033,7 @@ def show_vm(vm, storages, probe):
         found.setdefault(key, []).append((sev, msg))
     import textwrap
     col = 27
-    for k in CHECK_KEYS:
+    for k in VM_CHECK_KEYS:
         title, cat = CHECK_INFO[k][0], CHECK_INFO[k][5]
         if k in IGNORE:
             print("  %s %-22s %s" % (paint("-", NA), title, paint("ignored by config", NA)))
@@ -3091,6 +4053,127 @@ def show_vm(vm, storages, probe):
     print()
 
 
+def _ct_ok_text(k, ct):
+    c = ct.nxt
+    mounts = ct_mounts(c)
+    if k == "eol":
+        det = ct.detected
+        if not det:
+            return "unknown (OS not readable)" if not ct.unmanaged else "unmanaged OS"
+        return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
+            else det["label"]
+    if k == "priv":
+        return "unprivileged"
+    if k == "nesting":
+        return "features: %s" % (c.get("features") or "none (not needed)")
+    if k == "docker":
+        return {True: "Docker, features ok", False: "no Docker"}.get(ct.docker,
+                                                                    "not checkable")
+    if k == "mpbackup":
+        vols = [m for m in mounts if m[3] == "volume"]
+        return "all %d volume mount points in backup" % len(vols) if vols else "no mount points"
+    if k == "bind":
+        return "no bind mounts"
+    if k == "raw":
+        return "%d information line(s)" % len(ct.raw) if ct.raw else "no raw lxc.* lines"
+    if k == "unused":
+        return "none"
+    if k == "lock":
+        return "no lock"
+    if k == "backup":
+        return ", ".join(ct.backup_jobs)
+    if k == "ha":
+        if not ct.ha:
+            return "not HA-managed"
+        return "HA-managed, %s" % (ct.ha_status or {}).get("state", ct.ha.get("state", "started"))
+    if k == "onboot" and ct.ha_active:
+        return "started by HA"
+    cell = ct.cells.get(CT_CELL_OF_CHECK.get(k, ""))
+    return cell.plain if cell is not None else ""
+
+
+def show_ct(ct):
+    """One container as a card: facts, every check with status and hint."""
+    import textwrap
+    width = min(shutil.get_terminal_size((100, 20)).columns, 110)
+    c = ct.nxt
+    print(paint(ct.name, "bold") + "  " + paint("(CT %d · %s · %s · %s)" % (
+        ct.vmid, ct.node, ct.status, "unprivileged" if c.get("unprivileged") == "1"
+        else "privileged"), NA))
+    print("─" * min(width, 78))
+    if ct.error:
+        print(paint("✗ " + ct.error, BAD))
+        return
+    det = ct.detected
+    src = {"proc": "read from the running CT", "disk": "read from the ZFS subvol"}.get(
+        ct.os_source, "")
+    osline = (det["label"] + ("  · " + src if src else "")) if det else \
+        ("unmanaged" if ct.unmanaged else "unknown")
+    facts = [("OS", osline + "  · ostype %s" % c.get("ostype", "?")),
+             ("Tags", ", ".join(ct.tags) or "–"),
+             ("Resources", "cores %s · %s MB RAM · %s MB swap" % (
+                 c.get("cores", "all"), c.get("memory", "512"), c.get("swap", "512"))),
+             ("Features", c.get("features") or "–"),
+             ("Docker", {True: "yes (dockerd found)", False: "no"}.get(ct.docker,
+                                                                       "not checkable")),
+             ("Rootfs", c.get("rootfs", "?"))]
+    for i, (key, vol, opts, kind) in enumerate(ct_mounts(c)):
+        facts.append(("Mounts" if i == 0 else "", "%s %s -> %s [%s]%s" % (
+            key, vol, opts.get("mp", "?"), kind, "".join(
+                " %s=%s" % (k, opts[k]) for k in ("backup", "shared", "size") if k in opts))))
+    for k in sorted(k for k in c if re.match(r"^unused\d+$", k)):
+        facts.append(("", "%s %s (not attached)" % (k, c[k])))
+    for i, k in enumerate(sorted(k for k in c if re.match(r"^dev\d+$", k))):
+        facts.append(("Devices" if i == 0 else "", "%s %s" % (k, c[k])))
+    for i, (k, v) in enumerate(ct.raw):
+        facts.append(("Raw config" if i == 0 else "", "%s: %s" % (k, v)))
+    facts.append(("Boot", "start at boot: %s · startup: %s" % (
+        "yes" if c.get("onboot") == "1" else "no", c.get("startup") or "–")))
+    facts.append(("Backup", ", ".join(ct.backup_jobs) or "no job"))
+    if ct.ha:
+        st = ct.ha_status or {}
+        facts.append(("HA", " · ".join(["requested %s" % ct.ha.get("state", "started")] +
+                                       (["state %s on %s" % (st.get("state", "?"),
+                                                              st.get("node", "?"))] if st else [])
+                                       + ct.ha_rules)))
+    if ct.replication:
+        facts.append(("Replication", ", ".join(ct.replication)))
+    if ct.pend_keys:
+        facts.append(("Pending", paint(", ".join(sorted(ct.pend_keys)) +
+                                       "  (applies at the next restart)", PEND)))
+    for label, text in facts:
+        print("%s %s" % (paint(label.ljust(11), "bold"), text))
+
+    print()
+    print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   - ignored "
+                                          "by config   · information", NA))
+    found = {}
+    for key, sev, msg in ct.keyed:
+        found.setdefault(key, []).append((sev, msg))
+    col = 27
+    for k in CT_CHECK_KEYS:
+        title = CHECK_INFO[k][0]
+        if k in IGNORE:
+            print("  %s %-22s %s" % (paint("-", NA), title, paint("ignored by config", NA)))
+            continue
+        items = found.get(k) or [(OK, _ct_ok_text(k, ct))]
+        for sev, msg in sorted(items, key=lambda x: -RANK[x[0]]):
+            sym = {BAD: "✗", OPT: "~"}.get(sev, "✓")
+            lines = textwrap.wrap(msg, max(30, width - col)) or [""]
+            print("  %s %-22s %s" % (paint(sym, sev), title,
+                                     lines[0] if sev in (BAD, OPT) else paint(lines[0], NA)))
+            for l in lines[1:]:
+                print(" " * col + l)
+            if sev in (BAD, OPT):
+                print(" " * col + paint("→ manual, see: qmlint explain %s" % k, NA))
+        if k == "raw":
+            for line in ct.info:
+                for j, l in enumerate(textwrap.wrap(line, max(30, width - col)) or [""]):
+                    print(("  %s %-22s " % (paint("·", NA), "") if j == 0 else " " * col) +
+                          paint(l, NA))
+    print()
+
+
 # --------------------------------------------------------------------------
 # Config file
 # --------------------------------------------------------------------------
@@ -3104,6 +4187,11 @@ CONFIG_TEMPLATE = """\
 #enabled = yes
 # Proxy for the update check (otherwise the https_proxy environment variable is used)
 #proxy = http://proxy.example.local:3128
+
+[collect]
+# Data of other cluster nodes: qmlint runs itself there over SSH (root keys between
+# cluster nodes, as PVE uses for migration). 'no' = use the API instead (slower).
+#ssh = yes
 
 [storage]
 # Storage media for storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS, dir).
@@ -3123,8 +4211,10 @@ CONFIG_TEMPLATE = """\
 
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
-#   agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
-#   iothread ssd balloon ksm cd nic boot onboot backup ha
+#   VMs: agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
+#        iothread ssd balloon ksm cd nic boot onboot backup ha lock
+#   CTs: priv nesting docker mpbackup bind raw (plus eol ostype tag unused onboot
+#        backup ha lock)
 #ignore = ssd, ksm
 # Storage types on which cache=writeback is accepted besides cache=none
 #cache_writeback = rbd
@@ -3177,6 +4267,11 @@ def load_config(path):
         except ValueError:
             warn("[update] enabled must be yes/no")
         UPDATE_CFG["proxy"] = (u.get("proxy") or "").strip() or None
+    if cp.has_section("collect"):
+        try:
+            COLLECT_CFG["ssh"] = cp["collect"].getboolean("ssh", True)
+        except ValueError:
+            warn("[collect] ssh must be yes/no")
     if cp.has_section("storage"):
         for k, v in cp["storage"].items():
             v = v.strip().lower()
@@ -3505,6 +4600,9 @@ def offer_update(upd, args, explicit=False):
 
 def main():
     global USE_COLOR, WIDE
+    if len(sys.argv) == 3 and sys.argv[1] == "--_collect":     # remote side of ssh_collect
+        collect_node(json.loads(sys.argv[2]))
+        return
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
                   "--hdd-storage", "--name-width", "--workers"}
@@ -3549,7 +4647,11 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", help="details + findings per VM")
     ap.add_argument("--no-agent", action="store_true", help="skip guest agent queries (faster)")
     ap.add_argument("--refresh", action="store_true",
-                    help="re-detect storage media instead of using the 24 h cache")
+                    help="re-detect storage media and node CPUs instead of using the 24 h cache")
+    ap.add_argument("--vm", action="store_true", help="only VMs (no containers)")
+    ap.add_argument("--ct", action="store_true", help="only containers (no VMs)")
+    ap.add_argument("--no-ssh", action="store_true",
+                    help="collect data of other nodes via the API instead of SSH (slower)")
     ap.add_argument("--fqdn", action="store_true", help="show full VM names")
     ap.add_argument("--wide", action="store_true",
                     help="show everything unshortened: FQDN, full boot order, all disk "
@@ -3667,26 +4769,45 @@ def main():
             sys.exit("pvesh failed: %s (run as root on a cluster node)" % e)
         raise e
     vms, storages, probe = result["data"]
+    cts = getattr(probe, "cts", [])
     print_collected(probe)
+    if args.vm and not args.ct:
+        cts = []
+    elif args.ct and not args.vm:
+        vms = []
+    if args.fix is not None and not args.fix and not args.targets:
+        cts = []                         # '--fix' for everything: fixes are for VMs only
 
     targets = list(args.targets) + list(args.fix or [])
     if command == "show" and args.fix is not None:
         sys.exit("'qmlint show' only displays; use 'qmlint --fix <vm>' to change things.")
     if command == "show" and not targets:
-        sys.exit("Usage: qmlint show <vm> [<vm> ...]")
-    ids = resolve_targets(targets, vms) if targets else [v.vmid for v in vms]
-    shown = [v for v in vms if v.vmid in ids]
-    for v in shown:
-        assess(v, storages)
+        sys.exit("Usage: qmlint show <vm|ct> [...]")
+    guests = list(vms) + list(cts)
+    ids = resolve_targets(targets, guests) if targets else [g.vmid for g in guests]
+    shown = [g for g in guests if g.vmid in ids]
+    for g in shown:
+        if g.kind == "lxc":
+            assess_ct(g, storages)
+        else:
+            assess(g, storages)
     if command == "show":
         print()
-        for v in sorted(shown, key=lambda v: ids.index(v.vmid)):
-            show_vm(v, storages, probe)
+        for g in sorted(shown, key=lambda g: ids.index(g.vmid)):
+            if g.kind == "lxc":
+                show_ct(g)
+            else:
+                show_vm(g, storages, probe)
     else:
-        print_report(shown, args, probe)
+        print_report([g for g in shown if g.kind == "qemu"], args, probe,
+                     [g for g in shown if g.kind == "lxc"])
 
     if args.fix is not None:
-        run_fix(shown, storages, args, set(ids))
+        fix_vms = [g for g in shown if g.kind == "qemu"]
+        if any(g.kind == "lxc" for g in shown):
+            print(paint("Containers: --fix does not change containers yet - see the hints "
+                        "above (qmlint show <ct>).", OPT))
+        run_fix(fix_vms, storages, args, set(g.vmid for g in fix_vms))
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

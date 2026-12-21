@@ -34,13 +34,14 @@ Requirements: Proxmox VE 7+ (Python 3 and OpenSSH are part of every installation
 ## Usage
 
 ```bash
-qmlint                          # report for all VMs of the cluster
-qmlint -v                       # + details and findings per VM
-qmlint dc1 105                  # only some VMs (VMID, name, short hostname or unique prefix)
+qmlint                          # report for all VMs and containers of the cluster
+qmlint -v                       # + details and findings per VM / CT
+qmlint dc1 105                  # only some guests (VMID, name, short hostname or unique prefix)
+qmlint --vm / --ct              # only VMs / only containers
 qmlint --wide                   # nothing shortened (FQDN, full boot order, all columns)
 qmlint --refresh                # re-detect SSD/HDD storages (otherwise cached for 24 h)
 
-qmlint show dc1                 # one VM in detail: facts, every check, how to fix each finding
+qmlint show dc1                 # one VM/CT in detail: facts, every check, how to fix each finding
 qmlint explain                  # list of all checks
 qmlint explain discard          # what a check means, why it matters, how to fix it
 
@@ -56,7 +57,14 @@ option, start at boot, OS type, OS tag, ISO eject, SCSI controller where no driv
 risk, machine version pinning for Windows). Disk bus, NIC model, machine type, CPU type and
 firmware are reported but never changed automatically. On running VMs most changes become
 *pending* and apply at the next full stop/start (`--now` does that for you, with a separate
-confirmation and without ever forcing a stop).
+confirmation and without ever forcing a stop). Containers are reported, but `--fix` does not
+change them yet.
+
+**Other nodes** are read over SSH: qmlint runs itself on each node (`ssh root@<node> python3 -`,
+the root keys PVE sets up between cluster nodes) and collects what only that node can see -
+guest agents, QEMU/CT processes, storage media, CPU flags - in one connection per node. If
+SSH does not work, that node is read via the API (slower) and qmlint says so; offline nodes
+are skipped. `--no-ssh` or `[collect] ssh = no` uses the API only.
 
 ### What is checked
 
@@ -70,6 +78,23 @@ confirmation and without ever forcing a stop).
 | CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
 | Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job |
 | HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
+| S | `L` = lock left in the config (backup, migrate, snapshot ...), VMs and CTs |
+
+### Containers
+
+The OS is read from `/etc/os-release` inside the CT - no agent needed: running CTs through
+their process, stopped CTs on ZFS from the subvol, CTs on other nodes over SSH. Stopped CTs on
+LVM-thin/Ceph show `?` (the OS tag is used for the end-of-life hint).
+
+| Check | Rule |
+|---|---|
+| OS / OSType / OS tag | end of life, `ostype` matches the OS (PVE configures network/hostname by it), OS tag like for VMs; `ostype: unmanaged` skips these |
+| Priv | privileged CT ✗ (root in the CT = root on the host) |
+| Features | `nesting=1` missing on unprivileged systemd distros (Debian 12+, Ubuntu 22.04+, RHEL 9+ ...) ~; nesting on a privileged CT ✗ |
+| Docker | shown if `dockerd` exists; ✗ if `nesting=1` (and `keyctl=1` on unprivileged CTs) is missing |
+| Mounts | volume mount point without `backup=1` ✗ (silently not backed up); bind mount: ~ single node, ✗ in a cluster without `shared=1`, ~ with it; unused volumes `+Nu` |
+| Raw | `lxc.apparmor.profile: unconfined` / empty `lxc.cap.drop` ~; device lines and UID maps as information (with the `devN:` replacement) |
+| OnB / Bkp / HA | as for VMs |
 
 ### CPU type rules
 

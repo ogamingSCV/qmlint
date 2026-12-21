@@ -69,7 +69,7 @@ class TestShow(unittest.TestCase):
             self.assertIn(s, self.out)
 
     def test_every_check_listed_once_at_least(self):
-        for k in Q.CHECK_KEYS:
+        for k in Q.VM_CHECK_KEYS:
             self.assertIn(Q.CHECK_INFO[k][0], self.out, k)
 
     def test_findings_with_fix_hints(self):
@@ -99,7 +99,7 @@ class TestShow(unittest.TestCase):
     def test_usage_errors(self):
         p = run(self.c, "show")
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("Usage: qmlint show <vm>", p.stderr)
+        self.assertIn("Usage: qmlint show <vm|ct>", p.stderr)
         p = run(self.c, "show", "dc10", "--fix")
         self.assertNotEqual(p.returncode, 0)
 

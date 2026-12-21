@@ -139,5 +139,21 @@ class TestRelease(unittest.TestCase):
                 self.assertEqual(f.read().strip(), Q.__version__)
 
 
+
+class TestTagMismatch(unittest.TestCase):
+    def test_version_missing_is_optional(self):
+        for tags, exp in ((["debian"], "debian13"), (["ubuntu"], "ubuntu26"),
+                          (["deb"], "debian12"), (["windows"], "win2k22"),
+                          (["almalinux"], "alma9"), (["alpine"], "alpine3.22")):
+            self.assertEqual(Q.tag_mismatch(tags, exp, "x")[0], Q.OPT, tags)
+        self.assertIn("without version -> 'debian13'", Q.tag_mismatch(["debian"], "debian13",
+                                                                       "Debian 13")[1])
+
+    def test_wrong_is_bad(self):
+        for tags, exp in ((["debian12"], "debian13"), (["ubuntu"], "debian13"),
+                          (["debian", "debian12"], "debian13"), (["win2k19"], "win2k22")):
+            self.assertEqual(Q.tag_mismatch(tags, exp, "x")[0], Q.BAD, tags)
+
+
 if __name__ == "__main__":
     unittest.main()
