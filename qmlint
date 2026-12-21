@@ -35,8 +35,10 @@ unique name prefix. Ambiguous matches are refused.
 discard, iothread, ssd (by storage media), boot order, agent flag, onboot,
 ostype, OS tag, eject ISO, and pins unpinned Windows VMs to the machine
 version they are running right now. Disk bus, NIC model, machine type and
-firmware are only reported. On running VMs most changes become pending
-(next full stop/start); tags, onboot and CD changes apply immediately.
+firmware are only reported. Containers: ostype, OS tag, onboot, backup=1 on
+mount points, nesting / keyctl features; privileged CTs are only reported.
+On running guests most changes become pending (next full stop/start);
+tags, onboot and CD changes apply immediately.
 
 Colors: green = compliant   yellow = optional   red = must change
         magenta = pending change (old→new)   grey = n/a / unknown
@@ -152,6 +154,8 @@ CAT_DESC = {
     "onboot": "start at boot (prod/test tags)", "ostype": "OS type from guest agent",
     "tag": "OS tag from guest agent", "cdrom": "eject ISOs",
     "machinepin": "pin Windows machine version",
+    "mpbackup": "CT mount points: backup=1", "nesting": "CT nesting=1 (systemd distros)",
+    "keyctl": "CT keyctl=1 + nesting=1 (Docker)",
 }
 
 # Check names usable in [checks] ignore = ... (config file)
@@ -172,7 +176,8 @@ FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "bal
                  "ksm": "K"}
 FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", "ssd": "ssd",
                 "boot": "boot", "agent": "agent", "onboot": "onboot", "ostype": "ostype",
-                "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin"}
+                "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin",
+                "mpbackup": "mpbackup", "nesting": "nesting", "docker": "keyctl"}
 # Texts for 'qmlint explain' and 'qmlint show': title, column, what, why, how to fix, --fix category
 CHECK_INFO = {
     "agent": ("Guest agent", "Guest OS / agent",
@@ -325,20 +330,22 @@ CHECK_INFO = {
                 "Fedora, Arch, openSUSE) have nesting=1; privileged CTs do not.",
                 "Recent systemd needs nesting for its sandboxing - without it services fail and "
                 "logins are slow. On privileged CTs nesting exposes more of /proc and /sys.",
-                "'pct set <id> --features nesting=1' (takes effect after a restart).", None),
+                "'pct set <id> --features nesting=1' (takes effect after a restart).",
+                "nesting"),
     "docker": ("Docker in CT", "Docker",
                "CTs with Docker have the features it needs: nesting=1, and keyctl=1 on "
                "unprivileged CTs.",
                "Without them Docker fails to start containers. Proxmox recommends running Docker "
                "in a VM (kernel/AppArmor updates can break Docker in LXC); qmlint only shows it.",
-               "'pct set <id> --features nesting=1,keyctl=1', then restart the CT.", None),
+               "'pct set <id> --features nesting=1,keyctl=1', then restart the CT. A "
+               "privileged CT has to become unprivileged first.", "keyctl"),
     "mpbackup": ("Mount point backup", "Mounts",
                  "Volume mount points (mp0, mp1, ...) have backup=1.",
                  "vzdump always backs up the rootfs, but mount points only with backup=1. The "
                  "GUI ticks it, the API, pct and automation do not - data is silently missing "
                  "from every backup.",
                  "'pct set <id> --mpN <volume>,mp=<path>,backup=1' (same values plus backup=1). "
-                 "Leave it off only for deliberate cache/scratch volumes.", None),
+                 "Leave it off only for deliberate cache/scratch volumes.", "mpbackup"),
     "bind": ("Bind mounts", "Mounts",
              "No host directories mounted into CTs; in clusters at least shared=1 when the path "
              "exists on every node.",
@@ -359,7 +366,8 @@ HIDE_ALWAYS = set()
 UPDATE_CFG = {"enabled": True, "proxy": None}
 
 FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
-                  "onboot", "ostype", "tag", "cdrom", "machinepin"]
+                  "onboot", "ostype", "tag", "cdrom", "machinepin", "mpbackup", "nesting",
+                  "keyctl"]
 
 # --------------------------------------------------------------------------
 # Output helpers
@@ -2944,14 +2952,16 @@ def evaluate_ct(ct, conf, storages):
 
     # Docker
     ck[0] = "docker"
-    if ct.docker:
-        need = (["nesting=1"] if not nesting else []) + \
-            (["keyctl=1"] if unpriv and not keyctl else [])
+    if ct.docker and not unpriv:
+        cells["docker"] = C("✗", BAD)
+        add(BAD, "Docker in a privileged CT -> make it unprivileged, then features: "
+                 "nesting=1,keyctl=1 (Docker belongs in a VM)")
+    elif ct.docker:
+        need = (["nesting=1"] if not nesting else []) + (["keyctl=1"] if not keyctl else [])
         if need:
             cells["docker"] = C("✗", BAD)
-            add(BAD, "Docker found, but %s missing -> features: %s" % (
-                " and ".join(need), ",".join(
-                    ["nesting=1"] + (["keyctl=1"] if unpriv else []))))
+            add(BAD, "Docker found, but %s missing -> features: nesting=1,keyctl=1" %
+                " and ".join(need))
         else:
             cells["docker"] = C("✓", OK)
     elif ct.docker is None and not unmanaged:
@@ -3271,7 +3281,7 @@ def summary_line(what, gs, pend_word):
                and any(s == OPT for s, _ in g.findings))
     npend = sum(1 for g in gs if g.pend_keys)
     return "%d %s:  %s   %s   %s   %s" % (
-        len(gs), what, paint("✓ %d compliant" % (len(gs) - nbad - nopt), OK),
+        len(gs), what if len(gs) != 1 else what[:-1], paint("✓ %d compliant" % (len(gs) - nbad - nopt), OK),
         paint("~ %d optional only" % nopt, OPT), paint("✗ %d need changes" % nbad, BAD),
         paint("⟳ %d pending %s" % (npend, pend_word), PEND))
 
@@ -3429,8 +3439,14 @@ WHY = {
     "machinepin": "pins the version the VM runs now, so QEMU upgrades never change the "
                   "virtual hardware (Windows would see new devices)",
     "cdrom": "an attached ISO keeps its storage in use and can block migration",
+    "ct_ostype": "PVE writes network and hostname settings for this distro at every start",
+    "mpbackup": "volume mount points are only backed up with backup=1 - this data is "
+                "missing from every backup so far",
+    "nesting": "systemd in this distro needs nesting for its sandboxing (failing services, "
+               "slow logins otherwise)",
+    "keyctl": "Docker in an unprivileged CT needs keyctl (and nesting) to start containers",
 }
-# categories whose change applies immediately on a running VM
+# categories whose change applies immediately on a running guest
 IMMEDIATE = {"onboot", "tag", "cdrom"}
 
 
@@ -3454,8 +3470,93 @@ def _disk_op(key, fn):
     return op
 
 
+def _feat_op(**want):
+    """Set container features (nesting=1, keyctl=1), keeping the others."""
+    def op(conf):
+        first, o = parse_opts(conf.get("features") or "")
+        o.update(want)
+        conf["features"] = build_opts(first, o)
+    return op
+
+
+def _tag_item(g, conf, add):
+    det = g.detected
+    tags = parse_tags(conf.get("tags"))
+    otags = os_tags(tags)
+    if otags == [det["tag"]]:
+        return
+    new, placed = [], False
+    for t in tags:
+        if t in otags:
+            if not placed:
+                new.append(det["tag"])
+                placed = True
+        else:
+            new.append(t)
+    if not placed:
+        new.append(det["tag"])
+    add("tag", tag_mismatch(otags, det["tag"], det["label"])[0] if otags else OPT,
+        "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
+        WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
+
+
+def _onboot_item(g, conf, add):
+    if g.ha_active:                     # HA starts HA guests itself
+        return
+    on = conf.get("onboot") == "1"
+    if g.env == "nonprod" and on:
+        add("onboot", OPT, "onboot: yes → no", WHY["onboot_off"], _set_op("onboot", "0"))
+    elif g.env != "nonprod" and not on:
+        add("onboot", BAD if g.env == "prod" else OPT, "onboot: no → yes",
+            WHY["onboot_prod"] if g.env == "prod" else WHY["onboot"], _set_op("onboot", "1"))
+
+
+def plan_ct_items(ct, skip):
+    """Fixable changes for one container (same rules as evaluate_ct)."""
+    conf = ct.nxt
+    items, warns = [], []
+    add = lambda *a, **kw: items.append(FixItem(ct, *a, **kw))
+    det = ct.detected
+    unpriv = conf.get("unprivileged") == "1"
+    if "ostype" not in skip and det and not ct.unmanaged:
+        exp = CT_OSTYPE.get(det.get("id"))
+        if exp and conf.get("ostype") != exp:
+            add("ostype", BAD, "ostype: %s → %s (%s)" % (conf.get("ostype", "?"), exp,
+                                                        det["label"]),
+                WHY["ct_ostype"], _set_op("ostype", exp))
+    if "tag" not in skip and det and det.get("tag") and not ct.unmanaged:
+        _tag_item(ct, conf, add)
+    if "mpbackup" not in skip:
+        for key, vol, opts, kind in ct_mounts(conf):
+            if kind == "volume" and not _truthy(opts.get("backup", 0)):
+                add("mpbackup", BAD, "%s: backup=1 (%s -> %s)" % (key, vol, opts.get("mp", "?")),
+                    WHY["mpbackup"], _disk_op(key, lambda x: x.__setitem__("backup", "1")))
+    feats = parse_opts(conf.get("features") or "")[1]
+    on = lambda f: str(feats.get(f, "0")) not in ("0", "")
+    oid, major = ct.os_id_major()
+    minv = CT_SYSTEMD.get(oid)
+    systemd = minv is not None and (minv == 0 or (str(major or "").isdigit()
+                                                  and int(major) >= minv))
+    docker_fix = ct.docker and unpriv and not (on("keyctl") and on("nesting"))
+    if "keyctl" not in skip and docker_fix:
+        add("keyctl", BAD, "features: keyctl=1,nesting=1 (Docker)", WHY["keyctl"],
+            _feat_op(keyctl="1", nesting="1"))
+    elif ("nesting" not in skip and unpriv and systemd and not on("nesting")
+          and not ct.unmanaged):
+        add("nesting", OPT, "features: nesting=1 (%s)" % (det["label"] if det else oid),
+            WHY["nesting"], _feat_op(nesting="1"))
+    if not unpriv:
+        warns.append("privileged CT - convert manually (backup + restore with "
+                     "--unprivileged 1)")
+    if "onboot" not in skip:
+        _onboot_item(ct, conf, add)
+    return items, warns
+
+
 def plan_items(vm, storages, skip):
-    """All fixable changes for one VM as separate items (+ warnings for manual work)."""
+    """All fixable changes for one guest as separate items (+ warnings for manual work)."""
+    if vm.kind == "lxc":
+        return plan_ct_items(vm, skip)
     conf = vm.nxt
     items, warns = [], []
     add = lambda *a, **kw: items.append(FixItem(vm, *a, **kw))
@@ -3530,22 +3631,7 @@ def plan_items(vm, storages, skip):
                 WHY["ostype"], _set_op("ostype", det["ostype"]))
 
     if "tag" not in skip and det and det.get("tag") and not vm.exempt:
-        tags = parse_tags(conf.get("tags"))
-        otags = os_tags(tags)
-        if otags != [det["tag"]]:
-            new, placed = [], False
-            for t in tags:
-                if t in otags:
-                    if not placed:
-                        new.append(det["tag"])
-                        placed = True
-                else:
-                    new.append(t)
-            if not placed:
-                new.append(det["tag"])
-            add("tag", tag_mismatch(otags, det["tag"], det["label"])[0] if otags else OPT,
-                "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
-                WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
+        _tag_item(vm, conf, add)
 
     if "machinepin" not in skip and vm.family == "windows":
         base, ver, mopts = parse_machine(conf.get("machine"))
@@ -3560,14 +3646,8 @@ def plan_items(vm, storages, skip):
                 warns.append("machine version not pinned and VM is stopped - start it once and "
                              "re-run to pin the running version")
 
-    if "onboot" not in skip and not vm.ha_active:   # HA starts HA VMs itself
-        on = conf.get("onboot") == "1"
-        if vm.env == "nonprod" and on:
-            add("onboot", OPT, "onboot: yes → no", WHY["onboot_off"], _set_op("onboot", "0"))
-        elif vm.env != "nonprod" and not on:
-            add("onboot", BAD if vm.env == "prod" else OPT, "onboot: no → yes",
-                WHY["onboot_prod"] if vm.env == "prod" else WHY["onboot"],
-                _set_op("onboot", "1"))
+    if "onboot" not in skip:
+        _onboot_item(vm, conf, add)
 
     if "cdrom" not in skip:
         for d in cds:
@@ -3639,7 +3719,8 @@ def interactive_select(items):
             if it.note:
                 print("   " + paint("note:   " + it.note, OPT))
             if v.status == "running" and it.cat not in IMMEDIATE:
-                print("   " + paint("pending until the next full stop/start", PEND))
+                print("   " + paint("pending until the next %s" % (
+                    "full stop/start" if v.kind == "qemu" else "restart"), PEND))
             k = ask_key("   Apply? [y/N/q] ")
             if k == "q":
                 print("Stopped asking - continuing with the %d accepted change(s)." % len(accepted))
@@ -3657,11 +3738,15 @@ def confirm(prompt):
     return ans.strip() == "yes"
 
 
+def api_base(g):
+    return "/nodes/%s/%s/%d" % (g.node, g.kind, g.vmid)
+
+
 def wait_status(vm, want, timeout):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            st = (pvesh("get", "/nodes/%s/qemu/%d/status/current" % (vm.node, vm.vmid)) or {})
+            st = (pvesh("get", api_base(vm) + "/status/current") or {})
             if st.get("status") == want:
                 return True
         except PveshError:
@@ -3671,24 +3756,26 @@ def wait_status(vm, want, timeout):
 
 
 def power_cycle(vm, timeout):
-    base = "/nodes/%s/qemu/%d" % (vm.node, vm.vmid)
+    base = api_base(vm)
+    what = "VM" if vm.kind == "qemu" else "CT"
     print("  %d %s: shutdown (timeout %ss) ..." % (vm.vmid, vm.name, timeout))
     try:
         pvesh("create", base + "/status/shutdown", {"timeout": timeout}, timeout=timeout + 60)
     except PveshError as e:
-        print(paint("    shutdown failed: %s - VM left running, changes stay pending" % e, BAD))
+        print(paint("    shutdown failed: %s - %s left running, changes stay pending" % (e, what),
+                    BAD))
         return False
     if not wait_status(vm, "stopped", timeout + 30):
-        print(paint("    VM did not stop - not forced, changes stay pending", BAD))
+        print(paint("    %s did not stop - not forced, changes stay pending" % what, BAD))
         return False
     print("    stopped, starting ...")
     try:
         pvesh("create", base + "/status/start", timeout=180)
     except PveshError as e:
-        print(paint("    START FAILED: %s - check the VM now!" % e, BAD))
+        print(paint("    START FAILED: %s - check the %s now!" % (e, what), BAD))
         return False
     if not wait_status(vm, "running", 120):
-        print(paint("    VM not running after start - check the VM now!", BAD))
+        print(paint("    %s not running after start - check the %s now!" % (what, what), BAD))
         return False
     print(paint("    running again", OK))
     return True
@@ -3725,7 +3812,7 @@ def choose_categories(sel, storages, skip):
     print()
     print(paint("═══ Fix categories ═══", "hdr"))
     for n, c in enumerate(avail, 1):
-        print("  %2d) %-11s %-38s %3d VM(s), %3d change(s)" % (
+        print("  %2d) %-11s %-38s %3d guest(s), %3d change(s)" % (
             n, c, CAT_DESC.get(c, ""), count[c][0], count[c][1]))
     try:
         ans = input("Select numbers or names, comma-separated (Enter aborts): ").strip()
@@ -3802,19 +3889,24 @@ def run_fix(vms, storages, args, ids):
             print("   + " + d)
         for w in warns:
             print("   " + paint("! " + w, OPT))
+        what = "VM" if v.kind == "qemu" else "CT"
         if v.vmid in lazy and v.status == "running" and not args.now:
-            print("   " + paint("→ VM is running: most changes become pending until a full "
-                                "stop/start", PEND))
+            print("   " + paint("→ %s is running: most changes become pending until a %s" % (
+                what, "full stop/start" if v.kind == "qemu" else "restart"), PEND))
         if v in restart:
-            print("   " + paint("→ --now: VM will be SHUT DOWN and STARTED (separate "
-                                "confirmation)", "warn"))
+            print("   " + paint("→ --now: %s will be SHUT DOWN and STARTED (separate "
+                                "confirmation)" % what, "warn"))
     if not todo and not restart:
-        print("Nothing to change for the selected VM(s).")
+        print("Nothing to change for the selected guest(s).")
         return
     print()
     nchg = sum(len(p[2]) for p in todo)
-    print("Summary: %d VM(s) with %d change(s)   (manual items like disk bus, NIC model, "
-          "machine type, firmware are not touched)" % (len(todo), nchg))
+    nvm = sum(1 for p in todo if p[0].kind == "qemu")
+    nct = len(todo) - nvm
+    print("Summary: %s with %d change(s)   (manual items like disk bus, NIC model, machine "
+          "type, firmware, privileged CTs are not touched)" % (
+              ", ".join(x for x in ("%d VM(s)" % nvm if nvm or not nct else "",
+                                    "%d CT(s)" % nct if nct else "") if x), nchg))
 
     if not confirm("Type 'yes' to apply these changes (anything else aborts): "):
         print("Aborted, nothing changed.")
@@ -3823,7 +3915,7 @@ def run_fix(vms, storages, args, ids):
     changed_ids = []
     for v, changes, desc, warns in todo:
         try:
-            pvesh("set", "/nodes/%s/qemu/%d/config" % (v.node, v.vmid), changes)
+            pvesh("set", api_base(v) + "/config", changes)
             print(paint("  ✓ %d %s updated" % (v.vmid, v.name), OK))
             changed_ids.append(v.vmid)
         except PveshError as e:
@@ -3833,38 +3925,41 @@ def run_fix(vms, storages, args, ids):
         really = []
         for v in restart:
             try:
-                p = pvesh("get", "/nodes/%s/qemu/%d/pending" % (v.node, v.vmid)) or []
+                p = pvesh("get", api_base(v) + "/pending") or []
                 if any("pending" in i or i.get("delete") for i in p):
                     really.append(v)
             except PveshError:
                 really.append(v)
         if really:
             print()
-            print(paint("!!! WARNING: --now will SHUT DOWN and START these running VMs "
+            print(paint("!!! WARNING: --now will SHUT DOWN and START these running guests "
                         "(service downtime) !!!", "warn"))
             for v in really:
                 print(paint("    %d %s on %s%s" % (v.vmid, v.name, v.node,
                                                  "  (HA-managed: stop/start go through the HA "
                                                  "manager, takes a bit longer)" if v.ha else ""),
                             "warn"))
-            print("    Clean shutdown via ACPI/guest agent, timeout %ss, never forced. "
-                  "If a VM does not stop, it stays running with pending changes."
-                  % args.shutdown_timeout)
-            if confirm("Type 'yes' to shut down and restart these VMs now: "):
+            print("    Clean shutdown (VMs via ACPI/guest agent, CTs via their init), timeout "
+                  "%ss, never forced. If a guest does not stop, it stays running with pending "
+                  "changes." % args.shutdown_timeout)
+            if confirm("Type 'yes' to shut down and restart these guests now: "):
                 for v in really:
                     power_cycle(v, args.shutdown_timeout)
                     changed_ids.append(v.vmid)
             else:
-                print("Restart skipped, changes stay pending until the next full stop/start.")
+                print("Restart skipped, changes stay pending until the next stop/start.")
 
     if changed_ids:
         print()
         print(paint("═══ State after changes ═══", "hdr"))
         vms2, st2, probe2 = gather(args, only_ids=set(changed_ids))
+        cts2 = getattr(probe2, "cts", [])
         print_collected(probe2)
         for v in vms2:
             assess(v, st2)
-        print_report(vms2, args, probe2)
+        for c in cts2:
+            assess_ct(c, st2)
+        print_report(vms2, args, probe2, cts2)
 
 
 # --------------------------------------------------------------------------
@@ -4092,7 +4187,7 @@ def _ct_ok_text(k, ct):
     return cell.plain if cell is not None else ""
 
 
-def show_ct(ct):
+def show_ct(ct, storages):
     """One container as a card: facts, every check with status and hint."""
     import textwrap
     width = min(shutil.get_terminal_size((100, 20)).columns, 110)
@@ -4147,6 +4242,7 @@ def show_ct(ct):
     print()
     print(paint("Checks", "bold") + paint("   ✓ ok   ~ optional   ✗ must change   - ignored "
                                           "by config   · information", NA))
+    fixable = set(i.cat for i in plan_ct_items(ct, set())[0])
     found = {}
     for key, sev, msg in ct.keyed:
         found.setdefault(key, []).append((sev, msg))
@@ -4165,7 +4261,10 @@ def show_ct(ct):
             for l in lines[1:]:
                 print(" " * col + l)
             if sev in (BAD, OPT):
-                print(" " * col + paint("→ manual, see: qmlint explain %s" % k, NA))
+                cat = CHECK_INFO[k][5]
+                hint = ("→ qmlint --fix %s --only %s" % (ct.short, cat) if cat and cat in fixable
+                        else "→ manual, see: qmlint explain %s" % k)
+                print(" " * col + paint(hint, NA))
         if k == "raw":
             for line in ct.info:
                 for j, l in enumerate(textwrap.wrap(line, max(30, width - col)) or [""]):
@@ -4631,7 +4730,7 @@ def main():
                ". More: 'qmlint show <vm>' (one VM in detail), 'qmlint explain [check]'.")
     ap.add_argument("targets", nargs="*", help="limit report (and fix) to these VMs")
     ap.add_argument("--fix", nargs="*", metavar="VM",
-                    help="plan and apply safe fixes (all VMs, or the given ones)")
+                    help="plan and apply safe fixes (all VMs and CTs, or the given ones)")
     ap.add_argument("--now", action="store_true",
                     help="with --fix: shut down + start running VMs so changes take effect")
     ap.add_argument("-i", "--interactive", action="store_true",
@@ -4775,8 +4874,6 @@ def main():
         cts = []
     elif args.ct and not args.vm:
         vms = []
-    if args.fix is not None and not args.fix and not args.targets:
-        cts = []                         # '--fix' for everything: fixes are for VMs only
 
     targets = list(args.targets) + list(args.fix or [])
     if command == "show" and args.fix is not None:
@@ -4795,7 +4892,7 @@ def main():
         print()
         for g in sorted(shown, key=lambda g: ids.index(g.vmid)):
             if g.kind == "lxc":
-                show_ct(g)
+                show_ct(g, storages)
             else:
                 show_vm(g, storages, probe)
     else:
@@ -4803,11 +4900,7 @@ def main():
                      [g for g in shown if g.kind == "lxc"])
 
     if args.fix is not None:
-        fix_vms = [g for g in shown if g.kind == "qemu"]
-        if any(g.kind == "lxc" for g in shown):
-            print(paint("Containers: --fix does not change containers yet - see the hints "
-                        "above (qmlint show <ct>).", OPT))
-        run_fix(fix_vms, storages, args, set(g.vmid for g in fix_vms))
+        run_fix(shown, storages, args, set(ids))
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

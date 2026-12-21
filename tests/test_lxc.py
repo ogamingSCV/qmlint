@@ -45,11 +45,11 @@ class TestCtReport(unittest.TestCase):
         self.assertIn("mp0 (local-zfs:subvol-301-disk-1 -> /var/lib/docker) not in backup", d)
         self.assertIn("mp0✗", row(self.out, 301))
 
-    def test_privileged_docker_needs_only_nesting(self):
+    def test_privileged_docker(self):
         d = details(self.out, 307)
         self.assertIn("privileged container -> unprivileged", d)
-        self.assertIn("Docker found, but nesting=1 missing -> features: nesting=1", d)
-        self.assertNotIn("keyctl", d)
+        self.assertIn("Docker in a privileged CT -> make it unprivileged, then features: "
+                      "nesting=1,keyctl=1", d)
 
     def test_remote_ct_via_ssh(self):
         d = details(self.out, 302)
@@ -136,11 +136,11 @@ class TestCtModes(unittest.TestCase):
         for k in Q.CT_CHECK_KEYS:
             self.assertIn(Q.CHECK_INFO[k][0], out, k)
 
-    def test_fix_leaves_containers_alone(self):
-        p = run(self.c, "--fix", "docker1", input="no\n")
-        self.assertIn("--fix does not change containers yet", p.stdout)
-        p = run(self.c, "--fix", input="no\n")
-        self.assertNotIn("Containers", p.stdout)
+    def test_fix_hints_in_show(self):
+        out = run(self.c, "show", "docker1").stdout
+        self.assertIn("→ qmlint --fix docker1 --only mpbackup", out)
+        self.assertIn("→ qmlint --fix docker1 --only keyctl", out)
+        self.assertIn("qmlint --fix --only mpbackup", run(self.c, "explain", "mpbackup").stdout)
 
     def test_ignore_check(self):
         conf = os.path.join(self.c.dir, "q.conf")
@@ -155,6 +155,55 @@ class TestCtModes(unittest.TestCase):
         self.assertIn("Containers", out)
         self.assertIn("mpbackup", out)
         self.assertIn("backup=1", run(self.c, "explain", "mpbackup").stdout)
+
+
+class TestCtFix(unittest.TestCase):
+    def test_plan_and_apply(self):
+        with Cluster() as c:
+            p = run(c, "--ct", "--fix", input="yes\n")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            plan = p.stdout[p.stdout.index("═══ Fix plan"):]
+            for s in ("+ mp0: backup=1 (local-zfs:subvol-301-disk-1 -> /var/lib/docker)",
+                      "+ features: keyctl=1,nesting=1 (Docker)",
+                      "+ ostype: ubuntu → debian (Debian 12)", "+ onboot: no → yes",
+                      "! privileged CT - convert manually",
+                      "CT is running: most changes become pending until a restart",
+                      "Summary: 3 CT(s) with 4 change(s)"):
+                self.assertIn(s, plan)
+            sets = dict((x["path"], x["params"]) for x in c.calls() if x["method"] == "set")
+            self.assertEqual(sets["/nodes/pve1/lxc/301/config"], {
+                "features": "nesting=1,keyctl=1",
+                "mp0": "local-zfs:subvol-301-disk-1,mp=/var/lib/docker,size=50G,backup=1"})
+            self.assertEqual(sets["/nodes/pve1/lxc/311/config"], {"ostype": "debian"})
+            self.assertEqual(sets["/nodes/pve1/lxc/305/config"], {"onboot": "1"})
+            self.assertNotIn("/nodes/pve2/lxc/303/config", sets)          # privileged: manual
+            self.assertIn("[pve:pending]", c.conf(301))                     # running: pending
+            self.assertIn("ubuntu→debian", p.stdout)                       # state after: pending
+
+    def test_nesting_fix_and_abort(self):
+        with Cluster() as c:
+            path = os.path.join(c.pve, "nodes", "pve1", "lxc", "300.conf")
+            with open(path) as f:
+                conf = f.read()
+            with open(path, "w") as f:
+                f.write(conf.replace("features: nesting=1\n", ""))
+            p = run(c, "--fix", "dns01", "--only", "nesting", input="no\n")
+            self.assertIn("+ features: nesting=1 (Debian 12)", p.stdout)
+            self.assertIn("Aborted, nothing changed.", p.stdout)
+            self.assertEqual([x for x in c.calls() if x["method"] == "set"], [])
+
+    def test_now_restarts_ct(self):
+        with Cluster() as c:
+            p = run(c, "--fix", "docker1", "--now", "--shutdown-timeout", "5",
+                    input="yes\nyes\n", timeout=120)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("--now: CT will be SHUT DOWN and STARTED", p.stdout)
+            paths = [x["path"] for x in c.calls()]
+            self.assertEqual(paths, ["/nodes/pve1/lxc/301/config",
+                                     "/nodes/pve1/lxc/301/status/shutdown",
+                                     "/nodes/pve1/lxc/301/status/start"])
+            self.assertNotIn("[pve:pending]", c.conf(301))                # applied on start
+            self.assertIn("backup=1", c.conf(301))
 
 
 class TestCtNodes(unittest.TestCase):

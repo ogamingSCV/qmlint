@@ -44,7 +44,7 @@ class TestFixPlan(FixCase):
     def test_apply_all(self):
         p = run(self.c, "--fix", input="yes\n")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertRegex(p.stdout, r"Summary: \d+ VM\(s\) with \d+ change\(s\)")
+        self.assertRegex(p.stdout, r"Summary: \d+ VM\(s\), \d+ CT\(s\) with \d+ change\(s\)")
         s = sets(self.c)
         dc1 = s[101]
         self.assertEqual(dc1["scsihw"], "virtio-scsi-single")      # no SCSI disks: safe
@@ -97,7 +97,7 @@ class TestFixSelection(FixCase):
     def test_only_menu(self):
         p = run(self.c, "--fix", "--only", input="tag\n\n")
         self.assertIn("Fix categories", p.stdout)
-        self.assertRegex(p.stdout, r"tag\s+OS tag from guest agent\s+2 VM\(s\)")
+        self.assertRegex(p.stdout, r"tag\s+OS tag from guest agent\s+2 guest\(s\)")
         self.assertIn("Only: tag", p.stdout)
         self.assertEqual(sets(self.c), {})                          # aborted at 'yes'
 

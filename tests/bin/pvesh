@@ -41,18 +41,24 @@ def parse(argv):
     return method, path, params
 
 
-def conf_path(node, vmid):
-    return os.path.join(PVE, "nodes", node, "qemu-server", "%s.conf" % vmid)
+def conf_path(node, vmid, kind="qemu"):
+    return os.path.join(PVE, "nodes", node, "qemu-server" if kind == "qemu" else "lxc",
+                        "%s.conf" % vmid)
+
+
+def pending_name(kind):
+    return "PENDING" if kind == "qemu" else "pve:pending"
 
 
 def read_conf(path):
+    """Sections of a guest config; the pending section is always called 'PENDING' here."""
     sections, order, cur = {None: {}}, [None], None
     with open(path) as f:
         for line in f:
             line = line.rstrip("\n")
             m = re.match(r"^\[(.+)\]\s*$", line)
             if m:
-                cur = m.group(1)
+                cur = "PENDING" if m.group(1) == "pve:pending" else m.group(1)
                 sections[cur] = {}
                 order.append(cur)
                 continue
@@ -63,13 +69,14 @@ def read_conf(path):
     return sections, order
 
 
-def write_conf(path, sections, order):
+def write_conf(path, sections, order, kind="qemu"):
     parts = []
     for name in order:
         body = sections.get(name) or {}
         if name is not None and not body:
             continue
-        head = "" if name is None else "[%s]\n" % name
+        head = "" if name is None else "[%s]\n" % (pending_name(kind) if name == "PENDING"
+                                                     else name)
         parts.append(head + "".join("%s: %s\n" % kv for kv in sorted(body.items())))
     with open(path, "w") as f:
         f.write("\n".join(parts))
@@ -99,9 +106,9 @@ def main():
             if params.get("type") == "vm":
                 res = [r for r in res if r["type"] in ("qemu", "lxc")]
             out(res)
-        m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/pending$", path)
+        m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/pending$", path)
         if m:
-            secs, _ = read_conf(conf_path(*m.groups()))
+            secs, _ = read_conf(conf_path(m.group(1), m.group(3), m.group(2)))
             items = [{"key": k, "value": v} for k, v in secs[None].items()]
             for k, v in (secs.get("PENDING") or {}).items():
                 hit = next((i for i in items if i["key"] == k), None)
@@ -110,9 +117,9 @@ def main():
                     items.append(hit)
                 hit["pending"] = v
             out(items)
-        m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/status/current$", path)
+        m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/current$", path)
         if m and path not in api:
-            r = next((r for r in state["resources"] if str(r["vmid"]) == m.group(2)), None)
+            r = next((r for r in state["resources"] if str(r["vmid"]) == m.group(3)), None)
             out({"status": (r or {}).get("status", "stopped")})
         if path in api:
             out(api[path])
@@ -128,26 +135,26 @@ def main():
             out({})
         fail("QEMU guest agent is not running", 500)
 
-    m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/status/(shutdown|start|stop)$", path)
+    m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/(shutdown|start|stop)$", path)
     if method == "create" and m:
-        node, vmid, action = m.groups()
+        node, kind, vmid, action = m.groups()
         for r in state["resources"]:
             if str(r["vmid"]) == vmid:
                 r["status"] = "running" if action == "start" else "stopped"
         if action == "start":   # pending changes apply on start
-            p = conf_path(node, vmid)
+            p = conf_path(node, vmid, kind)
             secs, order = read_conf(p)
             secs[None].update(secs.pop("PENDING", {}) or {})
             order = [o for o in order if o != "PENDING"]
-            write_conf(p, secs, order)
+            write_conf(p, secs, order, kind)
         with open(STATE, "w") as f:
             json.dump(state, f)
         out("UPID:%s:fake:%s" % (node, action))
 
-    m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/config$", path)
+    m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/config$", path)
     if method == "set" and m:
-        node, vmid = m.groups()
-        p = conf_path(node, vmid)
+        node, kind, vmid = m.groups()
+        p = conf_path(node, vmid, kind)
         secs, order = read_conf(p)
         running = any(str(r["vmid"]) == vmid and r["status"] == "running"
                       for r in state["resources"])
@@ -159,7 +166,7 @@ def main():
                     order.insert(1, "PENDING")
             else:
                 secs[None][k] = v
-        write_conf(p, secs, order)
+        write_conf(p, secs, order, kind)
         out(None)
 
     fail("unsupported: %s %s" % (method, path), 400)

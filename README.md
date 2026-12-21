@@ -57,8 +57,10 @@ option, start at boot, OS type, OS tag, ISO eject, SCSI controller where no driv
 risk, machine version pinning for Windows). Disk bus, NIC model, machine type, CPU type and
 firmware are reported but never changed automatically. On running VMs most changes become
 *pending* and apply at the next full stop/start (`--now` does that for you, with a separate
-confirmation and without ever forcing a stop). Containers are reported, but `--fix` does not
-change them yet.
+confirmation and without ever forcing a stop). For containers `--fix` sets `ostype`, the OS
+tag, start at boot, `backup=1` on volume mount points (`mpbackup`), `nesting=1` (`nesting`) and
+`keyctl=1` for Docker (`keyctl`); privileged CTs, bind mounts and raw lines stay manual.
+`--now` restarts containers the same way (clean shutdown, never forced).
 
 **Other nodes** are read over SSH: qmlint runs itself on each node (`ssh root@<node> python3 -`,
 the root keys PVE sets up between cluster nodes) and collects what only that node can see -
