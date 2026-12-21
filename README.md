@@ -70,6 +70,20 @@ tag, start at boot, `backup=1` on volume mount points (`mpbackup`), `nesting=1` 
 `keyctl=1` for Docker (`keyctl`); privileged CTs, bind mounts and raw lines stay manual.
 `--now` restarts containers the same way (clean shutdown, never forced).
 
+**Explicit categories** are never part of a plain `--fix`, a bare `yes` or the menu default.
+They only run with `--only <category>`, in a terminal: qmlint shows a warning for the
+category, asks `y/N/a/q` for every single item (`a` = keep it as an exception), lists the
+selection and runs it only after `yes`.
+
+| Category | What it does |
+|---|---|
+| `snapshot` | deletes snapshots older than `warn_days` (irreversible; name, date, RAM state and description are shown) |
+
+```bash
+qmlint --fix --only snapshot            # walk through old snapshots of all guests
+qmlint accept web01 snap before-upgrade # keep one snapshot on purpose
+```
+
 **Other nodes** are read over SSH: qmlint runs itself on each node (`ssh root@<node> python3 -`,
 the root keys PVE sets up between cluster nodes) and collects what only that node can see -
 guest agents, QEMU/CT processes, storage media, CPU flags - in one connection per node. If
@@ -89,6 +103,7 @@ are skipped. `--no-ssh` or `[collect] ssh = no` uses the API only.
 | Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job |
 | HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
 | S | `L` = lock left in the config (backup, migrate, snapshot ...), VMs and CTs |
+| Snap | number of snapshots and age of the oldest: older than 30 days ~, older than 90 ✗, more than 5 ~ (`[snapshots]`); hidden without snapshots. VMs and CTs |
 
 ### Containers
 

@@ -54,6 +54,7 @@ import random
 import shlex
 import shutil
 import socket
+import textwrap
 import subprocess
 import sys
 import tempfile
@@ -162,23 +163,24 @@ CAT_DESC = {
 # Check names usable in [checks] ignore = ... (config file)
 VM_CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
                  "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
-                 "boot", "onboot", "backup", "ha", "lock"]
+                 "boot", "onboot", "snap", "backup", "ha", "lock"]
 CT_CHECK_KEYS = ["eol", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
-                 "unused", "onboot", "backup", "ha", "lock"]
+                 "unused", "onboot", "snap", "backup", "ha", "lock"]
 CHECK_KEYS = VM_CHECK_KEYS + [k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS]
 CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
                     "nesting": "feat", "docker": "docker", "mpbackup": "mps", "bind": "mps",
-                    "unused": "mps", "raw": "raw", "onboot": "onboot", "backup": "backup",
+                    "unused": "mps", "raw": "raw", "onboot": "onboot", "backup": "backup", "snap": "snap",
                     "ha": "ha"}
 CELL_OF_CHECK = {"ha": "ha", "ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
                  "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
-                 "boot": "boot", "onboot": "onboot", "backup": "backup"}
+                 "boot": "boot", "onboot": "onboot", "backup": "backup", "snap": "snap"}
 FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "balloon": "B",
                  "ksm": "K"}
 FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", "ssd": "ssd",
                 "boot": "boot", "agent": "agent", "onboot": "onboot", "ostype": "ostype",
                 "tag": "tag", "scsihw": "scsihw", "cd": "cdrom", "machine": "machinepin",
-                "mpbackup": "mpbackup", "nesting": "nesting", "docker": "keyctl"}
+                "mpbackup": "mpbackup", "nesting": "nesting", "docker": "keyctl",
+                "snap": "snapshot"}
 # Texts for 'qmlint explain' and 'qmlint show': title, column, what, why, how to fix, --fix category
 CHECK_INFO = {
     "agent": ("Guest agent", "Guest OS / agent",
@@ -303,6 +305,15 @@ CHECK_INFO = {
                "prod-tagged VMs start at boot, test/dev VMs do not; HA VMs are started by HA.",
                "After a host reboot exactly the right VMs come back.",
                "Options -> Start at boot. Tag lists: [tags] in the config file.", "onboot"),
+    "snap": ("Snapshots", "Snap",
+             "Snapshots are younger than warn_days (30) / max_days (90) and there are at most "
+             "max_count (5) per guest ([snapshots] in the config file).",
+             "A snapshot is not a backup. Old snapshots keep all changed blocks since then "
+             "(storage fills up), slow down disk I/O on qcow2/LVM-thin/Ceph and block some "
+             "operations (disk resize, moving disks on some storages).",
+             "Delete snapshots that are no longer needed (Snapshots tab). 'qmlint --fix --only "
+             "snapshot' offers each old snapshot for deletion; keep one on purpose with "
+             "'qmlint accept <guest> snap <snapshot name>'.", "snapshot"),
     "backup": ("Backup", "Bkp",
                "The VM is part of an enabled backup job and no disk is excluded (backup=0).",
                "No backup, no restore.",
@@ -364,11 +375,23 @@ CHECK_INFO = {
 }
 IGNORE = set()
 HIDE_ALWAYS = set()
+SNAP_CFG = {"warn_days": 30, "max_days": 90, "max_count": 5}
 UPDATE_CFG = {"enabled": True, "proxy": None}
 
 FIX_CATEGORIES = ["scsihw", "cache", "discard", "iothread", "ssd", "boot", "agent",
                   "onboot", "ostype", "tag", "cdrom", "machinepin", "mpbackup", "nesting",
                   "keyctl"]
+# Explicit categories: never part of a plain --fix, only with --only <category>. Every item
+# is confirmed on its own after a warning, then once more with 'yes'. Needs a terminal.
+EXPLICIT = [
+    ("snapshot", "delete old snapshots",
+     "Deleting a snapshot is irreversible: you can no longer roll back to it. qmlint cannot "
+     "undo this."),
+]
+EXPLICIT_CATEGORIES = [c for c, _, _ in EXPLICIT]
+EXPLICIT_DESC = dict((c, d) for c, d, _ in EXPLICIT)
+EXPLICIT_WARN = dict((c, w) for c, _, w in EXPLICIT)
+ALL_CATEGORIES = FIX_CATEGORIES + EXPLICIT_CATEGORIES
 
 # --------------------------------------------------------------------------
 # Output helpers
@@ -926,6 +949,7 @@ class VM(object):
         self.detected = None
         self.source = None        # how runtime data was collected: local / ssh / api / offline
         self.backup_jobs = []
+        self.snapshots = []           # [{name, time, ram, parent, desc}] oldest first
         self.media = {}
         self.error = None
 
@@ -1262,9 +1286,10 @@ def read_ha():
 CONF_DIRS = {"qemu": "qemu-server", "lxc": "lxc"}
 
 
-def read_conf_file(node, vmid, kind="qemu", raw=None):
+def read_conf_file(node, vmid, kind="qemu", raw=None, snaps=None):
     """Read current + [PENDING] config straight from pmxcfs (no pvesh process).
-    raw: list that receives repeated raw keys (lxc.*) of the current config."""
+    raw: list that receives repeated raw keys (lxc.*) of the current config.
+    snaps: dict that receives the snapshot sections {name: {key: value}}."""
     path = os.path.join(PVE_DIR, "nodes", node, CONF_DIRS[kind], "%d.conf" % vmid)
     cur, pend, deletes, section = {}, {}, set(), None
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -1278,12 +1303,14 @@ def read_conf_file(node, vmid, kind="qemu", raw=None):
                 continue
             if section in ("PENDING", "pve:pending"):
                 section = "PENDING"
-            elif section is not None:
-                continue  # snapshot sections
             k, sep, v = line.partition(":")
             if not sep:
                 continue
             k, v = k.strip(), v.strip()
+            if section not in (None, "PENDING"):        # snapshot sections
+                if snaps is not None and section != "special:cloudinit":
+                    snaps.setdefault(section, {})[k] = v
+                continue
             if raw is not None and section is None and k.startswith("lxc."):
                 raw.append((k, v))
             if section == "PENDING":
@@ -1435,13 +1462,34 @@ def node_qemu_version(node):
         return _node_qemu[node]
 
 
+def snapshot_list(snaps):
+    """[{name, time (epoch or None), ram, parent, desc}] sorted oldest first."""
+    out = []
+    for name, s in snaps.items():
+        if name == "current":
+            continue
+        t = str(s.get("snaptime", "")).strip()
+        out.append({"name": name, "time": int(t) if t.isdigit() else None,
+                    "ram": bool(s.get("vmstate")), "parent": s.get("parent"),
+                    "desc": s.get("description", "")})
+    return sorted(out, key=lambda s: (s["time"] or 0, s["name"]))
+
+
 def load_conf(vm, ctx):
     raw = [] if vm.kind == "lxc" else None
+    snaps = {}
     try:
         try:
-            cur, pend, deletes = read_conf_file(vm.node, vm.vmid, vm.kind, raw)
+            cur, pend, deletes = read_conf_file(vm.node, vm.vmid, vm.kind, raw, snaps)
         except (OSError, IOError):
             cur, pend, deletes = read_conf_api(vm.node, vm.vmid, vm.kind)
+            try:
+                for s in pvesh("get", "/nodes/%s/%s/%d/snapshot" % (
+                        vm.node, vm.kind, vm.vmid)) or []:
+                    snaps[s.get("name")] = s
+            except PveshError:
+                pass
+        vm.snapshots = snapshot_list(snaps)
         if raw is not None:
             vm.raw = raw
         vm.cur = cur
@@ -2427,6 +2475,39 @@ def ha_checks(g, cells, add, local_disks, has_disks):
                      "consider adding it to HA" % (what, "disks" if what == "VM" else "volumes"))
 
 
+def snap_age(s, now=None):
+    return None if not s["time"] else int(((now or time.time()) - s["time"]) // 86400)
+
+
+def snap_msg(s, age):
+    return "snapshot '%s' is %d days old (%s%s) -> delete it if no longer needed" % (
+        s["name"], age, time.strftime("%Y-%m-%d", time.localtime(s["time"])),
+        ", with RAM" if s["ram"] else "")
+
+
+def snap_check(g, cells, add):
+    """Snapshot age / count. Cell: count + age of the oldest ('3 41d')."""
+    snaps = g.snapshots
+    if not snaps:
+        cells["snap"] = C("", NA)
+        return
+    warn, mx, cnt = SNAP_CFG["warn_days"], SNAP_CFG["max_days"], SNAP_CFG["max_count"]
+    worst = OK
+    for s in snaps:
+        age = snap_age(s)
+        if age is None or age < warn:
+            continue
+        sev = BAD if age >= mx else OPT
+        worst = BAD if BAD in (sev, worst) else OPT
+        add(sev, snap_msg(s, age))
+    if len(snaps) > cnt:
+        worst = BAD if worst == BAD else OPT
+        add(OPT, "%d snapshots (more than %d) -> clean up" % (len(snaps), cnt))
+    oldest = snap_age(snaps[0])
+    cells["snap"] = C("%d%s" % (len(snaps), " %dd" % oldest if oldest is not None else ""),
+                      worst)
+
+
 def lock_check(g, conf, add):
     lk = conf.get("lock")
     if not lk:
@@ -2795,6 +2876,10 @@ def evaluate(vm, conf, storages, live_agent):
     ck[0] = "ha"
     ha_checks(vm, cells, add, local_disks, bool(disks))
 
+    # Snapshots
+    ck[0] = "snap"
+    snap_check(vm, cells, add)
+
     # Lock
     ck[0] = "lock"
     lock_check(vm, conf, add)
@@ -3108,6 +3193,9 @@ def evaluate_ct(ct, conf, storages):
     vols = ct_volume_storages(conf)
     ha_checks(ct, cells, add, local_storages(ct, vols, storages), bool(vols))
 
+    ck[0] = "snap"
+    snap_check(ct, cells, add)
+
     ck[0] = "lock"
     lock_check(ct, conf, add)
 
@@ -3274,6 +3362,9 @@ def write_exceptions(add=(), remove=()):
 
 def finding_key(check, msg):
     """Short, stable words that identify one finding of a check (for 'qmlint accept')."""
+    if check == "snap":
+        m = re.match(r"snapshot '([^']+)'", msg)
+        return m.group(1) if m else "snapshots"
     if check == "raw":
         m = re.match(r"raw (\S+): (.*?)(?: - | -> |   \(|$)", msg)
         if m:
@@ -3335,6 +3426,8 @@ def fix_item_accepted(item):
     acc = [m for k, _, m, _ in getattr(g, "accepted", []) if k == check]
     if not acc:
         return False
+    if getattr(item, "finding", None):
+        return item.finding in acc
     toks = set(DEV_TOKEN_RE.findall(item.change))
     if toks:
         return any(toks <= set(DEV_TOKEN_RE.findall(m)) for m in acc)
@@ -3349,13 +3442,13 @@ COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
            ("os", "Guest OS / agent"), ("ostype", "OSType"), ("tag", "OS tag"),
            ("machine", "Machine"), ("cpu", "CPU"), ("fw", "FW"), ("scsihw", "SCSI"),
            ("disks", "Disks"), ("opts", "CDISBK"), ("cd", "CD"), ("nic", "NIC"), ("boot", "Boot dev"),
-           ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"),
+           ("startup", "Startup"), ("onboot", "OnB"), ("snap", "Snap"), ("backup", "Bkp"),
            ("ha", "HA"), ("pending", "P"), ("result", "Result")]
 GROUPS = [("windows", "Windows"), ("linux", "Linux"), ("bsd", "BSD / appliances"),
           ("other", "Other / unknown")]
 BOOT_WIDTH = 18
 # columns dropped (in this order) when the table is wider than the terminal
-HIDE_ORDER = ["startup", "fw", "cd", "nic", "cpu", "ha", "machine"]
+HIDE_ORDER = ["startup", "fw", "cd", "nic", "snap", "cpu", "ha", "machine"]
 
 
 def state_cell(g):
@@ -3445,6 +3538,7 @@ def print_details(vm, probe):
     tags = vm.nxt.get("tags") or "–"
     print("   boot: %s   startup: %s   tags: %s" % (
         boot, vm.nxt.get("startup") or "–", tags))
+    print_snapshots(vm)
     for s, msg in sorted(vm.findings, key=lambda f: -RANK[f[0]]):
         print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
     print_accepted(vm)
@@ -3455,9 +3549,20 @@ def print_details(vm, probe):
 CT_COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
               ("os", "OS"), ("ostype", "OSType"), ("tag", "OS tag"), ("priv", "Priv"),
               ("feat", "Features"), ("docker", "Docker"), ("mps", "Mounts"), ("raw", "Raw"),
-              ("startup", "Startup"), ("onboot", "OnB"), ("backup", "Bkp"), ("ha", "HA"),
-              ("pending", "P"), ("result", "Result")]
-CT_HIDE_ORDER = ["startup", "feat", "raw", "ha", "ostype"]
+              ("startup", "Startup"), ("onboot", "OnB"), ("snap", "Snap"), ("backup", "Bkp"),
+              ("ha", "HA"), ("pending", "P"), ("result", "Result")]
+CT_HIDE_ORDER = ["startup", "feat", "raw", "snap", "ha", "ostype"]
+
+
+def print_snapshots(g):
+    if not g.snapshots:
+        return
+    bits = []
+    for s in g.snapshots:
+        age = snap_age(s)
+        bits.append("%s (%s%s)" % (s["name"], "%dd" % age if age is not None else "?",
+                                   ", RAM" if s["ram"] else ""))
+    print("   snapshots: " + ", ".join(bits))
 
 
 def print_accepted(g):
@@ -3500,6 +3605,7 @@ def print_ct_details(ct):
         print("   HA: " + " · ".join(bits + ct.ha_rules))
     if ct.replication:
         print("   replication -> " + ",".join(ct.replication))
+    print_snapshots(ct)
     for s, msg in sorted(ct.findings, key=lambda f: -RANK[f[0]]):
         print("   " + paint({BAD: "✗", OPT: "~"}.get(s, "•"), s) + " " + msg)
     print_accepted(ct)
@@ -3577,6 +3683,8 @@ def print_report(vms, args, probe, cts=()):
         if not any(v.ha for v in vms) and not any(r.get("ha") and r["ha"].sev == OPT
                                                    for _, _, rows in groups for r in rows):
             cols = [c for c in cols if c[0] != "ha"]        # no HA in use: no column
+        if not any(v.snapshots for v in vms):
+            cols = [c for c in cols if c[0] != "snap"]
         cols, widths, total, hidden = layout(
             cols, [r for _, _, rows in groups for r in rows], args, HIDE_ORDER)
         print()
@@ -3592,6 +3700,8 @@ def print_report(vms, args, probe, cts=()):
             cols = [c for c in cols if c[0] != "docker"]
         if not any(c.raw for c in cts):
             cols = [c for c in cols if c[0] != "raw"]
+        if not any(c.snapshots for c in cts):
+            cols = [c for c in cols if c[0] != "snap"]
         if not any(c.ha for c in cts) and not any(r.get("ha") and r["ha"].sev == OPT
                                                   for r in ct_rows):
             cols = [c for c in cols if c[0] != "ha"]
@@ -3621,6 +3731,10 @@ def print_report(vms, args, probe, cts=()):
               "dev = devices, map = UID map, mask = masked path")
     if any(g.cur.get("lock") for g in list(vms) + list(cts)):
         print("S: L = locked (backup, migrate, snapshot ...)")
+    if any(g.snapshots for g in list(vms) + list(cts)):
+        print("Snap: number of snapshots and age of the oldest (~ older than %d days, ✗ older "
+              "than %d, or more than %d)" % (SNAP_CFG["warn_days"], SNAP_CFG["max_days"],
+                                             SNAP_CFG["max_count"]))
     if any(getattr(g, "accepted", None) for g in list(vms) + list(cts)):
         print("° = accepted exception, not counted  (qmlint accepted)")
     if CLUSTER_NODES > 1 and NODE_CPUS and vms:
@@ -3707,15 +3821,22 @@ WHY = {
     "nesting": "systemd in this distro needs nesting for its sandboxing (failing services, "
                "slow logins otherwise)",
     "keyctl": "Docker in an unprivileged CT needs keyctl (and nesting) to start containers",
+    "snapshot": "an old snapshot keeps every block changed since then and slows disk I/O; "
+                "it is not a backup",
 }
 # categories whose change applies immediately on a running guest
 IMMEDIATE = {"onboot", "tag", "cdrom"}
 
 
 class FixItem(object):
-    def __init__(self, vm, cat, sev, change, why, op, depends=None, note=None):
+    """op(conf) changes the config view; action(rec) -> bool runs something else (delete a
+    snapshot, migrate, ...) and logs it itself. finding: the exact finding text it fixes."""
+
+    def __init__(self, vm, cat, sev, change, why, op, depends=None, note=None, action=None,
+                 finding=None):
         self.vm, self.cat, self.sev, self.change, self.why = vm, cat, sev, change, why
         self.op, self.depends, self.note = op, depends, note
+        self.action, self.finding = action, finding
 
 
 def _set_op(key, value):
@@ -4050,10 +4171,11 @@ def power_cycle(vm, timeout):
 
 def _cats(value, opt):
     cats = set(c.strip().lower() for c in (value or "").split(",") if c.strip())
-    bad = cats - set(FIX_CATEGORIES)
+    bad = cats - set(ALL_CATEGORIES)
     if bad:
-        sys.exit("Unknown %s value(s): %s (valid: %s)" % (
-            opt, ", ".join(sorted(bad)), ",".join(FIX_CATEGORIES)))
+        sys.exit("Unknown %s value(s): %s (valid: %s; explicit, --only: %s)" % (
+            opt, ", ".join(sorted(bad)), ",".join(FIX_CATEGORIES),
+            ",".join(EXPLICIT_CATEGORIES)))
     return cats
 
 
@@ -4073,14 +4195,26 @@ def choose_categories(sel, storages, skip):
             if it.cat not in seen:
                 count[it.cat][0] += 1
                 seen.add(it.cat)
-    avail = [c for c in FIX_CATEGORIES if count[c][1]]
+    for c in EXPLICIT_CATEGORIES:
+        count[c] = [0, 0]
+    for v in sel:
+        items = [i for i in explicit_items(v, set(EXPLICIT_CATEGORIES), storages)
+                 if not fix_item_accepted(i)]
+        for c in set(i.cat for i in items):
+            count[c][0] += 1
+        for i in items:
+            count[i.cat][1] += 1
+    avail = [c for c in ALL_CATEGORIES if count[c][1]]
     if not avail:
         return set()
     print()
     print(paint("═══ Fix categories ═══", "hdr"))
     for n, c in enumerate(avail, 1):
+        if n == 1 or (c in EXPLICIT_DESC) != (avail[n - 2] in EXPLICIT_DESC):
+            if c in EXPLICIT_DESC:
+                print(paint("  explicit - asked item by item, with a warning:", NA))
         print("  %2d) %-11s %-38s %3d guest(s), %3d change(s)" % (
-            n, c, CAT_DESC.get(c, ""), count[c][0], count[c][1]))
+            n, c, CAT_DESC.get(c) or EXPLICIT_DESC.get(c, ""), count[c][0], count[c][1]))
     try:
         ans = input("Select numbers or names, comma-separated (Enter aborts): ").strip()
     except EOFError:
@@ -4107,9 +4241,8 @@ def add_fix_exceptions(items):
     attrs = {"by": _who(), "date": datetime.date.today().isoformat()}
     for it in items:
         g, check = it.vm, CHECK_OF_FIX.get(it.cat, it.cat)
-        msg = next((m for k, _, m in g.keyed if k == check and
-                    set(DEV_TOKEN_RE.findall(it.change)) <= set(DEV_TOKEN_RE.findall(m))),
-                   it.change)
+        msg = it.finding or next((m for k, _, m in g.keyed if k == check and set(
+            DEV_TOKEN_RE.findall(it.change)) <= set(DEV_TOKEN_RE.findall(m))), it.change)
         key = (g.short, check, finding_key(check, msg))
         if key not in seen:
             seen.add(key)
@@ -4137,15 +4270,27 @@ def run_fix(vms, storages, args, ids):
     elif args.only:
         only = _cats(args.only, "--only")
     if only is not None:
-        skip |= set(FIX_CATEGORIES) - only
-        print("Only: " + ", ".join(c for c in FIX_CATEGORIES if c in only))
+        print("Only: " + ", ".join(c for c in ALL_CATEGORIES if c in only))
+    explicit = (only or set()) & set(EXPLICIT_CATEGORIES) - skip
+    rec, changed_ids, restart = ChangeLog("fix"), [], []
+    if only is None or only - set(EXPLICIT_CATEGORIES):
+        normal = None if only is None else only - set(EXPLICIT_CATEGORIES)
+        if normal is not None:
+            skip = skip | (set(FIX_CATEGORIES) - normal)
+        fix_normal(sel, storages, args, skip, rec, changed_ids, restart)
+    if explicit:
+        fix_explicit(sel, storages, args, explicit, rec, changed_ids, restart)
+    finish_changes(args, rec, restart, changed_ids)
 
+
+def fix_normal(sel, storages, args, skip, rec, changed_ids, restart_out):
+    """The plain --fix: plan, one 'yes' (or category names), apply."""
     planned = []
     for v in sel:
         items, warns = plan_items(v, storages, skip)
         items = [i for i in items if not fix_item_accepted(i)]
-        if only is not None:
-            warns = [w for w in warns if _warn_cat(w) in only]
+        warns = [w for w in warns if ((_warn_cat(w) not in skip) if _warn_cat(w)
+                                      else not args.only)]
         planned.append((v, items, warns))
 
     if args.interactive:
@@ -4237,11 +4382,139 @@ def run_fix(vms, storages, args, ids):
         if had_restart and not restart:
             print("--now: no restart needed for this selection.")
 
-    rec = ChangeLog("fix")
-    changed_ids = apply_changes(
+    changed_ids += apply_changes(
         [(v, [(k, v.nxt.get(k), val, "") for k, val in sorted(changes.items())])
          for v, changes, its, warns in todo], rec)
-    finish_changes(args, rec, restart, changed_ids)
+    restart_out += restart
+
+
+def run_task(method, path, params=None, timeout=900):
+    """Call an API path that starts a task and wait for it. Returns the task's UPID (or
+    None); raises PveshError if the task fails or does not finish in time."""
+    res = pvesh(method, path, params, timeout=timeout)
+    if not (isinstance(res, str) and res.startswith("UPID:")):
+        return None
+    node, end = res.split(":")[1], time.time() + timeout
+    while True:
+        st = pvesh("get", "/nodes/%s/tasks/%s/status" % (node, res)) or {}
+        if st.get("status") == "stopped":
+            if st.get("exitstatus") != "OK":
+                raise PveshError("task failed: %s" % (st.get("exitstatus") or "unknown error"))
+            return res
+        if time.time() > end:
+            raise PveshError("task still running after %ss: %s" % (timeout, res))
+        time.sleep(2)
+
+
+def task_log(upid):
+    try:
+        return [l.get("t", "") for l in pvesh("get", "/nodes/%s/tasks/%s/log" % (
+            upid.split(":")[1], upid), {"limit": 5000}) or []]
+    except PveshError:
+        return []
+
+
+def _delete_snapshot(g, s):
+    def action(rec):
+        try:
+            run_task("delete", "%s/snapshot/%s" % (api_base(g), s["name"]))
+        except PveshError as e:
+            print(paint("  ✗ %d %s: snapshot '%s' not deleted: %s" % (g.vmid, g.name, s["name"],
+                                                                      e), BAD))
+            return False
+        print(paint("  ✓ %d %s: snapshot '%s' deleted" % (g.vmid, g.name, s["name"]), OK))
+        rec.event(g, "(snapshot deleted)", s["name"])
+        return True
+    return action
+
+
+def explicit_items(g, cats, storages):
+    """Items of the explicit categories (only planned with --only <category>)."""
+    items = []
+    if "snapshot" in cats:
+        for s in g.snapshots:
+            age = snap_age(s)
+            if age is None or age < SNAP_CFG["warn_days"]:
+                continue
+            items.append(FixItem(
+                g, "snapshot", BAD if age >= SNAP_CFG["max_days"] else OPT,
+                "delete snapshot '%s' (%s, %d days%s%s)" % (
+                    s["name"], time.strftime("%Y-%m-%d", time.localtime(s["time"])), age,
+                    ", with RAM" if s["ram"] else "",
+                    ": " + trunc(s["desc"].replace("\\n", " "), 40) if s["desc"] else ""),
+                WHY["snapshot"], None, action=_delete_snapshot(g, s), finding=snap_msg(s, age)))
+    return items
+
+
+def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
+    """--only <explicit category>: warning per category, y/N/a/q per item, then 'yes'."""
+    names = ", ".join(c for c in EXPLICIT_CATEGORIES if c in cats)
+    if not sys.stdin.isatty():
+        print(paint("--only %s: asked item by item, needs a terminal - nothing done for "
+                    "it." % names, OPT))
+        return
+    items = [i for v in sel for i in explicit_items(v, cats, storages)
+             if not fix_item_accepted(i)]
+    if not items:
+        print("Nothing to do for %s." % names)
+        return
+    chosen, excepted, total, n, stop = [], [], len(items), 0, False
+    for cat in EXPLICIT_CATEGORIES:
+        lst = [i for i in items if i.cat == cat]
+        if not lst or stop:
+            continue
+        print()
+        print(paint("═══ %s: %s (%d) ═══" % (cat, EXPLICIT_DESC[cat], len(lst)), "hdr"))
+        for line in textwrap.wrap(EXPLICIT_WARN[cat], 88):
+            print(paint("!  " + line, "warn"))
+        print("   y = select, Enter/n = skip, a = accept as exception, q = stop asking")
+        for it in lst:
+            n += 1
+            v = it.vm
+            print()
+            print(paint("[%d/%d] %d %s" % (n, total, v.vmid, v.name), "bold") +
+                  "  [%s, %s]  " % (v.node.split(".")[0], v.status) +
+                  paint("NEEDED" if it.sev == BAD else "OPTIONAL", it.sev))
+            print("   change: " + paint(it.change, it.sev))
+            print("   why:    " + it.why)
+            if it.note:
+                print("   " + paint("note:   " + it.note, OPT))
+            k = ask_key("   Select? [y/N/a/q] ", accept=True)
+            if k == "a":
+                excepted.append(it)
+            elif k == "y":
+                chosen.append(it)
+            elif k == "q":
+                stop = True
+                break
+    if excepted:
+        add_fix_exceptions(excepted)
+    if not chosen:
+        print("Nothing selected, nothing changed.")
+        return
+    print()
+    print(paint("═══ Selected (%d) ═══" % len(chosen), "hdr"))
+    for it in chosen:
+        print("   %d %-16s %s" % (it.vm.vmid, trunc(it.vm.short, 16), it.change))
+    if not confirm("Type 'yes' to run these %d action(s): " % len(chosen)):
+        print("Aborted, nothing changed.")
+        return
+    work = []
+    for v in dict((id(i.vm), i.vm) for i in chosen if i.op).values():
+        its = [i for i in chosen if i.op and i.vm is v]
+        ch = compute_changes(v, its)
+        work.append((v, [(k, v.nxt.get(k), val, "") for k, val in sorted(ch.items())]))
+        if args.now and v.status == "running" and any(i.cat not in IMMEDIATE for i in its):
+            restart.append(v)
+    if work:
+        changed_ids += apply_changes(work, rec)
+    acts = [it for it in chosen if it.action]
+    for it in acts:
+        if it.action(rec):
+            changed_ids.append(it.vm.vmid)
+    rec.save()
+    if acts and not work:
+        print(paint("  Logged as run %s (qmlint log)" % rec.run, NA))
 
 
 def apply_changes(work, rec):
@@ -4755,7 +5028,6 @@ def run_revert(direction, targets, args):
 # --------------------------------------------------------------------------
 
 def _wrap(label, text, width, indent=10):
-    import textwrap
     lines = textwrap.wrap(text, max(30, width - indent)) or [""]
     out = [paint(label.ljust(indent), "bold") + lines[0]]
     out += [" " * indent + l for l in lines[1:]]
@@ -5227,6 +5499,13 @@ CONFIG_TEMPLATE = """\
 # The change log keeps this many newest lines:
 #log_lines = 5000
 
+[snapshots]
+# Snapshots older than warn_days are optional (~), older than max_days must go (✗);
+# more than max_count snapshots per guest are optional (~).
+#warn_days = 30
+#max_days = 90
+#max_count = 5
+
 [collect]
 # Data of other cluster nodes: qmlint runs itself there over SSH (root keys between
 # cluster nodes, as PVE uses for migration). 'no' = use the API instead (slower).
@@ -5253,9 +5532,9 @@ CONFIG_TEMPLATE = """\
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
 #   VMs: agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
-#        iothread ssd balloon ksm cd nic boot onboot backup ha lock
+#        iothread ssd balloon ksm cd nic boot onboot snap backup ha lock
 #   CTs: priv nesting docker mpbackup bind raw (plus eol ostype tag unused onboot
-#        backup ha lock)
+#        snap backup ha lock)
 #ignore = ssd, ksm
 # Storage types on which cache=writeback is accepted besides cache=none
 #cache_writeback = rbd
@@ -5358,6 +5637,13 @@ def load_config(path):
                     FIX_CFG[k] = max(1, int(cp["fix"][k]))
                 except ValueError:
                     warn("[fix] %s must be a number" % k)
+    if cp.has_section("snapshots"):
+        for k in SNAP_CFG:
+            if k in cp["snapshots"]:
+                try:
+                    SNAP_CFG[k] = max(1, int(cp["snapshots"][k]))
+                except ValueError:
+                    warn("[snapshots] %s must be a number" % k)
     if cp.has_section("collect"):
         try:
             COLLECT_CFG["ssh"] = cp["collect"].getboolean("ssh", True)
@@ -5928,7 +6214,8 @@ def _grp_fix(ap):
     g.add_argument("-i", "--interactive", action="store_true",
                    help="y/N per change (needed first, then optional); a = accept")
     g.add_argument("--only", nargs="?", const="?", metavar="CATS",
-                   help="only these fix categories (comma list); no value: menu")
+                   help="only these fix categories (comma list); no value: menu. "
+                        "Explicit categories (snapshot, ...) run only this way")
     g.add_argument("--skip", metavar="CATS", help="leave these fix categories out")
     _now(g, "running guests")
 
@@ -6004,7 +6291,11 @@ def build_parser(command):
                        "  qmlint --ct                only containers\n"
                        "  qmlint --fix -i            fix interactively, y/N per change\n"
                        "  qmlint --fix web01 --only discard,tag --now\n"
-                       "\nFix categories: " + ", ".join(FIX_CATEGORIES))
+                       "  qmlint --fix --only snapshot   explicit category: asked item by "
+                       "item\n"
+                       "\nFix categories: " + ", ".join(FIX_CATEGORIES) +
+                       "\nExplicit (only with --only, confirmed per item): " +
+                       ", ".join(EXPLICIT_CATEGORIES))
         ap.add_argument_group("Guests").add_argument("targets", nargs="*", metavar="guest",
                                                      help=GUESTS_HELP)
         _grp_selection(ap)

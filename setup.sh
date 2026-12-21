@@ -131,13 +131,13 @@ _qmlint() {
   if [[ ( "${COMP_WORDS[1]}" == "explain" && $COMP_CWORD -ge 2 ) ||
         ( "${COMP_WORDS[1]}" =~ ^(accept|unaccept)$ && $COMP_CWORD -eq 3 ) ]]; then
     COMPREPLY=( $(compgen -W "agent eol qemu ostype tag machine cpu fw scsihw bus unused cache
-      discard iothread ssd balloon ksm cd nic boot onboot backup ha lock priv nesting docker
+      discard iothread ssd balloon ksm cd nic boot onboot snap backup ha lock priv nesting docker
       mpbackup bind raw" -- "$cur") )
     return
   fi
   case "$prev" in
     --only|--skip)
-      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin mpbackup nesting keyctl" -- "$cur") )
+      COMPREPLY=( $(compgen -W "scsihw cache discard iothread ssd boot agent onboot ostype tag cdrom machinepin mpbackup nesting keyctl snapshot" -- "$cur") )
       return ;;
     --color) COMPREPLY=( $(compgen -W "auto always never" -- "$cur") ); return ;;
     --config) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;

@@ -23,7 +23,7 @@ class TestExplain(unittest.TestCase):
         self.assertEqual(set(Q.CHECK_KEYS), set(Q.CHECK_INFO))
         for k, (title, col, what, why, fix, cat) in Q.CHECK_INFO.items():
             self.assertTrue(title and col and what and why and fix, k)
-            self.assertTrue(cat is None or cat in Q.FIX_CATEGORIES, k)
+            self.assertTrue(cat is None or cat in Q.ALL_CATEGORIES, k)
 
     def test_list(self):
         p = run(self.c, "explain")

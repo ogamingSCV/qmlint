@@ -114,12 +114,13 @@ def http_server(directory, delay=0.0):
 
 
 def run_pty(cmd, env, answers, timeout=60):
-    """Run cmd in a pseudo terminal; answers = [(text to wait for, keys to send), ...]."""
+    """Run cmd in a pseudo terminal; answers = [(text to wait for, keys to send), ...].
+    Each text is looked for after the previous match, so repeated prompts work."""
     import pty
     pid, fd = pty.fork()
     if pid == 0:
         os.execvpe(cmd[0], cmd, env)
-    out, todo, end = b"", list(answers), time.time() + timeout
+    out, todo, end, pos = b"", list(answers), time.time() + timeout, 0
     poller = select.poll()                 # poll: no FD_SETSIZE limit like select()
     poller.register(fd, select.POLLIN)
     while time.time() < end:
@@ -131,7 +132,9 @@ def run_pty(cmd, env, answers, timeout=60):
             if not data:
                 break
             out += data
-        if todo and todo[0][0].encode() in out:
+        hit = out.find(todo[0][0].encode(), pos) if todo else -1
+        if hit >= 0:               # each answer waits for its own (next) prompt
+            pos = hit + len(todo[0][0].encode())
             time.sleep(0.5)        # let the program switch the terminal to raw mode first
             os.write(fd, todo.pop(0)[1].encode())
         if os.waitpid(pid, os.WNOHANG)[0]:

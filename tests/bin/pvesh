@@ -123,6 +123,14 @@ def main():
             out({"status": (r or {}).get("status", "stopped")})
         if path in api:
             out(api[path])
+        m = re.match(r"^/nodes/([^/]+)/tasks/([^/]+)/(status|log)$", path)
+        if m:
+            fails = state.get("task_fail", {})
+            upid = m.group(2)
+            if m.group(3) == "log":
+                out([{"n": i + 1, "t": t} for i, t in enumerate(
+                    state.get("task_log", {}).get(upid, ["TASK OK"]))])
+            out({"status": "stopped", "exitstatus": fails.get(upid, "OK"), "upid": upid})
         if "/agent/" in path:
             fail("QEMU guest agent is not running", 500)
         fail("no such path: %s" % path, 404)
@@ -150,6 +158,17 @@ def main():
         with open(STATE, "w") as f:
             json.dump(state, f)
         out("UPID:%s:fake:%s" % (node, action))
+
+    m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/snapshot/([^/]+)$", path)
+    if method == "delete" and m:
+        node, kind, vmid, name = m.groups()
+        p = conf_path(node, vmid, kind)
+        secs, order = read_conf(p)
+        if name not in secs:
+            fail("snapshot '%s' does not exist" % name, 500)
+        secs.pop(name)
+        write_conf(p, secs, [o for o in order if o != name], kind)
+        out("UPID:%s:fake:delsnapshot:%s" % (node, vmid))
 
     m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/config$", path)
     if method == "set" and m:

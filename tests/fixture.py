@@ -95,6 +95,20 @@ ostype: l26
 scsi0: local-lvm:vm-104-disk-0,discard=on,iothread=1,size=20G
 scsihw: virtio-scsi-single
 tags: appliance;openbsd;mail
+
+[pre-upgrade]
+description: before 7.8
+machine: q35
+snaptime: @DAYS:100@
+vmstate: local-lvm:vm-104-state-pre-upgrade
+
+[weekly]
+parent: pre-upgrade
+snaptime: @DAYS:40@
+
+[fresh]
+parent: weekly
+snaptime: @DAYS:2@
 """),
     # Agent answers, but without OS info (BSD)
     105: ("pve1", "running", """\
@@ -205,6 +219,9 @@ rootfs: local-zfs:subvol-300-disk-0,size=8G
 startup: order=1
 tags: debian12
 unprivileged: 1
+
+[before-dist-upgrade]
+snaptime: @DAYS:10@
 """),
     # Docker without keyctl, volume mount point not in backup
     301: ("pve1", "running", """\
@@ -319,6 +336,9 @@ unused0: local-zfs:subvol-311-disk-1
 
 [pve:pending]
 memory: 2048
+
+[pre-migration]
+snaptime: @DAYS:120@
 """),
     # template: ignored
     399: ("pve1", "stopped", """\
@@ -552,6 +572,13 @@ def resources():
     return out
 
 
+def days(conf):
+    """@DAYS:n@ -> epoch time n days ago (snapshot times)."""
+    import time
+    return re.sub(r"@DAYS:(\d+)@", lambda m: str(int(time.time()) - int(m.group(1)) * 86400 - 600),
+                  conf)
+
+
 class Cluster(object):
     """A built fixture with running fake sockets. Use as context manager."""
 
@@ -591,13 +618,13 @@ class Cluster(object):
             d = os.path.join(self.pve, "nodes", node, "qemu-server")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
-                f.write(conf)
+                f.write(days(conf))
         os.makedirs(os.path.join(self.pve, "nodes", "pve1", "lxc"), exist_ok=True)
         for vmid, (node, status, conf) in self.cts.items():
             d = os.path.join(self.pve, "nodes", node, "lxc")
             os.makedirs(d, exist_ok=True)
             with open(os.path.join(d, "%d.conf" % vmid), "w") as f:
-                f.write(conf)
+                f.write(days(conf))
         os.symlink("nodes/pve1", os.path.join(self.pve, "local"))
         vmlist = dict((str(k), {"node": v[0], "type": "qemu", "version": 1})
                       for k, v in self.vms.items())
@@ -737,6 +764,14 @@ class Cluster(object):
         env.pop("QMLINT_JUST_UPDATED", None)
         env.update(extra)
         return env
+
+    def patch_state(self, fn):
+        """fn(state dict) changes the fake API state."""
+        with open(self.state) as f:
+            st = json.load(f)
+        fn(st)
+        with open(self.state, "w") as f:
+            json.dump(st, f)
 
     def calls(self):
         if not os.path.exists(self.log):
