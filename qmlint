@@ -202,7 +202,9 @@ CHECK_INFO = {
              "The VM runs the QEMU version that is currently installed on the node.",
              "After a pve-qemu-kvm update, running VMs keep the old binary until they are "
              "restarted - bug and security fixes do not reach them.",
-             "Full stop/start, or live-migrate the VM to another node and back.", None),
+             "Full stop/start, or live-migrate the VM to another node. 'qmlint --fix --only "
+             "qemu' does it per VM: live migration where possible, otherwise a restart.",
+             "qemu"),
     "ostype": ("OS type", "OSType",
                "The OS type in the VM/CT options matches the OS the guest reports.",
                "Proxmox enables guest-specific optimisations based on it (Hyper-V enlightenments "
@@ -430,12 +432,19 @@ EXPLICIT = [
      "AppArmor off / all capabilities are usually copied workarounds (Docker in LXC): Docker "
      "or other software in the CT may stop working after the next CT restart. qmlint undo "
      "cannot revert it - the line is logged and the old config is in the backup of the run."),
+    ("qemu", "outdated QEMU: live migration (or restart)",
+     "Live migration moves the VM to another node, where it runs in a fresh QEMU process. The "
+     "VM pauses only for the final switch: usually well under 0.1 s, VMs that write a lot of "
+     "RAM can take up to a second or more; TCP connections survive. VMs are moved one at a "
+     "time to the node with the most free RAM and stay there. VMs that cannot be live-migrated "
+     "(local disks, PCI/USB passthrough, single node, host CPU on different nodes) are "
+     "RESTARTED instead (clean shutdown + start, never forced) - real downtime, marked per VM."),
     ("privnesting", "remove nesting=1 from privileged CTs",
      "systemd services in the CT may fail without nesting (sandboxing). The better fix is an "
      "unprivileged CT. Applies at the next CT restart."),
 ]
 # finding (check) each explicit category fixes - for exceptions ('a')
-EXPLICIT_CHECK = {"snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
+EXPLICIT_CHECK = {"qemu": "qemu", "snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
                   "bus": "bus", "winscsi": "scsihw", "machine": "machine", "raw": "raw",
                   "privnesting": "nesting"}
 EXPLICIT_CATEGORIES = [c for c, _, _ in EXPLICIT]
@@ -4455,6 +4464,7 @@ def choose_categories(sel, storages, skip):
                 seen.add(it.cat)
     for c in EXPLICIT_CATEGORIES:
         count[c] = [0, 0]
+    _PLANNED_MIGRATIONS.clear()
     for v in sel:
         items = [i for i in explicit_items(v, set(EXPLICIT_CATEGORIES), storages)
                  if not fix_item_accepted(i)]
@@ -4859,6 +4869,8 @@ def explicit_items(g, cats, storages, now=False, timeout=300):
         _explicit_ct(g, conf, cats, add)
         return _with_snapshots(g, cats, items)
     win = g.family == "windows"
+    if "qemu" in cats:
+        _qemu_items(g, storages, add, timeout, _PLANNED_MIGRATIONS)
     if "nic" in cats:
         for k, model in nics(conf):
             if model != "virtio" and model != "?":
@@ -4903,6 +4915,171 @@ def explicit_items(g, cats, storages, now=False, timeout=300):
                 finding=_finding(g, "machine"),
                 note=MACHINE_NOTE.get(g.family) or MACHINE_NOTE["linux"])
     return _with_snapshots(g, cats, items)
+
+
+def ha_allowed_nodes(g):
+    """Nodes an HA-managed guest may run on (HA group / node-affinity rules), None = any."""
+    if not g.ha_active:
+        return None
+    ha = read_ha()
+    allowed = None
+    grp = ha["groups"].get(g.ha.get("group") or "")
+    if grp and grp.get("nodes"):
+        allowed = set(n.split(":")[0].strip() for n in str(grp["nodes"]).split(",") if n.strip())
+    sid = "vm:%d" % g.vmid
+    for r in ha["rules"]:
+        if r.get("_type") == "node-affinity" and sid in str(r.get("resources", "")).split(",") \
+                and not _truthy(r.get("disable", 0)):
+            nodes = set(n.split(":")[0].strip() for n in str(r.get("nodes", "")).split(",")
+                        if n.strip())
+            allowed = nodes if allowed is None else allowed & nodes
+    return allowed
+
+
+_NODE_FREE = {}
+_PLANNED_MIGRATIONS = {}          # target node -> VMs planned there in this run
+
+
+def node_free_mem():
+    """Node -> free RAM in bytes (from /cluster/resources), {} if unknown."""
+    if not _NODE_FREE:
+        try:
+            for r in pvesh("get", "/cluster/resources", {"type": "node"}) or []:
+                if r.get("type") == "node" and r.get("status", "online") == "online":
+                    _NODE_FREE[r["node"]] = int(r.get("maxmem", 0)) - int(r.get("mem", 0))
+        except (PveshError, ValueError, KeyError):
+            pass
+        _NODE_FREE.setdefault("_", 0)
+    return dict((k, v) for k, v in _NODE_FREE.items() if k != "_")
+
+
+def _vtuple_q(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+
+
+def live_migration_blocker(vm, storages):
+    """Why the VM cannot be live-migrated, or None."""
+    conf = vm.cur
+    if CLUSTER_NODES <= 1:
+        return "single node"
+    disks, cds = drives(conf)
+    vols = [d.storage for d in disks] + [
+        (parse_opts(conf[k])[0] or "").split(":")[0] for k in ("efidisk0", "tpmstate0")
+        if k in conf]
+    local = sorted(set(s for s in vols if s and not storage_shared(storages.get(s) or {})))
+    if local:
+        return "local disks on %s" % ", ".join(local)
+    for d in cds:
+        sid = d.vol.split(":")[0] if ":" in d.vol else None
+        if sid and not storage_shared(storages.get(sid) or {}):
+            return "%s: ISO on local storage %s (eject it first)" % (d.key, sid)
+    pt = sorted(k for k in conf if re.match(r"^(hostpci|usb)\d+$", k))
+    if pt:
+        return "passthrough (%s)" % ", ".join(pt)
+    first, o = parse_opts(conf.get("cpu") or "")
+    if (o.get("cputype") or first) in ("host", "max") and nodes_same_cpu(NODE_CPUS) is not True:
+        return "CPU type host on nodes with different CPUs"
+    return None
+
+
+def migration_target(vm, planned):
+    """Best node for vm: online, allowed by HA, can run its CPU type, has the newest QEMU
+    (when known); most free RAM (minus what this run already moves there)."""
+    online = online_nodes()
+    nodes = [n for n in (online or NODE_CPUS) if n != vm.node and online.get(n, True)]
+    allowed = ha_allowed_nodes(vm)
+    if allowed is not None:
+        nodes = [n for n in nodes if n in allowed]
+    first, o = parse_opts(vm.cur.get("cpu") or "")
+    ct = o.get("cputype") or first or "kvm64"
+    if ct in CPU_LEVELS:
+        need = CPU_LEVELS.index(ct)
+        nodes = [n for n in nodes if NODE_CPUS.get(n) is None or cpu_level(NODE_CPUS[n]) >= need]
+    src = _vtuple_q(node_qemu_version(vm.node))
+    if src:
+        nodes = [n for n in nodes if not node_qemu_version(n)
+                 or _vtuple_q(node_qemu_version(n)) >= src]
+    if not nodes:
+        return None
+    free = node_free_mem()
+    mem = int(re.sub(r"\D", "", vm.cur.get("memory") or "") or 2048) * 2 ** 20
+    return max(sorted(nodes), key=lambda n: free.get(n, 0) - planned.get(n, 0) * mem)
+
+
+def _qemu_action(vm, target, timeout):
+    def action(rec):
+        if target:
+            ha = vm.ha_active
+            print("  %d %s: live migration %s → %s%s ..." % (vm.vmid, vm.name, vm.node, target,
+                                                         " (via HA)" if ha else ""))
+            try:
+                upid = run_task("create", api_base(vm) + "/migrate",
+                                {"target": target, "online": 1}, timeout=3600)
+            except PveshError as e:
+                print(paint("    migration failed: %s - the VM stays on %s" % (e, vm.node), BAD))
+                return False
+            if ha and not wait_node(vm, target, 900):
+                print(paint("    HA has not moved the VM to %s yet - check 'ha-manager status'"
+                            % target, OPT))
+                return False
+            down = next((m.group(1) for l in task_log(upid) if upid
+                         for m in [re.search(r"downtime (\d+) ?ms", l)] if m), None)
+            print(paint("    ✓ running on %s%s" % (target, ", downtime %s ms" % down if down
+                                                  else ""), OK))
+            rec.event(vm, "(migrated)", "%s → %s%s" % (vm.node, target,
+                                                      ", downtime %s ms" % down if down else ""))
+            vm.node = target
+            return True
+        print("  %d %s: restart (clean shutdown, timeout %ss, then start) ..." % (
+            vm.vmid, vm.name, timeout))
+        try:
+            run_task("create", api_base(vm) + "/status/reboot", {"timeout": timeout},
+                     timeout=timeout + 300)
+        except PveshError as e:
+            print(paint("    restart failed: %s - check the VM" % e, BAD))
+            return False
+        if not wait_status(vm, "running", 180):
+            print(paint("    not running after the restart - check the VM now!", BAD))
+            return False
+        print(paint("    ✓ running again with the current QEMU", OK))
+        rec.event(vm, "(restarted)", "new QEMU binary")
+        return True
+    return action
+
+
+def wait_node(vm, node, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            for r in pvesh("get", "/cluster/resources", {"type": "vm"}) or []:
+                if int(r.get("vmid", 0)) == vm.vmid and r.get("node") == node \
+                        and r.get("status") == "running":
+                    return True
+        except PveshError:
+            pass
+        time.sleep(3)
+    return False
+
+
+def _qemu_items(vm, storages, add, timeout, planned):
+    if not (vm.qemu_outdated and vm.status == "running"):
+        return
+    why = live_migration_blocker(vm, storages)
+    target = None if why else migration_target(vm, planned)
+    if not why and not target:
+        why = "no suitable target node (online, HA rules, CPU type, QEMU version)"
+    if target:
+        planned[target] = planned.get(target, 0) + 1
+        add("qemu", OPT, "live migration %s → %s (pause usually < 0.1 s)" % (vm.node, target),
+            "the VM then runs the QEMU version installed now (bug and security fixes)", None,
+            action=_qemu_action(vm, target, timeout), finding=_finding(vm, "qemu"))
+    else:
+        add("qemu", BAD, "RESTART - %s: no live migration, the VM is shut down and started "
+                         "(DOWNTIME)" % why,
+            "the VM then runs the QEMU version installed now (bug and security fixes)", None,
+            action=_qemu_action(vm, None, timeout), finding=_finding(vm, "qemu"),
+            note="pending changes apply as well: %s" % ", ".join(sorted(vm.pend_keys))
+            if vm.pend_keys else None)
 
 
 MACHINE_NOTE = {
@@ -4962,6 +5139,7 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
         print(paint("--only %s: asked item by item, needs a terminal - nothing done for "
                     "it." % names, OPT))
         return
+    _PLANNED_MIGRATIONS.clear()
     items = [i for v in sel for i in explicit_items(v, cats, storages, args.now,
                                                     args.shutdown_timeout)
              if not fix_item_accepted(i)]

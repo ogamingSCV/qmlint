@@ -152,13 +152,36 @@ def main():
             out({})
         fail("QEMU guest agent is not running", 500)
 
-    m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/(shutdown|start|stop)$", path)
+    m = re.match(r"^/nodes/([^/]+)/qemu/(\d+)/migrate$", path)
+    if method == "create" and m:
+        node, vmid = m.groups()
+        target = params["target"]
+        src = conf_path(node, vmid)
+        dst = conf_path(target, vmid)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.rename(src, dst)
+        for r in state["resources"]:
+            if str(r["vmid"]) == vmid:
+                r["node"] = target
+        vl = os.path.join(PVE, ".vmlist")
+        if os.path.exists(vl):
+            with open(vl) as f:
+                data = json.load(f)
+            if vmid in data.get("ids", {}):
+                data["ids"][vmid]["node"] = target
+                with open(vl, "w") as f:
+                    json.dump(data, f)
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        out("UPID:%s:fake:qmigrate:%s" % (node, vmid))
+
+    m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/status/(shutdown|start|stop|reboot)$", path)
     if method == "create" and m:
         node, kind, vmid, action = m.groups()
         for r in state["resources"]:
             if str(r["vmid"]) == vmid:
-                r["status"] = "running" if action == "start" else "stopped"
-        if action == "start":   # pending changes apply on start
+                r["status"] = "running" if action in ("start", "reboot") else "stopped"
+        if action in ("start", "reboot"):   # pending changes apply on start
             p = conf_path(node, vmid, kind)
             secs, order = read_conf(p)
             secs[None].update(secs.pop("PENDING", {}) or {})
