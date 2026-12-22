@@ -32,7 +32,7 @@ class UnprivCase(unittest.TestCase):
     def convert(self, **env):
         self.set_storage()
         return self.pty(["--fix", "cirunner", "--only", "unpriv"],
-                        [("Select?", "y"), ("action(s): ", "yes\n")], **env)
+                        [("Select?", "y"), ("action(s): ", "yes\n"), ("[d] delete now", "k")], **env)
 
 
 class TestUnpriv(UnprivCase):

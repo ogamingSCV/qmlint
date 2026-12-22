@@ -175,7 +175,21 @@ def main():
             fail("400 Bad Request: unable to acquire lock on snapshot directory", 500)
         for b in state.get("backups", []):
             if b["volid"] == m.group(3):
-                b.update(params)
+                b.update((k, int(v) if k == "protected" else v) for k, v in params.items())
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        out(None)
+
+    m = re.match(r"^/nodes/([^/]+)/storage/([^/]+)/content/(.+)$", path)
+    if method == "delete" and m:
+        hit = next((b for b in state.get("backups", []) if b["volid"] == m.group(3)), None)
+        if hit is None:
+            fail("volume '%s' does not exist" % m.group(3), 500)
+        if hit.get("protected"):
+            fail("backup is protected", 500)
+        if state.get("delete_fail"):
+            fail(state["delete_fail"], 500)
+        state["backups"].remove(hit)
         with open(STATE, "w") as f:
             json.dump(state, f)
         out(None)
@@ -190,7 +204,8 @@ def main():
             state["backups"].append({
                 "volid": "%s:backup/vzdump-lxc-%s-2026_12_21-00_00_%02d.tar.zst" % (
                     params["storage"], vmid, n), "vmid": int(vmid), "ctime": int(time.time()) + n,
-                "content": "backup", "protected": int(params.get("protected", 0))})
+                "content": "backup", "protected": int(params.get("protected", 0)),
+                "size": 123456789 + n, "notes": params.get("notes-template", "")})
             with open(STATE, "w") as f:
                 json.dump(state, f)
         out(upid)

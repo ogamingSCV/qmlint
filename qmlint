@@ -169,7 +169,7 @@ VM_CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw"
                  "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
                  "boot", "onboot", "snap", "backup", "ha", "lock"]
 CT_CHECK_KEYS = ["eol", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
-                 "unused", "onboot", "snap", "backup", "ha", "lock"]
+                 "unused", "onboot", "snap", "backup", "ha", "lock", "convbackup"]
 CHECK_KEYS = VM_CHECK_KEYS + [k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS]
 CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
                     "nesting": "feat", "docker": "docker", "mpbackup": "mps", "bind": "mps",
@@ -348,6 +348,15 @@ CHECK_INFO = {
              "Make sure no such job is running, then 'qm unlock <id>' / 'pct unlock <id>'. "
              "--fix removes it when no task runs for the guest anywhere in the cluster "
              "('suspended' and 'mounted' are never removed).", "unlock"),
+    "convbackup": ("Conversion backup", "-",
+                   "Backups made by 'qmlint --fix --only unpriv' are deleted or kept on "
+                   "purpose: kept ones are flagged after keep_days, scheduled deletions that "
+                   "could not run are flagged at once.",
+                   "They are protected, so no retention ever removes them - forgotten ones "
+                   "fill the backup storage.",
+                   "'qmlint --fix --only convbackup' deletes them (each one checked first); "
+                   "scheduled deletions run daily via qmlint-housekeeping.timer or 'qmlint "
+                   "--housekeeping'.", "convbackup"),
     "priv": ("Unprivileged CT", "Priv",
              "Containers run unprivileged (root in the CT is mapped to an unprivileged host UID).",
              "In a privileged CT, root is real root on the host: a kernel bug, a writable "
@@ -397,7 +406,7 @@ IGNORE = set()
 HIDE_ALWAYS = set()
 SNAP_CFG = {"warn_days": 30, "max_days": 90, "max_count": 5}
 CPU_CFG = {"prefer": "host"}
-UNPRIV_CFG = {"storage": None}        # backup storage for --fix --only unpriv
+UNPRIV_CFG = {"storage": None, "keep_days": 14}   # --fix --only unpriv
 CONFIG_IN_USE = [None]                # config file of this run (for saving settings)
 COMPLETION_CFG = {"group": "sudo"}    # group that may read the guest-name cache          # --fix cpu: host where possible, or the common level
 UPDATE_CFG = {"enabled": True, "proxy": None}
@@ -455,12 +464,17 @@ EXPLICIT = [
      "archive later (changes made inside the CT since then are lost). CTs with bind mounts, "
      "device passthrough, raw lxc.* lines, NFS/CIFS mounts, snapshots, HA or replication are "
      "refused."),
+    ("convbackup", "delete conversion backups (unpriv)",
+     "Deletes the backups the unprivileged conversions made - the way back to the old "
+     "privileged CT ('qmlint undo') is gone afterwards. Each one is checked first (exact "
+     "volume, creation time, size, qmlint note, protection, storage target, CT state). "
+     "a = keep it (no scheduled deletion)."),
     ("privnesting", "remove nesting=1 from privileged CTs",
      "systemd services in the CT may fail without nesting (sandboxing). The better fix is an "
      "unprivileged CT. Applies at the next CT restart."),
 ]
 # finding (check) each explicit category fixes - for exceptions ('a')
-EXPLICIT_CHECK = {"unpriv": "priv", "qemu": "qemu", "snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
+EXPLICIT_CHECK = {"convbackup": "convbackup", "unpriv": "priv", "qemu": "qemu", "snapshot": "snap", "unused": "unused", "nic": "nic", "diskbackup": "backup",
                   "bus": "bus", "winscsi": "scsihw", "machine": "machine", "raw": "raw",
                   "privnesting": "nesting"}
 EXPLICIT_CATEGORIES = [c for c, _, _ in EXPLICIT]
@@ -3334,6 +3348,10 @@ def evaluate_ct(ct, conf, storages):
     ck[0] = "snap"
     snap_check(ct, cells, add)
 
+    ck[0] = "convbackup"
+    conv_check(ct, add)
+    ct.info += conv_info(ct)
+
     ck[0] = "lock"
     lock_check(ct, conf, add)
 
@@ -4875,6 +4893,7 @@ def explicit_items(g, cats, storages, now=False, timeout=300):
 
     def add(cat, sev, change, why, op, **kw):
         items.append(FixItem(g, cat, sev, change, why, op, **kw))
+        return items[-1]
     if "unused" in cats:
         for k in sorted((k for k in conf if re.match(r"^unused\d+$", k)), key=lambda k: int(k[6:])):
             vol = parse_opts(conf[k])[0] or conf[k]
@@ -5270,6 +5289,9 @@ def _unpriv_action(ct, timeout):
         else:
             print(paint("    backup: %s - NOT protected (protect it by hand, or a backup job's "
                         "retention may prune it later)" % volid, OPT))
+        rec.event(ct, "(unpriv backup)", volid)
+        entry = conv_entry(ct, sid, volid, rec.run)
+        CONV_NEW.append(entry)
 
         def rollback(reason):
             print(paint("    %s - restoring the original backup ..." % reason, BAD))
@@ -5298,17 +5320,437 @@ def _unpriv_action(ct, timeout):
         except PveshError as e:
             print(paint("    could not set nesting=1: %s" % e, OPT))
         rec.record(ct, [("unprivileged", ct.cur.get("unprivileged"), "1", "")])
-        rec.event(ct, "(unpriv backup)", volid)
+        entry["expect_unpriv"] = True
         if was_running:
             start_again()
             ok, text = ct_health(ct)
             if not ok:
                 rec.event(ct, "(unpriv rolled back)", text)
+                entry["expect_unpriv"] = False
                 return rollback("CT %s after the conversion" % text)
             print(paint("    ✓ unprivileged, %s" % text, OK if "check" not in text else OPT))
         else:
             print(paint("    ✓ unprivileged (left stopped, as before)", OK))
         return True
+    return action
+
+
+# --------------------------------------------------------------------------
+# Conversion backups: registry, scheduled deletion (qmlint --housekeeping + daily timer)
+#
+# /etc/pve/qmlint/cleanup holds every backup an unpriv conversion made, with the decision
+# taken after the conversion (delete now / in N days / keep). A deletion only happens if the
+# backup is exactly the one recorded: same volume ID, creation time, size, qmlint note,
+# still protected, same storage target, matching conversion in the change log, CT still in
+# the state the conversion left it. Anything else: skipped, logged, shown in -v.
+# --------------------------------------------------------------------------
+
+CONV_NOTE = "qmlint: before the unprivileged conversion"
+CONV_NEW = []                       # entries created in this run (decision still open)
+TAKEOVER_DAYS = 2                   # other nodes act this long after the due date
+LOCK_TTL = 120                      # pmxcfs lock directories expire after 120 s
+SYSTEMD_DIR = os.environ.get("QMLINT_SYSTEMD_DIR", "/etc/systemd/system")
+
+
+def cleanup_path():
+    return os.path.join(qmlint_dir(os.environ.get("QMLINT_STATE_DIR", "/var/lib/qmlint")),
+                        "cleanup")
+
+
+def read_cleanup():
+    try:
+        with open(cleanup_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("entries", []) if isinstance(data, dict) else []
+    except (OSError, ValueError):
+        return []
+
+
+def write_cleanup(entries):
+    path = cleanup_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "entries": entries}, f, indent=1, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+def storage_target(sid):
+    """What a storage ID points to (PBS server/datastore/namespace, path, export ...)."""
+    try:
+        cfg = next((s for s in read_storages() if s.get("storage") == sid), None)
+    except (OSError, ValueError):
+        cfg = None
+    if not cfg:
+        return None
+    return dict((k, str(cfg[k])) for k in ("type", "server", "datastore", "namespace", "path",
+                                          "export", "pool", "share", "fingerprint")
+                if cfg.get(k) not in (None, ""))
+
+
+def backup_info(node, sid, vmid, volid):
+    """The storage's own record of one backup volume (None = not found)."""
+    res = pvesh("get", "/nodes/%s/storage/%s/content" % (node, sid),
+                {"content": "backup", "vmid": vmid}) or []
+    return next((r for r in res if r.get("volid") == volid), None)
+
+
+def conv_entry(ct, sid, volid, run):
+    try:
+        info = backup_info(ct.node, sid, ct.vmid, volid) or {}
+    except PveshError:
+        info = {}
+    return {"id": "%s-%d" % (run, ct.vmid), "run": run, "vmid": ct.vmid, "name": ct.name,
+            "node": ct.node, "storage": sid, "volid": volid, "target": storage_target(sid),
+            "ctime": info.get("ctime"), "size": info.get("size"),
+            "protected": _truthy(info.get("protected", 0)),
+            "created": int(time.time()), "expect_unpriv": False, "state": "open"}
+
+
+def _day(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "?"
+
+
+def jlog(msg, prio="info"):
+    """Journal entry (tag qmlint) for every housekeeping step. Under systemd stdout is the
+    journal already; in a terminal 'logger' writes it."""
+    test = os.environ.get("QMLINT_JOURNAL_FILE")
+    if test:
+        with open(test, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (prio, msg))
+    elif not os.environ.get("INVOCATION_ID") and shutil.which("logger"):
+        subprocess.run(["logger", "-t", "qmlint", "-p", "user." + prio, msg],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.environ.get("INVOCATION_ID"):
+        print(msg)
+
+
+class ClusterLock(object):
+    """pmxcfs lock (mkdir in /etc/pve/priv/lock is atomic cluster-wide, like PVE's own)."""
+
+    def __init__(self, name):
+        self.path = os.path.join(PVE_DIR, "priv", "lock", name)
+        self.held = False
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        end = time.time() + 30
+        while True:
+            try:
+                os.mkdir(self.path)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.stat(self.path).st_mtime > LOCK_TTL:
+                        os.rmdir(self.path)          # expired lock of a crashed run
+                        continue
+                except OSError:
+                    continue
+                if time.time() > end:
+                    raise OSError("cluster lock %s is held by another node" % self.path)
+                time.sleep(1)
+
+    def __exit__(self, *a):
+        if self.held:
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+
+
+def update_entry(eid, **changes):
+    """Change one registry entry under the cluster lock; returns the new entry."""
+    with ClusterLock("qmlint-cleanup"):
+        entries = read_cleanup()
+        hit = next((e for e in entries if e["id"] == eid), None)
+        if hit is not None:
+            hit.update(changes)
+            write_cleanup(entries)
+        return hit
+
+
+def claim_entry(eid):
+    """Mark an entry as being worked on by this node; None if another node has it."""
+    me = local_node()
+    with ClusterLock("qmlint-cleanup"):
+        entries = read_cleanup()
+        e = next((x for x in entries if x["id"] == eid), None)
+        if e is None or e.get("state") not in ("scheduled", "keep", "skipped", "failed",
+                                                "claimed"):
+            return None
+        if e.get("state") == "claimed" and e.get("claimed_by") != me and \
+                time.time() - e.get("claimed_at", 0) < 86400:
+            return None
+        e["prev_state"] = e["state"] if e["state"] != "claimed" else e.get("prev_state")
+        e.update(state="claimed", claimed_by=me, claimed_at=int(time.time()))
+        write_cleanup(entries)
+        return dict(e)
+
+
+def verify_entry(e):
+    """Every check before a deletion; returns (ok, reason)."""
+    ev = [x for x in read_changes() if x["run"] == e["run"] and x["vmid"] == e["vmid"]
+          and x["key"] == "(unpriv backup)" and x["new"] == e["volid"]]
+    if not ev:
+        return False, "the change log has no matching conversion (run %s)" % e["run"]
+    tgt = storage_target(e["storage"])
+    if tgt is None:
+        return False, "storage %s no longer exists" % e["storage"]
+    if e.get("target") and tgt != e["target"]:
+        return False, "storage %s points somewhere else now (%s, was %s)" % (
+            e["storage"], tgt, e["target"])
+    try:
+        info = backup_info(e["node"], e["storage"], e["vmid"], e["volid"])
+    except PveshError as ex:
+        return False, "backup list not readable: %s" % ex
+    if info is None:
+        return False, "backup no longer exists"
+    if e.get("ctime") is not None and info.get("ctime") != e["ctime"]:
+        return False, "creation time differs (%s, recorded %s)" % (info.get("ctime"),
+                                                                  e["ctime"])
+    if e.get("size") is not None and info.get("size") != e["size"]:
+        return False, "size differs (%s, recorded %s)" % (info.get("size"), e["size"])
+    if CONV_NOTE not in str(info.get("notes") or ""):
+        return False, "note changed (not '%s' any more)" % CONV_NOTE
+    if e.get("protected", True) and not _truthy(info.get("protected", 0)):
+        return False, "protection removed by hand"
+    g = _Guests().get(e["vmid"])
+    if g is None:
+        return False, "CT %d no longer exists (the backup may be its last copy)" % e["vmid"]
+    if g.kind != "lxc" or (g.cur.get("unprivileged") == "1") != bool(e.get("expect_unpriv")):
+        return False, "CT %d is not in the state the conversion left it" % e["vmid"]
+    return True, None
+
+
+def delete_conv_backup(e, rec, how):
+    """Checks, protection off, delete, log. how: 'now' / 'scheduled <date>'. -> bool"""
+    tag = "%d %s: %s" % (e["vmid"], e["name"], e["volid"])
+    claimed = claim_entry(e["id"])
+    if claimed is None:
+        jlog("qmlint housekeeping: %s - another node is working on it, skipped" % tag)
+        return False
+    ok, why = verify_entry(claimed)
+    if not ok:
+        update_entry(e["id"], state="skipped", reason=why)
+        jlog("qmlint housekeeping: %s NOT deleted - %s" % (tag, why), "warning")
+        print(paint("  ! %s not deleted - %s" % (tag, why), OPT))
+        return False
+    path = "/nodes/%s/storage/%s/content/%s" % (e["node"], e["storage"], e["volid"])
+    prot = claimed.get("protected", True)
+    try:
+        if prot:
+            pvesh("set", path, {"protected": 0})
+        run_task("delete", path, timeout=1800)
+    except PveshError as ex:
+        if prot:
+            try:
+                pvesh("set", path, {"protected": 1})
+            except PveshError:
+                pass
+        why = "deletion failed: %s" % ex
+        update_entry(e["id"], state="failed", reason=why)
+        jlog("qmlint housekeeping: %s NOT deleted - %s" % (tag, why), "err")
+        print(paint("  ✗ %s not deleted - %s" % (tag, why), BAD))
+        return False
+    update_entry(e["id"], state="done", deleted=int(time.time()), reason=how)
+    g = _Guests().get(e["vmid"]) or CT({"vmid": e["vmid"], "node": e["node"],
+                                         "name": e["name"]})
+    rec.event(g, "(backup deleted)", "%s (%s)" % (e["volid"], how))
+    jlog("qmlint housekeeping: %s deleted (%s)" % (tag, how), "notice")
+    print(paint("  ✓ %s deleted" % tag, OK))
+    return True
+
+
+def due_entries(entries, timer):
+    """Scheduled entries this node should run now. The timer respects the node; overdue
+    entries of other nodes are taken over after TAKEOVER_DAYS."""
+    now, me, out = time.time(), local_node(), []
+    for e in entries:
+        if e.get("state") != "scheduled" or now < e.get("due", 0):
+            continue
+        mine = e.get("node") == me
+        if timer and not mine and now < e["due"] + TAKEOVER_DAYS * 86400:
+            continue
+        out.append(e)
+    return out
+
+
+def run_housekeeping():
+    """qmlint --housekeeping: due scheduled deletions. In a terminal: list + 'yes'."""
+    entries = read_cleanup()
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    due = due_entries(entries, timer=not tty)
+    if due and not shutil.which("pvesh"):
+        jlog("qmlint housekeeping: pvesh not found - nothing done", "err")
+        return 1
+    if not due:
+        if tty:
+            print("Nothing due.  (%d conversion backup(s) registered - 'qmlint --fix --only "
+                  "convbackup' lists them)" % len(entries))
+        return 0
+    if tty:
+        print(paint("═══ Scheduled deletions due (%d) ═══" % len(due), "hdr"))
+        for e in due:
+            print("   %d %-16s %s  (scheduled for %s on %s)" % (
+                e["vmid"], trunc(e["name"], 16), e["volid"], _day(e.get("due")), e["node"]))
+        if not confirm("Type 'yes' to delete these backups: "):
+            print("Aborted, nothing deleted.")
+            return 1
+    rec = ChangeLog("cleanup")
+    for e in due:
+        if e.get("node") != local_node():
+            jlog("qmlint housekeeping: taking over %s from node %s" % (e["volid"], e["node"]))
+        delete_conv_backup(e, rec, "scheduled %s" % _day(e.get("decided")))
+    rec.save()
+    return 0
+
+
+UNIT_SERVICE = """[Unit]
+Description=qmlint housekeeping (scheduled deletion of conversion backups)
+After=pve-cluster.service
+ConditionPathExists=%(cleanup)s
+
+[Service]
+Type=oneshot
+ExecStart=%(exe)s --housekeeping --no-update-check --color never
+SyslogIdentifier=qmlint
+Nice=10
+"""
+UNIT_TIMER = """[Unit]
+Description=Daily qmlint housekeeping
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install_units(create):
+    """qmlint-housekeeping.service/.timer: refresh installed ones; create=True installs."""
+    files = {"qmlint-housekeeping.service": UNIT_SERVICE % {
+        "cleanup": cleanup_path(), "exe": self_path()},
+        "qmlint-housekeeping.timer": UNIT_TIMER}
+    paths = dict((n, os.path.join(SYSTEMD_DIR, n)) for n in files)
+    present = os.path.exists(paths["qmlint-housekeeping.timer"])
+    if not present and not create:
+        return False
+    changed = False
+    for n, text in files.items():
+        try:
+            with open(paths[n], encoding="utf-8") as f:
+                if f.read() == text:
+                    continue
+        except OSError:
+            pass
+        try:
+            write_config(paths[n], text)
+            changed = True
+        except OSError:
+            return False
+    if changed and shutil.which("systemctl") and not os.environ.get("QMLINT_SYSTEMD_DIR"):
+        subprocess.run(["systemctl", "daemon-reload"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        if not present:
+            subprocess.run(["systemctl", "enable", "--now", "qmlint-housekeeping.timer"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+def decide_conversions(rec):
+    """After the conversions: delete now / in keep_days (Enter) / keep - once for all."""
+    if not CONV_NEW:
+        return
+    rec.save()                       # the conversion must be in the log before any deletion
+    days = int(UNPRIV_CFG["keep_days"])
+    print()
+    print(paint("═══ Conversion backups ═══", "hdr"))
+    for e in CONV_NEW:
+        print("   %d %-16s %s  (%s)" % (e["vmid"], trunc(e["name"], 16), e["volid"],
+                                       "converted" if e["expect_unpriv"] else "rolled back"))
+    print("Check the CT(s) now - services, mounts, Docker ... - then decide (this prompt "
+          "can stay open):")
+    k = read_key("   [d] delete now   [s] delete in %d days (Enter)   [k] keep (protected): "
+                 % days, "dsk", "s")
+    now = int(time.time())
+    for e in CONV_NEW:
+        e["decided"] = now
+        e["state"] = {"d": "scheduled", "s": "scheduled", "k": "keep"}[k]
+        e["due"] = now if k == "d" else now + days * 86400
+    try:
+        with ClusterLock("qmlint-cleanup"):
+            entries = read_cleanup() + CONV_NEW
+            write_cleanup(entries)
+    except OSError as ex:
+        print(paint("  ! could not record the decision (%s) - the backups stay protected" %
+                    ex, BAD))
+        return
+    for e in CONV_NEW:
+        jlog("qmlint: conversion backup %s of CT %d: %s" % (
+            e["volid"], e["vmid"], {"d": "delete now", "k": "keep",
+                                    "s": "delete on %s" % _day(e["due"])}[k]))
+    if k == "d":
+        for e in CONV_NEW:
+            delete_conv_backup(e, rec, "now, right after the conversion")
+    elif k == "s":
+        ok = install_units(create=True)
+        print(paint("  Scheduled for %s: qmlint-housekeeping.timer on %s deletes %s (or run "
+                    "'qmlint --housekeeping' yourself)%s" % (
+                        _day(CONV_NEW[0]["due"]), local_node(),
+                        "it" if len(CONV_NEW) == 1 else "them",
+                        "" if ok else " - timer NOT installed, run it yourself"), NA))
+    else:
+        print(paint("  Kept (protected). 'qmlint --fix --only convbackup' deletes it later.",
+                    NA))
+    del CONV_NEW[:]
+
+
+def conv_backups_of(g):
+    return [e for e in read_cleanup_cached() if e["vmid"] == g.vmid
+            and e.get("state") not in ("done", "cancelled")]
+
+
+_CLEANUP_CACHE = []
+
+
+def read_cleanup_cached():
+    if not _CLEANUP_CACHE:
+        _CLEANUP_CACHE.append(read_cleanup())
+    return _CLEANUP_CACHE[0]
+
+
+def conv_check(ct, add):
+    """Findings for registered conversion backups: kept too long, skipped, failed."""
+    days = int(UNPRIV_CFG["keep_days"])
+    for e in conv_backups_of(ct):
+        st = e.get("state")
+        age = int((time.time() - e.get("created", time.time())) // 86400)
+        if st == "keep" and age >= days:
+            add(OPT, "conversion backup %s kept (protected, %d days) -> delete it once the CT "
+                     "runs fine (--only convbackup)" % (e["volid"], age))
+        elif st in ("skipped", "failed"):
+            add(OPT, "conversion backup %s not deleted: %s -> --only convbackup, or delete "
+                     "it by hand" % (e["volid"], e.get("reason", "?")))
+
+
+def conv_info(ct):
+    out = []
+    for e in conv_backups_of(ct):
+        st = e.get("state")
+        out.append("conversion backup %s: %s" % (e["volid"], {
+            "scheduled": "deleted on %s (scheduled)" % _day(e.get("due")),
+            "keep": "kept (protected)", "claimed": "being deleted by %s" % e.get("claimed_by"),
+            "skipped": "NOT deleted - %s" % e.get("reason"),
+            "failed": "NOT deleted - %s" % e.get("reason")}.get(st, st)))
+    return out
+
+
+def _convbackup_action(e):
+    def action(rec):
+        return delete_conv_backup(e, rec, "now, --only convbackup")
     return action
 
 
@@ -5361,6 +5803,17 @@ MACHINE_NOTE = {
 
 def _explicit_ct(g, conf, cats, add, timeout=300):
     unpriv = conf.get("unprivileged") == "1"
+    if "convbackup" in cats:
+        for e in conv_backups_of(g):
+            if e.get("state") in ("scheduled", "keep", "skipped", "failed"):
+                add("convbackup", OPT, "delete %s (%s, %s%s)" % (
+                    e["volid"], _day(e.get("created")),
+                    "%.1f GiB" % (e["size"] / 2.0 ** 30) if e.get("size") else "size ?",
+                    {"scheduled": ", scheduled for %s" % _day(e.get("due")),
+                     "keep": ", kept"}.get(e["state"], ", %s: %s" % (e["state"],
+                                                                     e.get("reason")))),
+                    "a protected backup is never removed by any retention", None,
+                    action=_convbackup_action(e)).conv_id = e["id"]
     if "unpriv" in cats and not unpriv:
         why = unpriv_blocker(g)
         if why:
@@ -5441,7 +5894,9 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
         print(paint("═══ %s: %s (%d) ═══" % (cat, EXPLICIT_DESC[cat], len(lst)), "hdr"))
         for line in textwrap.wrap(EXPLICIT_WARN[cat], 88):
             print(paint("!  " + line, "warn"))
-        print("   y = select, Enter/n = skip, a = accept as exception, q = stop asking")
+        print("   y = select, Enter/n = skip, a = %s, q = stop asking" % (
+            "keep it (cancels a scheduled deletion)" if cat == "convbackup"
+            else "accept as exception"))
         for it in lst:
             n += 1
             v = it.vm
@@ -5461,6 +5916,15 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
             elif k == "q":
                 stop = True
                 break
+    keep = [i for i in excepted if i.cat == "convbackup"]
+    excepted = [i for i in excepted if i.cat != "convbackup"]
+    for it in keep:
+        try:
+            update_entry(it.conv_id, state="keep", decided=int(time.time()))
+            jlog("qmlint: conversion backup of CT %d set to keep" % it.vm.vmid)
+            print(paint("  kept: %s" % it.change.replace("delete ", "", 1), NA))
+        except OSError as ex:
+            print(paint("  ! could not change %s: %s" % (it.change, ex), BAD))
     if excepted:
         add_fix_exceptions(excepted)
     if not chosen:
@@ -5490,6 +5954,7 @@ def fix_explicit(sel, storages, args, cats, rec, changed_ids, restart):
     for it in acts:
         if it.action(rec):
             changed_ids.append(it.vm.vmid)
+    decide_conversions(rec)
     rec.save()
     if acts and not work and rec.lines:
         print(paint("  Logged as run %s (qmlint log)" % rec.run, NA))
@@ -5979,6 +6444,16 @@ def restore_privileged(g, volid, e, rec, timeout):
         print(paint("  ✗ %d %s: restore failed: %s" % (g.vmid, g.name, ex), BAD))
         return False
     print(paint("  ✓ %d %s: %s restored (privileged)" % (g.vmid, g.name, volid), OK))
+    try:
+        for c in read_cleanup():
+            if c["volid"] == volid and c.get("state") in ("scheduled", "keep", "skipped",
+                                                          "failed"):
+                update_entry(c["id"], state="cancelled", reason="rolled back with qmlint undo")
+                jlog("qmlint: scheduled deletion of %s cancelled (undo)" % volid)
+                print(paint("    the backup stays (protected) - no scheduled deletion any "
+                            "more", NA))
+    except OSError:
+        pass
     rec.record(g, [("unprivileged", "1", e["old"] if e["old"] != UNSET else None, e["run"])])
     if was_running:
         try:
@@ -6557,6 +7032,9 @@ CONFIG_TEMPLATE = """\
 # Backup storage for 'qmlint --fix --only unpriv' (privileged -> unprivileged CTs). Asked
 # and saved here on first use.
 #storage = nas
+# After a conversion qmlint asks: delete the backup now, in keep_days (default), or keep it.
+# Scheduled deletions run via qmlint-housekeeping.timer (or 'qmlint --housekeeping').
+#keep_days = 14
 
 [snapshots]
 # Snapshots older than warn_days are optional (~), older than max_days must go (✗);
@@ -6706,6 +7184,10 @@ def load_config(path):
         COMPLETION_CFG["group"] = (cp["completion"].get("group") or "").strip() or None
     if cp.has_section("unpriv"):
         UNPRIV_CFG["storage"] = (cp["unpriv"].get("storage") or "").strip() or None
+        try:
+            UNPRIV_CFG["keep_days"] = max(1, int(cp["unpriv"].get("keep_days", 14)))
+        except ValueError:
+            warn("[unpriv] keep_days must be a number")
     if cp.has_section("snapshots"):
         for k in SNAP_CFG:
             if k in cp["snapshots"]:
@@ -7431,7 +7913,7 @@ ARG_DEFAULTS = {
     "reason": None, "until": None, "no_ssh": False, "fqdn": False, "wide": False,
     "color": "auto", "name_width": 24, "workers": 8, "config": None, "missing": False,
     "print_config": False, "init": False, "update": False, "yes": False,
-    "no_update_check": False, "os": None,
+    "no_update_check": False, "os": None, "housekeeping": False,
 }
 
 
@@ -7516,6 +7998,9 @@ def _grp_common(ap, setup=False):
         g.add_argument("--update", action="store_true",
                        help="check for a new signed release and offer to install it")
         g.add_argument("--yes", action="store_true", help="with --update: install without asking")
+        g.add_argument("--housekeeping", action="store_true",
+                       help="run due scheduled deletions of conversion backups (the daily "
+                            "qmlint-housekeeping.timer does the same)")
     g.add_argument("--config", default=None, metavar="FILE",
                    help="config file (default: /etc/pve/qmlint/qmlint.conf, cluster-wide; "
                         "/etc/qmlint.conf on hosts without /etc/pve)")
@@ -7668,6 +8153,8 @@ def main():
     if sys.argv[1:] == ["--print-completion"]:
         sys.stdout.write(COMPLETION_SCRIPT)
         return
+    if sys.argv[1:] == ["--_install-units"]:                 # setup.sh
+        sys.exit(0 if install_units(create=True) else 1)
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
                   "--hdd-storage", "--name-width", "--workers", "--reason", "--until", "--os"}
@@ -7695,6 +8182,7 @@ def main():
     load_config(args.config)
     CONFIG_IN_USE[0] = args.config
     refresh_completion()
+    install_units(create=False)
     write_names_cache()
     if "name_width" in UPDATE_CFG and args.name_width == 24:
         args.name_width = UPDATE_CFG["name_width"]
@@ -7717,6 +8205,8 @@ def main():
         USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
         offer_update(Updater(UPDATE_CFG["proxy"]).start(), args, explicit=True)
         return
+    if args.housekeeping:
+        sys.exit(run_housekeeping())
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
     just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)

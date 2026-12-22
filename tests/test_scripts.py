@@ -30,6 +30,8 @@ class TestSetup(unittest.TestCase):
         self.dest = os.path.join(self.tmp, "sbin", "qmlint")
         self.conf = os.path.join(self.tmp, "etc", "qmlint.conf")
         self.compl = os.path.join(self.tmp, "completion", "qmlint")
+        self.units = os.path.join(self.tmp, "systemd")
+        os.makedirs(self.units)
         os.makedirs(os.path.dirname(self.conf))
         os.makedirs(os.path.dirname(self.compl))
         os.makedirs(os.path.dirname(self.dest))
@@ -42,6 +44,7 @@ class TestSetup(unittest.TestCase):
     def setup_sh(self, *args, path=None):
         env = dict(os.environ, QMLINT_RELEASE_BASE=self.url, QMLINT_DEST=self.dest,
                    QMLINT_CONF=self.conf, QMLINT_COMPLETION=self.compl,
+                   QMLINT_SYSTEMD_DIR=self.units,
                    QMLINT_NO_ONBOARDING="1",
                    PATH=path or (BIN + os.pathsep + os.environ["PATH"]))
         return subprocess.run(["bash", self.setup] + list(args), stdout=subprocess.PIPE,
@@ -57,6 +60,9 @@ class TestSetup(unittest.TestCase):
             self.assertIn("[storage]", f.read())
         with open(self.compl) as f:
             self.assertIn("complete -F _qmlint qmlint", f.read())
+        if shutil.which("systemctl"):
+            with open(os.path.join(self.units, "qmlint-housekeeping.service")) as f:
+                self.assertIn("%s --housekeeping" % self.dest, f.read())
 
     def test_rerun_keeps_config(self):
         self.setup_sh()

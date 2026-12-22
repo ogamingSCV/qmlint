@@ -98,6 +98,7 @@ selection and runs it only after `yes`.
 | `raw` | removes `lxc.apparmor.profile: unconfined`, an empty `lxc.cap.drop` and the AppArmor `/dev/null` mount from CT configs |
 | `qemu` | VMs running an outdated QEMU binary (`Q!`): live migration to the node with the most free RAM (shared storage, CPU type and HA rules permitting; the VM pauses only for the final switch, the downtime is read from the task log) - otherwise a clean restart, marked RESTART/DOWNTIME per VM |
 | `unpriv` | privileged CT → unprivileged: shutdown, backup (stop mode, protected) to `[unpriv] storage` (asked and saved on first use), restore with `--unprivileged 1` onto the same storages, `nesting=1`, start, health check; automatic rollback to the original backup if the restore fails or the CT does not run. Refused for bind mounts, device passthrough, raw lines, NFS/CIFS mounts, snapshots, HA and replication. `qmlint undo` restores the archive (changes inside the CT since then are lost) |
+| `convbackup` | deletes backups made by `unpriv` conversions (each one checked first; `a` keeps it and cancels a scheduled deletion) |
 | `privnesting` | removes `nesting=1` from privileged CTs |
 
 Config changes of explicit categories are logged and can be undone; deleted snapshots and
@@ -109,6 +110,20 @@ the run); an `unpriv` conversion is undone by restoring its backup archive. Comb
 qmlint --fix --only snapshot            # walk through old snapshots of all guests
 qmlint accept web01 snap before-upgrade # keep one snapshot on purpose
 ```
+
+**Conversion backups.** After `--only unpriv` qmlint asks once for all converted CTs - the
+prompt can stay open while you check them: `[d]` delete the backups now, `[s]` delete them in
+`keep_days` (14, Enter) or `[k]` keep them. Scheduled deletions are run by
+`qmlint-housekeeping.timer` (daily, installed by `setup.sh` or when you first schedule one) or by
+`qmlint --housekeeping` yourself (lists what is due and asks). Every step is logged to the
+journal (`journalctl -t qmlint`) and the change log. Before a deletion qmlint checks that the
+backup is exactly the recorded one - same volume ID, creation time, size, qmlint note, still
+protected, the storage ID still points to the same server/datastore/namespace or path, the
+conversion is in the change log and the CT is still in the state the conversion left it -
+otherwise it skips it and shows `~` in `-v`. In a cluster the CT's node does the deletion (other
+nodes take over 2 days after the due date), guarded by a pmxcfs lock; qmlint uses the local
+API as root (`pvesh`), no extra credentials. Kept backups are flagged after `keep_days`; `undo`
+of a conversion cancels its scheduled deletion.
 
 **Other nodes** are read over SSH: qmlint runs itself on each node (`ssh root@<node> python3 -`,
 the root keys PVE sets up between cluster nodes) and collects what only that node can see -

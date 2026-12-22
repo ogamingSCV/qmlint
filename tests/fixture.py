@@ -784,6 +784,8 @@ class Cluster(object):
             "QMLINT_FS_PREFIX": self.fs,
             "QMLINT_TEST_SSH": self.sshcfg,
             "QMLINT_TEST_SSH_LOG": self.sshlog,
+            "QMLINT_SYSTEMD_DIR": os.path.join(self.dir, "systemd"),
+            "QMLINT_JOURNAL_FILE": os.path.join(self.dir, "journal.log"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "NO_COLOR": "1",
             "COLUMNS": "400",
