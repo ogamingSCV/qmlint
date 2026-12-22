@@ -274,6 +274,29 @@ goes where): local storages into its `[node:<name>]` section, shared ones into `
 settings that differ from the cluster value become node settings - nothing is lost, and
 existing cluster values are never overwritten. Without a terminal (cron) nothing is written.
 
+## Guest tag normalization
+
+The existing `tag` check / guided fix now normalizes tags into this order:
+environment (the configured prod/nonprod tag sets), OS, runtime, manual tags,
+then numerically sorted VLANs. Existing manual tags keep their relative order.
+For example: `prod;debian13;docker;ansible;paperless;vlan20;vlan40`.
+
+OS tags use the existing configured OS format; legacy Ubuntu release-number
+tags such as `22.04` are recognized only if Ubuntu is independently detected.
+An existing `docker` tag is preserved if detection is unavailable (VMs) or
+the known executable paths do not confirm Docker; a positive CT detection
+adds it. No arbitrary guest commands are executed to infer runtime.
+
+VLAN tags derive from explicitly configured NIC access VLANs (`tag=N`).
+Trunks, untagged NICs and invalid VLAN values are not guessed; existing VLAN
+tags are retained if any NIC is ambiguous, and confirmed access VLANs are
+added. When every configured NIC has a valid explicit access VLAN, stale VLAN
+tags are replaced. Tags do not change actual virtual networking.
+
+Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
+for a confirm-first proposal. The existing `tag` ignore/accept category applies
+to the whole normalization.
+
 ## Updates
 
 Every run starts the update check and the data collection at the same time. The check reads

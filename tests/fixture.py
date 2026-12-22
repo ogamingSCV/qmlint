@@ -94,7 +94,7 @@ onboot: 1
 ostype: l26
 scsi0: local-lvm:vm-104-disk-0,discard=on,iothread=1,size=20G
 scsihw: virtio-scsi-single
-tags: appliance;openbsd;mail
+tags: openbsd;appliance;mail
 
 [pre-upgrade]
 description: before 7.8
@@ -138,7 +138,7 @@ onboot: 1
 ostype: l26
 scsi0: ceph:vm-106-disk-0,discard=on,iothread=1,ssd=1,size=16G
 scsihw: virtio-scsi-single
-tags: debian12;prod
+tags: prod;debian12
 unused0: local-zfs:vm-106-disk-9
 
 [before-upgrade]
@@ -210,7 +210,7 @@ onboot: 0
 ostype: win11
 scsi0: local-zfs:vm-109-disk-0,discard=on,iothread=1,ssd=1,size=64G
 scsihw: virtio-scsi-single
-tags: win11;test
+tags: test;win11
 """),
     # Template: must be ignored
     900: ("pve1", "stopped", """\
@@ -250,7 +250,7 @@ mp0: local-zfs:subvol-301-disk-1,mp=/var/lib/docker,size=50G
 onboot: 1
 ostype: ubuntu
 rootfs: local-zfs:subvol-301-disk-0,size=16G
-tags: ubuntu24
+tags: ubuntu24;docker
 unprivileged: 1
 """),
     # remote (SSH): bind mount without shared=1 in a cluster, device lines, UID map
@@ -289,7 +289,7 @@ mp0: /mnt/pve/nas/sync,mp=/sync,shared=1
 onboot: 0
 ostype: debian
 rootfs: local-zfs:subvol-304-disk-0,size=8G
-tags: debian12;test
+tags: test;debian12
 unprivileged: 1
 """),
     # stopped on LVM-thin (OS not readable), OS tag says EOL, excluded from backup
@@ -318,7 +318,7 @@ mp0: ceph:vm-307-disk-1,mp=/builds,backup=1,size=20G
 onboot: 1
 ostype: ubuntu
 rootfs: ceph:vm-307-disk-0,size=16G
-tags: ubuntu22
+tags: ubuntu22;docker
 """),
     # Alpine: no systemd, no nesting needed
     309: ("pve1", "running", """\
@@ -338,7 +338,7 @@ mp0: ceph:vm-310-disk-1,mp=/var/lib/postgresql,backup=1,size=50G
 onboot: 1
 ostype: debian
 rootfs: local-zfs:subvol-310-disk-0,size=8G
-tags: debian12;prod
+tags: prod;debian12
 unprivileged: 1
 """),
     # wrong ostype, unused volume, pending change

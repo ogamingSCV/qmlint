@@ -156,7 +156,7 @@ CAT_DESC = {
     "discard": "discard=on", "iothread": "iothread=1", "ssd": "ssd flag by storage media",
     "boot": "boot order = boot disk only", "agent": "enable guest agent option",
     "onboot": "start at boot (prod/test tags)", "ostype": "OS type from guest agent",
-    "tag": "OS tag from guest agent", "cdrom": "eject ISOs",
+    "tag": "OS/runtime/VLAN tags and canonical order", "cdrom": "eject ISOs",
     "machinepin": "pin Windows machine version", "cpu": "recommended CPU type",
     "efidisk": "EFI disk for UEFI VMs", "tpm": "TPM 2.0 for Windows 11",
     "balloon": "enable the balloon device", "unlock": "remove leftover locks",
@@ -216,7 +216,7 @@ CHECK_INFO = {
                "ostype"),
     "tag": ("OS tag", "OS tag",
             "The VM has exactly one OS tag (e.g. debian12, win2k22, rhel9) that matches the guest "
-            "OS reported by the agent; other tags are left alone.",
+            "OS reported by the agent. Environment, OS, detected runtime, manual tags, and numeric VLANs are ordered consistently.",
             "Inventory and filtering by OS and major version, also for VMs that are stopped.",
             "Fix the tag in the VM's tags. Naming rules: [tag_format] / [tag_windows] in the "
             "config file.", "tag"),
@@ -616,8 +616,72 @@ def parse_tags(s):
     return [t for t in re.split(r"[;,\s]+", s or "") if t]
 
 
-def os_tags(tags):
-    return [t for t in tags if OS_TAG_RE.match(t.lower())]
+def os_tags(tags, detected=None):
+    """Recognize bare Ubuntu release numbers only with independently detected Ubuntu."""
+    ubuntu = bool(detected and detected.get("id") == "ubuntu")
+    return [t for t in tags if OS_TAG_RE.match(t.lower()) or
+            (ubuntu and re.fullmatch(r"[0-9]{2}\.(04|10)", t))]
+
+
+VLAN_TAG_RE = re.compile(r"^vlan([1-9][0-9]{0,3})$", re.I)
+
+
+def vlan_tags(conf):
+    """Explicit NIC access VLANs and whether all NICs can be classified safely."""
+    vlans, complete = set(), True
+    nets = [v for k, v in conf.items() if NET_RE.match(k)]
+    for net in nets:
+        _, opts = parse_opts(net)
+        value = opts.get("tag", "")
+        if opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
+            complete = False
+            continue
+        vlans.add(int(value))
+    return vlans, bool(nets) and complete
+
+
+def normalized_tags(g, conf, exempt=False):
+    """Return canonical tags and one guided finding; keep manual tags stable."""
+    tags = parse_tags(conf.get("tags"))
+    det = g.detected if not exempt else None
+    expected = det.get("tag") if det else None
+    old_os = [t for t in tags if t == expected or t in os_tags(tags, det)]
+    env, manual, runtime, old_vlan = [], [], [], set()
+    for tag in tags:
+        match = VLAN_TAG_RE.fullmatch(tag)
+        if tag.lower() in PROD_TAGS | NONPROD_TAGS:
+            env.append(tag)
+        elif tag in old_os:
+            continue
+        elif tag.lower() == "docker":
+            runtime.append(tag)
+        elif match and int(match.group(1)) <= 4094:
+            old_vlan.add(int(match.group(1)))
+        else:
+            manual.append(tag)
+    os_part = [expected] if expected else old_os
+    docker = getattr(g, "docker", None)
+    if docker is True:
+        runtime = ["docker"]
+    # A missing binary, stopped or inaccessible guest is not proof of no runtime.
+    detected_vlan, complete = vlan_tags(conf)
+    new_vlan = detected_vlan if complete else old_vlan | detected_vlan
+    new = env + os_part + runtime + manual + ["vlan%d" % v for v in sorted(new_vlan)]
+    if new == tags:
+        return new, None
+    if expected and old_os != [expected]:
+        sev, msg = (tag_mismatch(old_os, expected, det["label"]) if old_os else
+                    (OPT, "OS tag missing -> '%s'" % expected))
+    else:
+        sev, msg = OPT, "Tag order differs from canonical order"
+        if docker is True and "docker" not in tags:
+            msg = "Docker runtime tag missing or noncanonical -> docker"
+        if detected_vlan - old_vlan:
+            msg = "VLAN tag(s) missing -> %s" % ",".join("vlan%d" % v for v in sorted(detected_vlan - old_vlan))
+        elif complete and old_vlan - detected_vlan:
+            msg = "VLAN tags do not match configured access VLANs"
+    return new, (sev, msg)
+
 
 
 TAG_FAMILY_ALIAS = {"deb": "debian", "almalinux": "alma", "windows": "win", "archlinux": "arch"}
@@ -2755,24 +2819,14 @@ def evaluate(vm, conf, storages, live_agent):
     else:
         cells["ostype"] = C(ot, OK if det else PLAIN)
 
-    # OS tag
-    otags = os_tags(parse_tags(conf.get("tags")))
-    txt = ",".join(otags) or "–"
-    exp_tag = det.get("tag") if det else None
-    if exp_tag and not exempt:
-        if otags == [exp_tag]:
-            cells["tag"] = C(txt, OK)
-        elif not otags:
-            cells["tag"] = C("–", OPT)
-            ck[0] = "tag"
-            add(OPT, "OS tag missing -> '%s'" % exp_tag)
-        else:
-            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
-            cells["tag"] = C(txt, sev)
-            ck[0] = "tag"
-            add(sev, msg)
-    else:
-        cells["tag"] = C(txt, PLAIN if otags else NA)
+    # OS / runtime / VLAN tags and their canonical order
+    otags = os_tags(parse_tags(conf.get("tags")), det)
+    _, finding = normalized_tags(vm, conf, exempt)
+    cells["tag"] = C(",".join(otags) or "–", finding[0] if finding else
+                     (OK if det and det.get("tag") and not exempt else PLAIN if otags else NA))
+    if finding:
+        ck[0] = "tag"
+        add(*finding)
 
     # Machine
     base, ver, _ = parse_machine(conf.get("machine"))
@@ -3182,23 +3236,14 @@ def evaluate_ct(ct, conf, storages):
     else:
         cells["ostype"] = C(ot, OK if exp else PLAIN)
 
-    # OS tag
-    otags = os_tags(parse_tags(conf.get("tags")))
-    txt = ",".join(otags) or "–"
-    exp_tag = det.get("tag") if det else None
-    ck[0] = "tag"
-    if exp_tag and not unmanaged:
-        if otags == [exp_tag]:
-            cells["tag"] = C(txt, OK)
-        elif not otags:
-            cells["tag"] = C("–", OPT)
-            add(OPT, "OS tag missing -> '%s'" % exp_tag)
-        else:
-            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
-            cells["tag"] = C(txt, sev)
-            add(sev, msg)
-    else:
-        cells["tag"] = C(txt, PLAIN if otags else NA)
+    # OS / runtime / VLAN tags and their canonical order
+    otags = os_tags(parse_tags(conf.get("tags")), det)
+    _, finding = normalized_tags(ct, conf, unmanaged)
+    cells["tag"] = C(",".join(otags) or "–", finding[0] if finding else
+                     (OK if det and det.get("tag") and not unmanaged else PLAIN if otags else NA))
+    if finding:
+        ck[0] = "tag"
+        add(*finding)
 
     # Unprivileged
     unpriv = conf.get("unprivileged") == "1"
@@ -4031,24 +4076,13 @@ def _feat_op(**want):
 
 
 def _tag_item(g, conf, add):
-    det = g.detected
     tags = parse_tags(conf.get("tags"))
-    otags = os_tags(tags)
-    if otags == [det["tag"]]:
+    new, finding = normalized_tags(g, conf, g.exempt)
+    if not finding:
         return
-    new, placed = [], False
-    for t in tags:
-        if t in otags:
-            if not placed:
-                new.append(det["tag"])
-                placed = True
-        else:
-            new.append(t)
-    if not placed:
-        new.append(det["tag"])
-    add("tag", tag_mismatch(otags, det["tag"], det["label"])[0] if otags else OPT,
-        "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
-        WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
+    sev, msg = finding
+    add("tag", sev, "tags: %s → %s" % (";".join(tags) or "(none)", ";".join(new)),
+        msg, _set_op("tags", ";".join(new)), finding=msg)
 
 
 def _onboot_item(g, conf, add):
@@ -4172,7 +4206,7 @@ def plan_ct_items(ct, skip):
             add("ostype", BAD, "ostype: %s → %s (%s)" % (conf.get("ostype", "?"), exp,
                                                         det["label"]),
                 WHY["ct_ostype"], _set_op("ostype", exp))
-    if "tag" not in skip and det and det.get("tag") and not ct.unmanaged:
+    if "tag" not in skip:
         _tag_item(ct, conf, add)
     if "mpbackup" not in skip:
         for key, vol, opts, kind in ct_mounts(conf):
@@ -4280,7 +4314,7 @@ def plan_items(vm, storages, skip):
             add("ostype", BAD, "ostype: %s → %s (%s)" % (ot, det["ostype"], det["label"]),
                 WHY["ostype"], _set_op("ostype", det["ostype"]))
 
-    if "tag" not in skip and det and det.get("tag") and not vm.exempt:
+    if "tag" not in skip:
         _tag_item(vm, conf, add)
 
     if "machinepin" not in skip and vm.family == "windows":
