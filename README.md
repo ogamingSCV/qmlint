@@ -349,7 +349,9 @@ Legacy `enabled = yes/no` maps to prompt/off unless mode is specified.
 The interactive color prompt appears after the guest table and offers
 `y` apply once, `a` apply and remember auto, `o` disable, or Enter/
 `n` skip. Only explicit permanent choices update qmlint.conf; auto is
-saved after the first successful application. Auto color
+saved after the first successful application. Policy writes use a private,
+guarded same-directory temporary file, preserve existing ownership and
+permissions, and refuse symlinks or detected concurrent edits. Auto color
 sync never alters Datacenter ordering. Automatic color mode stays silent
 when already synchronized; actual changes show a terminal spinner and a
 short verified added/recolored/removed summary (no animation in pipes).
@@ -368,7 +370,9 @@ managed color overrides (disable removals with `prune_unused = no`).
 It reads every guest config, including stopped guests, templates and pending
 tag changes, and checks pmxcfs membership and inventory consistency. Only
 after an actual write has been authorized does it cross-check API node/guest
-inventory and the API tag-style against fresh pmxcfs snapshots. PVE's parsed
+inventory and the API tag-style against fresh pmxcfs snapshots. One combined
+cluster-resource GET is used for node and guest validation (with a separate
+node lookup only when the resource response omits nodes). PVE's parsed
 GET object and property-string PUT representation are both supported.
 It skips reconciliation on incomplete, offline or ambiguous inventory.
 No guest tags or registered tag definitions are removed, and unmatched
@@ -399,7 +403,10 @@ running Linux VMs where the agent is reachable on the local node (including
 SSH collectors on other nodes). It tests executable presence using shell
 built-ins and returns a bit mask, without starting either runtime, accessing
 files beyond binary existence, or reading container workload data. It shares
-the existing parallel VM collection and has a 0.8-second budget per probe.
+the existing parallel VM collection and has a 0.8-second total budget per
+probe. The QGA transport also enforces a monotonic request deadline, a
+256 KiB combined synchronization/reply limit, and rejects malformed JSON,
+unexpected response types and invalid OS-information fields.
 Unsupported guest-exec, stopped VMs, disabled agents, API-only remote
 fallback, timeouts and invalid results leave runtime unknown. A manually
 assigned runtime tag is preserved rather than deleted on negative evidence.

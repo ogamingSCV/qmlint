@@ -112,6 +112,8 @@ def main():
             res = state["resources"]
             if params.get("type") == "vm":
                 res = [r for r in res if r["type"] in ("qemu", "lxc")]
+            elif not params.get("type"):
+                res = res + [dict(n, type="node") for n in api.get("/nodes", [])]
             out(res)
         m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/pending$", path)
         if m:

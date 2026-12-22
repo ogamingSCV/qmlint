@@ -801,11 +801,20 @@ def live_color_inventory():
     """Full cluster inventory, including stopped guests, templates and pending tags.
     Cross-check API identities against pmxcfs; fail closed for inaccessible nodes,
     unidentified resources/configs, or an inventory change during the read."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        nodes_future = pool.submit(pvesh, "get", "/nodes", timeout=15)
-        resources_future = pool.submit(pvesh, "get", "/cluster/resources", {"type": "vm"}, timeout=15)
-        nodes = nodes_future.result()
-        resources = resources_future.result()
+    # Unfiltered cluster/resources includes both guests and node status. PVE's
+    # node entries use the same extract_node_stats as /nodes, so one Perl API
+    # process suffices. Older/incomplete responses may omit node entries;
+    # fall back to /nodes in that case, never on a reported offline node.
+    all_resources = pvesh("get", "/cluster/resources", timeout=15)
+    if not isinstance(all_resources, list) or any(not isinstance(r, dict) for r in all_resources):
+        raise ValueError("unavailable resource inventory")
+    nodes = [r for r in all_resources if r.get("type") == "node"]
+    resources = [r for r in all_resources if r.get("type") in CONF_DIRS]
+    if any(r.get("type") not in {"node", "qemu", "lxc", "storage", "pool", "sdn", "network"}
+           for r in all_resources):
+        raise ValueError("unknown cluster resource type")
+    if not nodes:
+        nodes = pvesh("get", "/nodes", timeout=15)
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("unavailable node inventory")
     names = set()
@@ -987,14 +996,17 @@ def verify_tag_style_persisted(observed, expected):
 def save_tag_policy(path, section, key, mode):
     # Only called after an explicit permanent policy choice.
     try:
-        text = CONFIG_TEMPLATE
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-        write_config(path, set_keys(text, section, {key: mode}))
+        before, content = read_config_snapshot(path)
+        text = CONFIG_TEMPLATE if content is None else content.decode("utf-8")
+        parser = _cfgparser()
+        parser.read_string(text)
+        updated = set_keys(text, section, {key: mode})
+        parser = _cfgparser()
+        parser.read_string(updated)
+        replace_config_snapshot(path, before, content, updated.encode("utf-8"), new_mode=0o600)
         print("Saved [%s] %s=%s to %s" % (section, key, mode, path))
         return True
-    except OSError as exc:
+    except (OSError, ValueError, UnicodeError, configparser.Error) as exc:
         print(paint("Could not save tag policy: %s" % exc, OPT))
         return False
 
@@ -1241,7 +1253,10 @@ def _date(s):
 # --------------------------------------------------------------------------
 
 def detect_os(info):
-    if not info:
+    if (not isinstance(info, dict) or not info or any(
+            info.get(key) is not None and not isinstance(info[key], str)
+            for key in ("id", "name", "pretty-name", "version", "version-id",
+                        "kernel-release", "variant-id", "variant"))):
         return None
     oid = (info.get("id") or "").lower()
     names = " ".join(str(info.get(k, "")) for k in ("name", "pretty-name", "version"))
@@ -1962,46 +1977,87 @@ class QgaError(Exception):
     pass
 
 
+QGA_MAX_RESPONSE = 256 * 1024  # total bytes across sync + command response
+
+
 def qga_call(vmid, command, timeout=0.8, arguments=None, deadline=None):
-    """Talk to the guest agent socket directly (local node only)."""
+    """Local QGA transport: bounded bytes and absolute monotonic deadline."""
+    stop = time.monotonic() + timeout
+    if deadline is not None:
+        stop = min(stop, deadline)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    buffer = bytearray()
+    received = 0
+
     def limit():
-        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        remaining = stop - time.monotonic()
         if remaining <= 0:
-            raise socket.timeout("QGA probe deadline")
+            raise socket.timeout("QGA request deadline")
         s.settimeout(remaining)
+
+    def send(message):
+        limit()
+        s.sendall((json.dumps(message) + "\n").encode())
+        limit()
+
+    def reply():
+        nonlocal received
+        while True:
+            limit()
+            end = buffer.find(b"\n")
+            if end >= 0:
+                line = bytes(buffer[:end]).lstrip(b"\xff")
+                del buffer[:end+1]
+                try:
+                    result = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeError, RecursionError):
+                    raise QgaError("malformed QGA JSON response")
+                if not isinstance(result, dict):
+                    raise QgaError("unexpected QGA response type")
+                return result
+            if received >= QGA_MAX_RESPONSE:
+                raise QgaError("QGA response exceeds byte limit")
+            chunk = s.recv(min(4096, QGA_MAX_RESPONSE - received))
+            if not chunk:
+                raise OSError("agent socket closed")
+            received += len(chunk)
+            buffer.extend(chunk)
+
+    def returned(result):
+        if "error" in result:
+            error = result["error"]
+            desc = error.get("desc") if isinstance(error, dict) else None
+            raise QgaError(desc[:512] if isinstance(desc, str) else "invalid QGA error response")
+        if "return" not in result:
+            raise QgaError("missing QGA return value")
+        return result["return"]
+
     try:
         limit()
         s.connect(QGA_SOCK % vmid)
-        f = s.makefile("rb")
         sync = random.randint(1, 2 ** 31 - 1)
-        limit()
-        s.sendall((json.dumps({"execute": "guest-sync", "arguments": {"id": sync}}) + "\n")
-                  .encode())
-        while True:  # skip stale replies until our sync id comes back
-            limit()
-            line = f.readline()
-            if not line:
-                raise OSError("agent socket closed")
-            try:
-                r = json.loads(line.decode("utf-8", "replace").strip().lstrip("\xff"))
-            except ValueError:
-                continue
-            if r.get("return") == sync:
+        send({"execute": "guest-sync", "arguments": {"id": sync}})
+        while True:  # skip valid stale replies; byte and time limits still apply
+            r = reply()
+            if type(r.get("return")) is int and r["return"] == sync:
                 break
         req = {"execute": command}
         if arguments is not None:
             req["arguments"] = arguments
+        send(req)
+        value = returned(reply())
+        if command in ("guest-get-osinfo", "guest-info", "guest-exec", "guest-exec-status"):
+            if not isinstance(value, dict):
+                raise QgaError("unexpected QGA command result type")
+            if command == "guest-get-osinfo" and any(
+                    value.get(key) is not None and not isinstance(value[key], str)
+                    for key in ("id", "name", "pretty-name", "version", "version-id",
+                                "kernel-release", "variant-id", "variant")):
+                raise QgaError("unexpected QGA OS information field type")
+            if command == "guest-info" and value.get("version") is not None and not isinstance(value["version"], str):
+                raise QgaError("unexpected QGA agent version type")
         limit()
-        s.sendall((json.dumps(req) + "\n").encode())
-        limit()
-        line = f.readline()
-        if not line:
-            raise OSError("agent socket closed")
-        r = json.loads(line.decode("utf-8", "replace"))
-        if "error" in r:
-            raise QgaError((r["error"] or {}).get("desc", "error"))
-        return r.get("return")
+        return value
     finally:
         s.close()
 
@@ -2030,12 +2086,12 @@ def probe_vm_runtime(vm, ctx):
             "path": "/bin/sh", "arg": ["-c", VM_RUNTIME_SCRIPT], "capture-output": False},
             deadline=deadline)
         pid = launched.get("pid") if isinstance(launched, dict) else None
-        if not isinstance(pid, int) or pid <= 0:
+        if type(pid) is not int or pid <= 0:
             return
         while time.monotonic() < deadline:
             status = qga_call(vm.vmid, "guest-exec-status", arguments={"pid": pid},
                               deadline=deadline)
-            if not isinstance(status, dict):
+            if not isinstance(status, dict) or type(status.get("exited")) is not bool:
                 return
             if status.get("exited") is True:
                 exitcode = status.get("exitcode")
@@ -8112,69 +8168,94 @@ def expand_config_text(existing, template):
     return expanded
 
 
-def expand_config_file(path, template):
-    """Best-effort guarded atomic replacement; never clobber a concurrent edit."""
-    # Validate the canonical template even when creating a fresh config.
-    expand_config_text("", template)
+def config_stat_identity(st):
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode, st.st_uid, st.st_gid)
+
+
+def read_config_snapshot(path):
+    """Read one regular config without following a symlink; detect observable races."""
     try:
         before = os.lstat(path)
     except FileNotFoundError:
-        before = None
-    if before is not None:
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("config is not a regular file (symlinks are not replaced)")
-        with open(path, "rb") as f:
-            content = f.read()
-        expanded = expand_config_text(content.decode("utf-8"), template).encode("utf-8")
-        if expanded == content:
-            return False
-    else:
-        content = None
-        # A fresh file can include all canonical guidance, but never activate keys.
-        cp = _cfgparser()
-        cp.read_string(template)
-        expanded = (template if not cp.defaults() and all(not cp[sec] for sec in cp.sections())
-                    else expand_config_text("", template)).encode("utf-8")
+        return None, None
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("config is not a regular file (symlinks are not replaced)")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        if config_stat_identity(os.fstat(f.fileno())) != config_stat_identity(before):
+            raise ValueError("config changed while reading")
+        content = f.read()
+        if config_stat_identity(os.fstat(f.fileno())) != config_stat_identity(before):
+            raise ValueError("config changed while reading")
+    return before, content
+
+
+def replace_config_snapshot(path, before, content, updated, new_mode=0o600):
+    """Guarded same-directory atomic replacement; keep restrictive ownership/mode.
+    pmxcfs has no atomic CAS; do not edit the config concurrently."""
+    if before is not None and updated == content:
+        return False
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=directory)
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(expanded)
+            # mkstemp is private on normal filesystems. pmxcfs enforces fixed modes;
+            # never expose existing protected settings in a more permissive temp file.
+            current_tmp = os.fstat(f.fileno())
+            if before is not None:
+                if (current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid):
+                    os.chown(tmp, before.st_uid, before.st_gid)
+                if stat.S_IMODE(current_tmp.st_mode) & ~stat.S_IMODE(before.st_mode):
+                    os.chmod(tmp, stat.S_IMODE(before.st_mode) & 0o600)
+                if stat.S_IMODE(os.stat(tmp).st_mode) & ~stat.S_IMODE(before.st_mode):
+                    raise ValueError("cannot create a temporary config with sufficiently restrictive permissions")
+            f.write(updated)
             f.flush()
             try:
                 os.fsync(f.fileno())
             except OSError as exc:
-                # pmxcfs is a FUSE filesystem and may not implement fsync.
                 if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
                     raise
         if before is not None:
             current_tmp = os.stat(tmp)
-            if (current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid):
-                os.chown(tmp, before.st_uid, before.st_gid)
             if stat.S_IMODE(current_tmp.st_mode) != stat.S_IMODE(before.st_mode):
                 os.chmod(tmp, stat.S_IMODE(before.st_mode))
-            now = os.lstat(path)
-            if (now.st_dev, now.st_ino, now.st_mtime_ns, now.st_size, now.st_mode, now.st_uid, now.st_gid) != (
-                    before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size, before.st_mode,
-                    before.st_uid, before.st_gid):
-                raise ValueError("config changed while preparing expansion")
-            with open(path, "rb") as f:
-                if f.read() != content:
-                    raise ValueError("config changed while preparing expansion")
+            current_tmp = os.stat(tmp)
+            if ((current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid)
+                    or stat.S_IMODE(current_tmp.st_mode) != stat.S_IMODE(before.st_mode)):
+                raise ValueError("cannot preserve config ownership or permissions")
+            now, current = read_config_snapshot(path)
+            if (now is None or config_stat_identity(now) != config_stat_identity(before)
+                    or current != content):
+                raise ValueError("config changed while preparing replacement")
         else:
-            # Standard new config mode; pmxcfs may have fixed permissions instead.
             try:
-                os.chmod(tmp, 0o644)
+                os.chmod(tmp, new_mode)
             except OSError:
+                # pmxcfs uses fixed permissions; a new template contains no credentials.
                 pass
             if os.path.lexists(path):
-                raise ValueError("config was created during expansion")
+                raise ValueError("config was created during replacement")
         os.replace(tmp, path)
         return True
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def expand_config_file(path, template):
+    """Add missing commented defaults using the same guarded writer as policy saves."""
+    expand_config_text("", template)
+    before, content = read_config_snapshot(path)
+    if content is not None:
+        expanded = expand_config_text(content.decode("utf-8"), template).encode("utf-8")
+    else:
+        cp = _cfgparser()
+        cp.read_string(template)
+        expanded = (template if not cp.defaults() and all(not cp[sec] for sec in cp.sections())
+                    else expand_config_text("", template)).encode("utf-8")
+    return replace_config_snapshot(path, before, content, expanded, new_mode=0o644)
 
 
 def expand_config_after_update(path, template):

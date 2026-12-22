@@ -152,3 +152,32 @@ class TestConfigExpansion(unittest.TestCase):
         with patch.dict(os.environ, {"QMLINT_JUST_UPDATED": "0.0.0"}, clear=True),              patch.object(Q, "expand_config_after_update") as expand:
             Q.update_restart_config("/config")
             expand.assert_not_called()
+
+    def test_policy_save_preserves_private_permissions_and_rejects_race(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "qmlint.conf"
+            path.write_text("[update]\nproxy = secret\n[tag_colors]\nmode = prompt\n")
+            path.chmod(0o600)
+            before = path.stat()
+            self.assertTrue(Q.save_color_mode(str(path), "auto"))
+            after = path.stat()
+            self.assertEqual(stat.S_IMODE(after.st_mode), 0o600)
+            self.assertEqual((after.st_uid, after.st_gid), (before.st_uid, before.st_gid))
+            self.assertIn("proxy = secret", path.read_text())
+            self.assertIn("mode = auto", path.read_text())
+            actual = Q.set_keys
+            def race(*args, **kwargs):
+                new = actual(*args, **kwargs)
+                path.write_text("[tag_colors]\nmode = off\n")
+                return new
+            with patch.object(Q, "set_keys", side_effect=race):
+                self.assertFalse(Q.save_color_mode(str(path), "prompt"))
+            self.assertEqual(path.read_text(), "[tag_colors]\nmode = off\n")
+            self.assertEqual(os.listdir(d), ["qmlint.conf"])
+            alias = Path(d) / "alias"
+            alias.symlink_to(path)
+            self.assertFalse(Q.save_color_mode(str(alias), "auto"))
+            self.assertTrue(alias.is_symlink())
+            fresh = Path(d) / "new.conf"
+            self.assertTrue(Q.save_color_mode(str(fresh), "auto"))
+            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o600)

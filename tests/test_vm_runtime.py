@@ -1,5 +1,6 @@
 """Fixed, bounded and configurable QGA runtime detection."""
 import time
+import json
 import unittest
 from unittest.mock import patch
 from helpers import load_qmlint, run
@@ -76,3 +77,81 @@ class TestVmRuntimeProbe(unittest.TestCase):
             p = run(c, "--fix", "web01", "--only", "tag", input="yes\n")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("tags: debian12;docker;podman;web", c.conf(103))
+
+    def test_transport_handles_fragmented_and_stale_replies(self):
+        class FakeSocket:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+                self.sent = []
+                self.closed = False
+            def connect(self, address):
+                pass
+            def settimeout(self, seconds):
+                self.timeout = seconds
+            def sendall(self, data):
+                self.sent.append(json.loads(data))
+            def recv(self, maximum):
+                chunk = self.chunks.pop(0)
+                if len(chunk) > maximum:
+                    self.chunks.insert(0, chunk[maximum:])
+                    return chunk[:maximum]
+                return chunk
+            def close(self):
+                self.closed = True
+        self.FakeSocket = FakeSocket
+        sock = FakeSocket([b'{"return": 1}\n\xff{"ret', b'urn": 42}\n', b'{"return":{"pid":7}}\n'])
+        with patch.object(Q.socket, "socket", return_value=sock), patch.object(Q.random, "randint", return_value=42):
+            self.assertEqual(Q.qga_call(103, "guest-exec"), {"pid": 7})
+        self.assertTrue(sock.closed)
+        self.assertEqual([x["execute"] for x in sock.sent], ["guest-sync", "guest-exec"])
+
+    def test_transport_rejects_bad_json_types_errors_and_oversize(self):
+        from unittest.mock import Mock
+        cases = [
+            ([b"[]\n"], Q.QgaError),
+            ([b'{"return":42}\n', b"not-json\n"], Q.QgaError),
+            ([b'{"return":42}\n', b'{"return":[]}\n'], Q.QgaError),
+            ([b'{"return":42}\n', b'{"error":[]}\n'], Q.QgaError),
+            ([b'{"return":42}\n', b'{"return":{"version-id":[]}}\n'], Q.QgaError),
+            ([b'{"return":42}\n', b"x"*50], Q.QgaError),
+        ]
+        for chunks, expected in cases:
+            with self.subTest(chunks=chunks):
+                sock = Mock()
+                sock.recv.side_effect = chunks
+                with patch.object(Q.socket, "socket", return_value=sock), patch.object(Q.random, "randint", return_value=42), patch.object(Q, "QGA_MAX_RESPONSE", 64):
+                    with self.assertRaises(expected):
+                        Q.qga_call(103, "guest-get-osinfo")
+                sock.close.assert_called_once()
+
+    def test_transport_absolute_deadline_slow_drip(self):
+        from unittest.mock import Mock
+        now = [0.0]
+        sock = Mock()
+        def drip(maximum):
+            now[0] += 0.04
+            return b"x"
+        sock.recv.side_effect = drip
+        with patch.object(Q.socket, "socket", return_value=sock), patch.object(Q.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaises(Q.socket.timeout):
+                Q.qga_call(103, "guest-get-osinfo", timeout=0.1)
+        self.assertLessEqual(sock.recv.call_count, 3)
+        self.assertLessEqual(now[0], 0.12)
+        sock.close.assert_called_once()
+        # A caller's earlier deadline is also respected, including during sync.
+        now[0] = 0
+        sock.reset_mock()
+        with patch.object(Q.socket, "socket", return_value=sock), patch.object(Q.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaises(Q.socket.timeout):
+                Q.qga_call(103, "guest-exec", timeout=0.8, deadline=0.05)
+        self.assertLessEqual(sock.recv.call_count, 2)
+
+    def test_invalid_detected_os_and_runtime_result_fail_closed(self):
+        for info in ([], {"id": []}, {"name": 123}):
+            self.assertIsNone(Q.detect_os(info))
+        for result in ({"pid": True}, {"pid": -1}):
+            vm = self.vm()
+            with patch.object(Q.os.path, "exists", return_value=True), patch.object(Q, "qga_call", return_value=result) as qga:
+                Q.probe_vm_runtime(vm, {"local": "pve1"})
+                qga.assert_called_once()
+            self.assertIsNone(vm.docker)

@@ -181,14 +181,21 @@ class TestTagColors(unittest.TestCase):
             with patch.object(Q, "pvesh") as api:
                 self.assertEqual(Q.local_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
                 api.assert_not_called()
-            def api_response(method, path, *args, **kwargs):
-                return nodes if path == "/nodes" else resources
-            with patch.object(Q, "pvesh", side_effect=api_response):
+            combined = [dict(n, type="node") for n in nodes] + resources
+            with patch.object(Q, "pvesh", return_value=combined) as api:
                 self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
-            with patch.object(Q, "pvesh", side_effect=lambda method, path, *args, **kwargs:
-                              nodes if path == "/nodes" else resources[:1]):
+                api.assert_called_once_with("get", "/cluster/resources", timeout=15)
+            with patch.object(Q, "pvesh", return_value=combined[:-1]):
                 with self.assertRaises(ValueError):
                     Q.live_color_inventory()
+            with patch.object(Q, "pvesh", side_effect=[resources, nodes]) as api:
+                self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
+                self.assertEqual(api.call_count, 2)
+            offline = [dict(nodes[0], type="node"), dict(nodes[1], type="node", status="offline")] + resources
+            with patch.object(Q, "pvesh", return_value=offline) as api:
+                with self.assertRaises(ValueError):
+                    Q.live_color_inventory()
+                api.assert_called_once_with("get", "/cluster/resources", timeout=15)
             members["nodelist"]["pve2"]["online"] = 0
             (root / ".members").write_text(json.dumps(members))
             with self.assertRaises(ValueError):
