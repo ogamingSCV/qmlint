@@ -1,6 +1,7 @@
 """Configurable tag ordering and cluster color reconciliation."""
 import tempfile
 import json
+import re
 import unittest
 from unittest.mock import patch
 from helpers import load_qmlint, run
@@ -180,16 +181,24 @@ class TestTagColors(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Remove unused ubuntu99", result.stdout)
             self.assertNotIn("Remove unused custom", result.stdout)
-            self.assertFalse(c.calls())
+            # On systems without /proc/self (e.g. macOS), collection uses
+            # API-reported running state and may ping the guest agent. PVE's
+            # ping endpoint uses "create" but performs no config mutation.
+            def mutations():
+                return [call for call in c.calls() if not (
+                    call["method"] == "create" and not call["params"] and
+                    re.fullmatch(r"/nodes/[^/]+/qemu/[0-9]+/agent/ping", call["path"]))]
+            self.assertEqual(mutations(), [])
             result = run(c, *args, "--vm")
             self.assertNotIn("Tag colors:", result.stdout)
             result = run(c, *args, "--fix", "--only", "tag", input="n\nn\n")
-            self.assertFalse(any(x["path"] == "/cluster/options" for x in c.calls()))
+            self.assertEqual(mutations(), [])
             result = run(c, *args, "--fix", "--only", "tag", input="y\nn\n")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Tag colors: verified", result.stdout)
-            writes = [x for x in c.calls() if x["path"] == "/cluster/options"]
+            writes = mutations()
             self.assertEqual(len(writes), 1)
+            self.assertEqual((writes[0]["method"], writes[0]["path"]), ("set", "/cluster/options"))
             self.assertNotIn("ubuntu99:", writes[0]["params"]["tag-style"])
             self.assertIn("custom:000000:FFFFFF", writes[0]["params"]["tag-style"])
             result = run(c, *args)
