@@ -413,7 +413,29 @@ An update is only installed if
 - its version is higher than the installed one (no downgrades),
 - it is valid Python.
 
-The file is replaced atomically.
+The executable is replaced atomically. After successful signature verification
+and installation, qmlint extracts the new release's literal config template
+without executing downloaded code for metadata, then expands the active
+`qmlint.conf` (including an explicit `--config` path). Existing options,
+comments, unknown/custom keys, whitespace and section order are retained.
+Missing sections and options are inserted as commented defaults; an older
+`enabled = no` policy is not overridden by a new `mode` option. If the file
+does not exist, the new commented template is created. Re-running expansion
+is a no-op.
+
+The config replacement uses a guarded same-directory temporary file and an
+atomic rename, preserving file ownership and mode where applicable. It
+checks for concurrent edits before replacement; avoid editing the file
+during an update because pmxcfs has no atomic compare-and-swap for this
+operation. Malformed files, symlinks, permission errors, unrecognized
+templates, and inherited defaults that could activate a newly added section
+are skipped with an actionable warning; the newly installed executable
+remains in place. A failed signature never triggers config expansion.
+A normal auto-update restart from an older updater performs the expansion
+once on the new binary; an older updater's explicit `--update` does not
+restart, so that one-time upgrade may require reviewing
+`qmlint --print-config` and merging missing options manually. Subsequent
+updates using this updater expand automatically.
 
 ## Releasing (maintainer)
 

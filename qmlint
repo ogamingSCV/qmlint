@@ -45,8 +45,10 @@ Colors: green = compliant   yellow = optional   red = must change
 """
 
 import argparse
+import ast
 import configparser
 import datetime
+import errno
 import glob
 import fnmatch
 import grp
@@ -57,6 +59,7 @@ import random
 import shlex
 import shutil
 import socket
+import stat
 import textwrap
 import subprocess
 import sys
@@ -7503,7 +7506,8 @@ def run_accepted(guests):
 
 CONFIG_TEMPLATE = """\
 # qmlint settings - cluster-wide in /etc/pve/qmlint/qmlint.conf (/etc/qmlint.conf on hosts
-# without /etc/pve). Never overwritten by updates. Everything is optional; remove the '#'
+# without /etc/pve). Signed updates only add missing commented options; existing settings
+# are never overwritten. Everything is optional; remove the '#'
 # to use a line. Node-specific values go into [node:<name>] sections (see the end).
 
 [update]
@@ -7835,6 +7839,206 @@ def load_config(path):
 # --------------------------------------------------------------------------
 # Onboarding: qmlint --init
 # --------------------------------------------------------------------------
+
+def signed_config_template(data):
+    """Extract only the literal CONFIG_TEMPLATE from an already verified executable.
+    Do not execute or import the new code to obtain configuration metadata."""
+    tree = ast.parse(data, filename="qmlint")
+    definitions = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "CONFIG_TEMPLATE"
+                           for t in node.targets)]
+    if len(definitions) != 1 or not isinstance(definitions[0], ast.Constant):
+        raise ValueError("verified release has no unique literal config template")
+    template = definitions[0].value
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("verified release has an invalid config template")
+    return template
+
+
+def expand_config_text(existing, template):
+    """Insert only missing commented options and sections; preserve existing bytes.
+    A template's active keys are also rendered commented, so adding a new option
+    cannot opt an administrator into any new policy."""
+    old_parser, template_parser = _cfgparser(), _cfgparser()
+    # Validate both first. ConfigParser strict mode rejects duplicates/malformed INI.
+    old_parser.read_string(existing)
+    template_parser.read_string(template)
+    if not template_parser.sections():
+        raise ValueError("empty config template")
+    header = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+    # Canonical optional entries start with '#' immediately followed by the key.
+    # Prose comments use '# ' and form the guidance preceding each option.
+    template_key = re.compile(r"^#?([^#;\s][^=]*?)\s*=")
+    comment_key = re.compile(r"^\s*[#;]\s*([^=#;]+?)\s*=")
+    lines = existing.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in existing else "\n"
+
+    def sections(seq):
+        found = []
+        for pos, line in enumerate(seq):
+            m = header.fullmatch(line.rstrip("\r\n"))
+            if m:
+                found.append((m.group(1), pos))
+        return [(name, start, found[n+1][1] if n+1 < len(found) else len(seq))
+                for n, (name, start) in enumerate(found)]
+
+    by_section = {}
+    tlines = template.splitlines()
+    for name, start, end in sections(tlines):
+        if name.lower().startswith("node:") or name == "DEFAULT":
+            continue                       # node/storage examples are never activated
+        groups, guidance = [], []
+        for line in tlines[start+1:end]:
+            if re.match(r"^\s*[#;]\s*\[node:", line, re.I):
+                break  # trailing example belongs to a hypothetical node, not this section
+            match = template_key.match(line)
+            if match:
+                key = match.group(1).strip()
+                groups.append((key, guidance + [line if line.startswith("#") else "#" + line]))
+                guidance = []
+            elif not line.strip() or line.lstrip().startswith(("#", ";")):
+                guidance.append(line)
+            else:
+                raise ValueError("unsupported template option format in [%s]" % name)
+        by_section[name] = groups
+
+    def insert_text(at, content):
+        # No existing line is changed; adding newline at EOF is an insertion too.
+        prefix = "" if at == 0 or lines[at-1].endswith(("\n", "\r")) else newline
+        if at and lines[at-1].strip():
+            prefix += newline
+        return prefix + newline.join(content) + newline + (newline if at < len(lines) else "")
+
+    insertions, seen_sections = {}, set()
+    for name, start, end in sections(lines):
+        seen_sections.add(name)
+        groups = by_section.get(name)
+        if not groups:
+            continue
+        present = set(old_parser[name]) if name in old_parser else set()
+        for line in lines[start+1:end]:
+            m = comment_key.match(line)
+            if m:
+                present.add(m.group(1).strip())
+        missing = [line for key, group in groups if key not in present for line in group]
+        if missing:
+            insertions[end] = insertions.get(end, "") + insert_text(end, missing)
+    unseen = []
+    for name, groups in by_section.items():
+        if name not in seen_sections:
+            if unseen:
+                unseen.append("")
+            unseen.append("[" + name + "]")
+            unseen.extend(line for _, group in groups for line in group)
+    if unseen:
+        # A newly introduced empty section would inherit [DEFAULT] values and
+        # could silently enable a policy. Leave such configs untouched.
+        if old_parser.defaults():
+            raise ValueError("new sections would inherit active [DEFAULT] settings")
+        at = len(lines)
+        extra = newline if insertions.get(at) else ""
+        insertions[at] = insertions.get(at, "") + extra + insert_text(at, unseen)
+    expanded = "".join(insertions.get(i, "") + line for i, line in enumerate(lines)) + insertions.get(len(lines), "")
+    check = _cfgparser()
+    check.read_string(expanded)
+    # No existing active option may change, and no active option may be added.
+    # Empty new sections are allowed. Defaults are preserved separately.
+    if check.defaults() != old_parser.defaults():
+        raise ValueError("expansion would alter active defaults")
+    for section in check.sections():
+        if section in old_parser:
+            if dict(check[section]) != dict(old_parser[section]):
+                raise ValueError("expansion would alter active settings")
+        elif set(check[section]) != set(check.defaults()):
+            raise ValueError("expansion would add active settings")
+    return expanded
+
+
+def expand_config_file(path, template):
+    """Best-effort guarded atomic replacement; never clobber a concurrent edit."""
+    # Validate the canonical template even when creating a fresh config.
+    expand_config_text("", template)
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        before = None
+    if before is not None:
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("config is not a regular file (symlinks are not replaced)")
+        with open(path, "rb") as f:
+            content = f.read()
+        expanded = expand_config_text(content.decode("utf-8"), template).encode("utf-8")
+        if expanded == content:
+            return False
+    else:
+        content = None
+        # A fresh file can include all canonical guidance, but never activate keys.
+        cp = _cfgparser()
+        cp.read_string(template)
+        expanded = (template if not cp.defaults() and all(not cp[sec] for sec in cp.sections())
+                    else expand_config_text("", template)).encode("utf-8")
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(expanded)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError as exc:
+                # pmxcfs is a FUSE filesystem and may not implement fsync.
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
+                    raise
+        if before is not None:
+            current_tmp = os.stat(tmp)
+            if (current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid):
+                os.chown(tmp, before.st_uid, before.st_gid)
+            if stat.S_IMODE(current_tmp.st_mode) != stat.S_IMODE(before.st_mode):
+                os.chmod(tmp, stat.S_IMODE(before.st_mode))
+            now = os.lstat(path)
+            if (now.st_dev, now.st_ino, now.st_mtime_ns, now.st_size, now.st_mode, now.st_uid, now.st_gid) != (
+                    before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size, before.st_mode,
+                    before.st_uid, before.st_gid):
+                raise ValueError("config changed while preparing expansion")
+            with open(path, "rb") as f:
+                if f.read() != content:
+                    raise ValueError("config changed while preparing expansion")
+        else:
+            # Standard new config mode; pmxcfs may have fixed permissions instead.
+            try:
+                os.chmod(tmp, 0o644)
+            except OSError:
+                pass
+            if os.path.lexists(path):
+                raise ValueError("config was created during expansion")
+        os.replace(tmp, path)
+        return True
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def expand_config_after_update(path, template):
+    if not path:
+        return
+    try:
+        if expand_config_file(path, template):
+            print(paint("✓ Expanded config %s (existing settings preserved)" % path, OK))
+    except (OSError, ValueError, UnicodeError, configparser.Error) as exc:
+        print(paint("Config expansion skipped for %s: %s. The upgraded executable is usable; "
+                    "review qmlint --print-config and merge missing commented options manually."
+                    % (path, exc), OPT), file=sys.stderr)
+
+
+def update_restart_config(path):
+    """Old updater versions restart the verified binary without the expansion marker."""
+    just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
+    expansion_attempted = os.environ.pop("QMLINT_CONFIG_EXPANDED", None)
+    if just_updated == __version__ and expansion_attempted != __version__:
+        expand_config_after_update(path, CONFIG_TEMPLATE)
+    return just_updated
+
 
 def set_keys(text, section, entries, drop=None):
     """Set keys in [section] of a config text, keeping comments and other lines. drop(key)
@@ -8215,7 +8419,7 @@ class Updater(object):
             return v
         return None
 
-    def install(self, target):
+    def install(self, target, config_path=None):
         data = self._fetch("qmlint", 60)
         sig = self._fetch("qmlint.sig", 30, 64 * 1024)
         m = re.search(rb'^__version__ = "(\d+\.\d+\.\d+)"', data, re.M)
@@ -8240,6 +8444,13 @@ class Updater(object):
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
+        if config_path:
+            try:
+                template = signed_config_template(data)  # signature already verified above
+                expand_config_after_update(config_path, template)
+            except (ValueError, SyntaxError) as exc:
+                print(paint("Config expansion skipped: %s. Run qmlint --print-config to review "
+                            "new options." % exc, OPT), file=sys.stderr)
         return newv
 
 
@@ -8250,7 +8461,7 @@ def self_path():
 def install_and_restart(upd):
     """Install the verified update and re-run qmlint with the same arguments."""
     try:
-        v = upd.install(self_path())
+        v = upd.install(self_path(), CONFIG_IN_USE[0])
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
         print(paint("✗ Update failed, nothing changed: %s - continuing with %s"
                     % (e, __version__), BAD))
@@ -8258,7 +8469,7 @@ def install_and_restart(upd):
     print(paint("✓ Updated to qmlint %s (signature verified) - restarting ..." % v, OK))
     sys.stdout.flush()
     sys.stderr.flush()
-    env = dict(os.environ, QMLINT_JUST_UPDATED=v)
+    env = dict(os.environ, QMLINT_JUST_UPDATED=v, QMLINT_CONFIG_EXPANDED=v)
     os.execve(sys.executable, [sys.executable, self_path()] + sys.argv[1:], env)
 
 
@@ -8282,7 +8493,7 @@ def offer_update(upd, args, explicit=False):
                                 % (__version__, new)) != "y":
         return
     try:
-        v = upd.install(self_path())
+        v = upd.install(self_path(), CONFIG_IN_USE[0])
         print(paint("✓ Updated to qmlint %s (signature verified). Active from the next run."
                     % v, OK))
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
@@ -8768,7 +8979,14 @@ def main():
                                            and os.environ.get("NO_COLOR") is None)
     args.config = resolve_config(args, interactive=args.init or (
         sys.stdin.isatty() and sys.stdout.isatty()))
-    load_config(args.config)
+    just_updated = update_restart_config(args.config)
+    try:
+        load_config(args.config)
+    except (SystemExit, UnicodeError) as exc:
+        if not args.update:
+            raise
+        print(paint("%s; continuing the explicit update without changing invalid config." % exc, OPT),
+              file=sys.stderr)
     CONFIG_IN_USE[0] = args.config
     refresh_completion()
     refresh_units()
@@ -8798,7 +9016,6 @@ def main():
         sys.exit(run_housekeeping())
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
-    just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
     if just_updated:
         print(paint("✓ Now running qmlint %s" % __version__, OK))
 
