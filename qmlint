@@ -634,7 +634,6 @@ TAG_COLORS_ENABLED = False  # legacy config/test compatibility
 TAG_COLOR_MODE = None  # implicit prompt on an interactive first run
 TAG_SORT_MODE = None  # implicit prompt on interactive full scans
 TAG_ORDER_SUPPORTED = True  # main detects actual Datacenter setting and policy
-TAG_LAST_INVENTORY = None
 TAG_COLORS_PRUNE = True
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
@@ -802,7 +801,11 @@ def live_color_inventory():
     """Full cluster inventory, including stopped guests, templates and pending tags.
     Cross-check API identities against pmxcfs; fail closed for inaccessible nodes,
     unidentified resources/configs, or an inventory change during the read."""
-    nodes = pvesh("get", "/nodes", timeout=15)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        nodes_future = pool.submit(pvesh, "get", "/nodes", timeout=15)
+        resources_future = pool.submit(pvesh, "get", "/cluster/resources", {"type": "vm"}, timeout=15)
+        nodes = nodes_future.result()
+        resources = resources_future.result()
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("unavailable node inventory")
     names = set()
@@ -813,7 +816,6 @@ def live_color_inventory():
         names.add(node["node"])
     if names != set(cluster_nodes()):
         raise ValueError("API and local node inventories differ")
-    resources = pvesh("get", "/cluster/resources", {"type": "vm"}, timeout=15)
     if not isinstance(resources, list):
         raise ValueError("unavailable guest inventory")
     identities = set()
@@ -953,9 +955,15 @@ def local_color_inventory():
 
 def verify_tag_style_write(inventory, local_snapshot):
     """Expensive API checks only after a real mutation has been authorized."""
-    if live_color_inventory() != inventory:
+    # These are independent read-only GETs. Overlap Perl process startup, then
+    # wait for both and re-read local state before any write.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inventory_future = pool.submit(live_color_inventory)
+        options_future = pool.submit(pvesh, "get", "/cluster/options", timeout=15)
+        api_inventory = inventory_future.result()
+        options = options_future.result()
+    if api_inventory != inventory:
         raise ValueError("guest inventory or tags changed; aborting, re-run qmlint")
-    options = pvesh("get", "/cluster/options", timeout=15)
     if not isinstance(options, dict):
         raise ValueError("unexpected cluster options format")
     if tag_style_semantic(options.get("tag-style", "")) != tag_style_semantic(local_snapshot[1]):
@@ -964,6 +972,16 @@ def verify_tag_style_write(inventory, local_snapshot):
     if local_color_inventory() != inventory or local_tag_style() != local_snapshot:
         raise ValueError("guest inventory or Datacenter options changed; aborting, re-run qmlint")
     return options
+
+
+def verify_tag_style_persisted(observed, expected):
+    """Require both the API and pmxcfs to reflect the exact intended style.
+    A later concurrent edit is still possible; never retry or overwrite it."""
+    if (not isinstance(observed, dict) or
+            tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(expected)):
+        raise ValueError("API post-write tag-style verification failed")
+    if tag_style_semantic(local_tag_style()[1]) != tag_style_semantic(expected):
+        raise ValueError("local pmxcfs tag-style differs after write; inspect Datacenter options")
 
 
 def save_tag_policy(path, section, key, mode):
@@ -991,6 +1009,9 @@ def check_cluster_sorting(guests, interactive, path):
     if TAG_SORT_MODE == "off":
         TAG_ORDER_SUPPORTED = False
         return
+    # The report may have been collected just before someone reset Datacenter
+    # ordering. Re-read the local setting before suppressing the proposal.
+    TAG_ORDER_SUPPORTED = local_tag_order_supported()
     if TAG_ORDER_SUPPORTED:
         return
     if not interactive:
@@ -1037,8 +1058,7 @@ def check_cluster_sorting(guests, interactive, path):
         print("Previous tag-style: %s" % (style or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options", timeout=15)
-        if tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style):
-            raise ValueError("post-write verification failed")
+        verify_tag_style_persisted(observed, new_style)
         TAG_ORDER_SUPPORTED = True
         if save_tag_policy(path, "tags", "sorting", "on"):
             TAG_SORT_MODE = "on"
@@ -1050,13 +1070,12 @@ def check_cluster_sorting(guests, interactive, path):
 def check_cluster_colors(guests, fix=False, confirm=None,
                          auto=False, config_path=None, mode=None):
     """One cluster style finding; no guest changes."""
-    global TAG_LAST_INVENTORY, TAG_COLOR_MODE
+    global TAG_COLOR_MODE
     if any(g.error or not g.cur or g.source == "offline" for g in guests):
         print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
         return False
     try:
         inventory = local_color_inventory()
-        TAG_LAST_INVENTORY = inventory
         tags = inventory[1]
         local_snapshot = local_tag_style()
         new_style, changes = color_plan({"tag-style": local_snapshot[1]}, tags, prune=TAG_COLORS_PRUNE)
@@ -1070,17 +1089,18 @@ def check_cluster_colors(guests, fix=False, confirm=None,
         if not (fix or auto):
             return False
         print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
+        remember_auto = False
         if not auto:
             if config_path and mode == "prompt" and confirm is None:
-                choice = read_key("Apply tag style? y=once, p=apply and always prompt, "
-                                  "a=apply and auto next time, o=turn off, N=skip: ", "ypaon", "n")
-                if choice in ("p", "a", "o"):
-                    policy = {"p": "prompt", "a": "auto", "o": "off"}[choice]
-                    if not save_color_mode(config_path, policy):
-                        return False
-                    TAG_COLOR_MODE = policy
-                if choice not in ("y", "p", "a"):
+                choice = read_key("Apply tag style? y=apply once, a=apply and auto in future, "
+                                  "o=turn off, N=skip: ", "yaon", "n")
+                if choice == "o":
+                    if save_color_mode(config_path, "off"):
+                        TAG_COLOR_MODE = "off"
                     return False
+                if choice not in ("y", "a"):
+                    return False
+                remember_auto = choice == "a"
             else:
                 asker = confirm or ask_key
                 if asker("Apply only these tag colors? [y/N] ") != "y":
@@ -1096,11 +1116,12 @@ def check_cluster_colors(guests, fix=False, confirm=None,
         print("Previous tag-style: %s" % (local_snapshot[1] or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options", timeout=15)
-        if (not isinstance(observed, dict) or color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1] or
-                tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style)):
-            print(paint("Tag colors: post-write verification failed; inspect Datacenter options.", BAD))
-            return False
+        verify_tag_style_persisted(observed, new_style)
+        if color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1]:
+            raise ValueError("post-write color plan still differs; inspect Datacenter options")
         print(paint("Tag colors: verified", OK))
+        if remember_auto and save_color_mode(config_path, "auto"):
+            TAG_COLOR_MODE = "auto"
         return True
     except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
         print(paint("Tag colors: skipped or failed (%s)" % exc, OPT))
@@ -9221,16 +9242,6 @@ def main():
                      and len(shown) == probe.stats["guests_all"] and "tag" not in IGNORE
                      and "tag" not in skip and args.only != "?" and (not only or "tag" in only))
     color_allowed = color_mode != "off" and full_tag_scope
-    if full_tag_scope and not probe.stats.get("errors"):
-        check_cluster_sorting(shown, interactive, args.config)
-    if color_allowed:
-        if probe.stats.get("errors"):
-            print(paint("Tag colors: skipped (node collection failed)", OPT))
-            color_allowed = False
-        else:
-            check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
-                                 auto=color_mode == "auto",
-                                 config_path=args.config, mode=color_mode)
     for g in shown:
         if g.kind == "lxc":
             assess_ct(g, storages)
@@ -9253,20 +9264,22 @@ def main():
         print_report([g for g in shown if g.kind == "qemu"], args, probe,
                      [g for g in shown if g.kind == "lxc"])
 
+    # Report the guest state first, even if a subsequent cluster optimization
+    # requires interactive input or a slow, verified Datacenter API update.
+    sys.stdout.flush()
+    if full_tag_scope and not probe.stats.get("errors"):
+        check_cluster_sorting(shown, interactive, args.config)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
-        # Reconcile newly applied tags in the same run, without prompting twice
-        # on unchanged inventory or converting a declined proposal into a write.
-        color_mode = TAG_COLOR_MODE or color_mode
-        if color_allowed and color_mode != "off" and TAG_LAST_INVENTORY is not None:
-            try:
-                changed_inventory = local_color_inventory() != TAG_LAST_INVENTORY
-            except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError):
-                changed_inventory = False
-            if changed_inventory:
-                check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
-                                     auto=color_mode == "auto",
-                                     config_path=args.config, mode=color_mode)
+    # One color proposal based on the final guest inventory. In --fix runs,
+    # this includes freshly normalized tags and avoids duplicate confirmations.
+    if color_allowed:
+        if probe.stats.get("errors"):
+            print(paint("Tag colors: skipped (node collection failed)", OPT))
+        else:
+            check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
+                                 auto=color_mode == "auto",
+                                 config_path=args.config, mode=color_mode)
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

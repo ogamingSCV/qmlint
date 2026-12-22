@@ -346,8 +346,10 @@ mismatches and ask before writes on interactive runs, `mode = auto` to
 explicitly authorize safe cluster-wide color synchronization without
 prompts, or `mode = off` (alias `never`) to disable color checks and writes.
 Legacy `enabled = yes/no` maps to prompt/off unless mode is specified.
-The interactive prompt allows apply once, save prompt, save auto, disable,
-or skip. Only explicit permanent choices update qmlint.conf. Auto color
+The interactive color prompt appears after the guest table and offers
+`y` apply once, `a` apply and remember auto, `o` disable, or Enter/
+`n` skip. Only explicit permanent choices update qmlint.conf; auto is
+saved after the first successful application. Auto color
 sync never alters Datacenter ordering. The built-in palette covers the common environment
 names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
 case-insensitive shell-style `*` and `?`; exact names win, then the
@@ -369,14 +371,18 @@ No guest tags or registered tag definitions are removed, and unmatched
 custom color entries remain untouched. Prompt mode asks separately before
 changing the cluster-wide tag-style, even on a normal interactive run. It preserves
 unmanaged entries and other tag-style properties. It reads options again
-after confirmation, re-reads the guest inventory and tags, aborts on detected concurrent edits, and verifies the
-result. Proxmox versions lacking a digest do not offer compare-and-swap;
+after confirmation (independent read-only API requests run concurrently),
+re-reads local guest inventory and options, aborts on detected concurrent
+edits, and verifies the result in both the API and pmxcfs. Proxmox versions lacking a digest do not offer compare-and-swap;
 do not run this while another administrator edits Datacenter options.
 The previous tag-style is printed before writing; cluster color changes
 are not in the guest config undo log. Restore manually via Datacenter
 Options if needed, after checking for concurrent changes. Unknown formats
-are read-only and skipped. A guest-tag fix triggers a fresh inventory check, with additional color
-reconciliation when tags have changed; normal safety constraints apply.
+are read-only and skipped. For `--fix` runs, color reconciliation happens
+once, after the guest fixes, so the final inventory includes newly added
+tags and no duplicate prompt is needed. The guest table is rendered and
+flushed before cluster optimization prompts; authorized mutations still
+wait for verification before exiting.
 
 CT runtime inspection recognizes Podman from its standard binary locations
 without executing it, starting a daemon, or querying only root's workloads.

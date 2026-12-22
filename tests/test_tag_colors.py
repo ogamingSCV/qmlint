@@ -2,9 +2,10 @@
 import tempfile
 import json
 import re
+import sys
 import unittest
 from unittest.mock import patch
-from helpers import load_qmlint, run
+from helpers import load_qmlint, run, run_pty, QMLINT
 from fixture import Cluster
 
 Q = load_qmlint()
@@ -77,6 +78,8 @@ class TestTagColors(unittest.TestCase):
         before = {"tag-style": {"shape": "circle"}, "digest": "abc"}
         new = "shape=circle,color-map=prod:1E3A8A:FFFFFF"
         after = {"tag-style": {"color-map": "prod:1E3A8A:FFFFFF", "shape": "circle"}, "digest": "new"}
+        snapshot = self.style_mock.return_value
+        self.style_mock.side_effect = [snapshot, snapshot, ("tag-style: " + new, new)]
         with patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
             self.assertTrue(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
             api.assert_any_call("set", "/cluster/options", {"tag-style": new, "digest": "abc"})
@@ -133,6 +136,8 @@ class TestTagColors(unittest.TestCase):
         self.assertEqual(Q.color_plan(opts, [], prune=True)[0], "")
         self.style_mock.return_value = ("tag-style: color-map=prod:000000:FFFFFF", "color-map=prod:000000:FFFFFF")
         self.inventory_mock.return_value = (frozenset(), frozenset())
+        snapshot = self.style_mock.return_value
+        self.style_mock.side_effect = [snapshot, snapshot, ("", "")]
         with patch.object(Q, "pvesh", side_effect=[opts, None, {"registered-tags": "prod"}]) as api:
             self.assertTrue(Q.check_cluster_colors([], fix=True, confirm=lambda _: "y"))
             api.assert_any_call("set", "/cluster/options", {"delete": "tag-style"})
@@ -145,7 +150,7 @@ class TestTagColors(unittest.TestCase):
         self.live_mock.return_value = (current[0], current[1] | {"ubuntu22"})
         with patch.object(Q, "pvesh") as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
-            api.assert_not_called()
+            api.assert_called_once_with("get", "/cluster/options", timeout=15)
         self.inventory_mock.side_effect = ValueError("unreachable node")
         with patch.object(Q, "pvesh") as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True))
@@ -174,9 +179,12 @@ class TestTagColors(unittest.TestCase):
             with patch.object(Q, "pvesh") as api:
                 self.assertEqual(Q.local_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
                 api.assert_not_called()
-            with patch.object(Q, "pvesh", side_effect=[nodes, resources]):
+            def api_response(method, path, *args, **kwargs):
+                return nodes if path == "/nodes" else resources
+            with patch.object(Q, "pvesh", side_effect=api_response):
                 self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
-            with patch.object(Q, "pvesh", side_effect=[nodes, resources[:1]]):
+            with patch.object(Q, "pvesh", side_effect=lambda method, path, *args, **kwargs:
+                              nodes if path == "/nodes" else resources[:1]):
                 with self.assertRaises(ValueError):
                     Q.live_color_inventory()
             members["nodelist"]["pve2"]["online"] = 0
@@ -200,6 +208,7 @@ class TestTagColors(unittest.TestCase):
             result = run(c, *args)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Remove unused ubuntu99", result.stdout)
+            self.assertLess(result.stdout.index("Containers"), result.stdout.index("Tag colors:"))
             self.assertNotIn("Remove unused custom", result.stdout)
             self.assertNotIn("get /cluster/options", c.api_calls())
             self.assertNotIn("get /nodes", c.api_calls())
@@ -222,6 +231,8 @@ class TestTagColors(unittest.TestCase):
             result = run(c, *args, "--fix", "--only", "tag", input="n\n")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Tag colors: verified", result.stdout)
+            self.assertEqual(result.stdout.count("optional cluster change(s)"), 1)
+            self.assertLess(result.stdout.index("Containers"), result.stdout.index("Tag colors:"))
             writes = mutations()
             self.assertEqual(len(writes), 1)
             self.assertEqual((writes[0]["method"], writes[0]["path"]), ("set", "/cluster/options"))
@@ -262,6 +273,8 @@ class TestTagColors(unittest.TestCase):
         before = {"tag-style": {"shape": "circle", "color-map": "manual:123456"}}
         after = {"tag-style": {"shape": "circle", "color-map": "manual:123456", "ordering": "config"}}
         self.style_mock.return_value = ("tag-style: shape=circle,color-map=manual:123456", "shape=circle,color-map=manual:123456")
+        snapshot = self.style_mock.return_value
+        self.style_mock.side_effect = [snapshot, snapshot, snapshot, ("tag-style: shape=circle,color-map=manual:123456,ordering=config", "shape=circle,color-map=manual:123456,ordering=config")]
         with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None), \
              patch.object(Q, "read_key", return_value="y"), patch.object(Q, "save_tag_policy", return_value=True) as saved, \
              patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
@@ -269,6 +282,7 @@ class TestTagColors(unittest.TestCase):
             self.assertTrue(Q.TAG_ORDER_SUPPORTED)
             api.assert_any_call("set", "/cluster/options", {"tag-style": "shape=circle,color-map=manual:123456,ordering=config"})
             saved.assert_called_once_with("/unused", "tags", "sorting", "on")
+        self.style_mock.side_effect = None
         with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None), \
              patch.object(Q, "read_key", return_value="o"), patch.object(Q, "save_tag_policy", return_value=True), \
              patch.object(Q, "pvesh", return_value=before) as api:
@@ -299,3 +313,71 @@ class TestTagColors(unittest.TestCase):
         with patch.object(Q, "pvesh") as api:
             self.assertTrue(Q.check_cluster_colors([self.guest("prod")], auto=True))
             api.assert_not_called()
+
+    def test_simplified_prompt_choices(self):
+        before = {"tag-style": {"ordering": "config", "shape": "full"}}
+        after = {"tag-style": {"ordering": "config", "shape": "full", "color-map": "prod:1E3A8A:FFFFFF"}}
+        original = "ordering=config,shape=full"
+        expected = original + ",color-map=prod:1E3A8A:FFFFFF"
+        snapshot = ("tag-style: " + original, original)
+        updated = ("tag-style: " + expected, expected)
+        for choice in ("y", "a", "o", "n"):
+            with self.subTest(choice=choice), patch.object(Q, "TAG_COLOR_MODE", "prompt"), \
+                 patch.object(Q, "read_key", return_value=choice) as ask, \
+                 patch.object(Q, "save_color_mode", return_value=True) as saved, \
+                 patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
+                self.style_mock.side_effect = [snapshot, snapshot, updated]
+                result = Q.check_cluster_colors([self.guest("prod")], fix=True, config_path="/tmp/q", mode="prompt")
+                self.assertEqual(ask.call_args[0][1], "yaon")
+                self.assertNotIn("p=", ask.call_args[0][0])
+                if choice in ("y", "a"):
+                    self.assertTrue(result)
+                    api.assert_any_call("set", "/cluster/options", {"tag-style": expected})
+                    if choice == "a":
+                        saved.assert_called_once_with("/tmp/q", "auto")
+                        self.assertEqual(Q.TAG_COLOR_MODE, "auto")
+                    else:
+                        saved.assert_not_called()
+                        self.assertEqual(Q.TAG_COLOR_MODE, "prompt")
+                else:
+                    self.assertFalse(result)
+                    api.assert_not_called()
+                    if choice == "o":
+                        saved.assert_called_once_with("/tmp/q", "off")
+                    else:
+                        saved.assert_not_called()
+
+    def test_pruning_all_colors_preserves_shape_and_ordering(self):
+        style, changes = Q.color_plan({"tag-style": {"ordering": "config", "shape": "full",
+                       "case-sensitive": 1, "color-map": "prod:000000:FFFFFF"}}, [], prune=True)
+        self.assertEqual(Q.tag_style_semantic(style), {"ordering": "config", "shape": "full", "case-sensitive": "1"})
+        self.assertEqual(len(changes), 1)
+
+    def test_post_write_local_divergence_not_verified(self):
+        before = {"tag-style": {"shape": "circle"}}
+        after = {"tag-style": {"shape": "circle", "color-map": "prod:1E3A8A:FFFFFF"}}
+        with patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
+            self.assertFalse(Q.check_cluster_colors([self.guest("prod")], auto=True))
+            self.assertEqual(sum(call.args[0] == "set" for call in api.call_args_list), 1)
+
+    def test_interactive_default_sort_and_color_prompt_after_table(self):
+        with patch.object(Cluster, "_start_fakes"), Cluster(single=True) as c:
+            c.write(".members", json.dumps({"nodename": "pve1", "version": 1}))
+            c.write("datacenter.cfg", "tag-style: shape=full\n")
+            c.write("qmlint.conf", "[tags]\n#sorting = prompt\n[tag_colors]\n#mode = prompt\n")
+            config = c.pve + "/qmlint.conf"
+            cmd = [sys.executable, QMLINT, "--no-update-check", "--color", "never", "--config", config]
+            text = run_pty(cmd, c.env(), [("Enable sorting?", "n"), ("Apply tag style?", "n")], timeout=15)
+            self.assertIn("Enable sorting?", text)
+            self.assertIn("Apply tag style?", text)
+            self.assertLess(text.index("Containers"), text.index("Enable sorting?"))
+            self.assertLess(text.index("Enable sorting?"), text.index("Apply tag style?"))
+            self.assertNotIn("get /cluster/options", c.api_calls())
+            with open(config) as f:
+                self.assertEqual(f.read(), "[tags]\n#sorting = prompt\n[tag_colors]\n#mode = prompt\n")
+            c.write("qmlint.conf", "[tags]\nsorting=off\n[tag_colors]\nmode=prompt\n")
+            text = run_pty(cmd, c.env(), [("Apply tag style?", "n")], timeout=15)
+            self.assertNotIn("Enable sorting?", text)
+            self.assertIn("Apply tag style?", text)
+            self.assertLess(text.index("Containers"), text.index("Apply tag style?"))
+            self.assertNotIn("get /cluster/options", c.api_calls())
