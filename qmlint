@@ -739,7 +739,7 @@ def color_rule(tag):
     patterns = [p for p in TAG_COLOR_RULES if ("*" in p or "?" in p)
                 and fnmatch.fnmatchcase(t, p)]
     if patterns:
-        patterns.sort(key=lambda p: (-len(re.split(r"[*?]", p, 1)[0]), p))
+        patterns.sort(key=lambda p: (-len(re.split(r"[*?]", p, maxsplit=1)[0]), p))
         return TAG_COLOR_RULES[patterns[0]]
     return None
 
