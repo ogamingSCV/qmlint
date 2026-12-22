@@ -355,11 +355,15 @@ longest literal prefix, then lexical order. RGB pairs contain no leading
 hash. Invalid color rules disable synchronization instead of partially
 applying it. VLANs share a light-gray default; numeric ordering is unchanged.
 
-A complete, unfiltered qmlint run reads Datacenter options and reports
+A complete, unfiltered qmlint run reads the local pmxcfs Datacenter
+configuration and membership/guest inventory without starting pvesh, and reports
 additions and recolors for used managed tags, and removals of unused
 managed color overrides (disable removals with `prune_unused = no`).
-It validates the API node/guest inventory against pmxcfs and reads every
-guest config, including stopped guests, templates and pending tag changes.
+It reads every guest config, including stopped guests, templates and pending
+tag changes, and checks pmxcfs membership and inventory consistency. Only
+after an actual write has been authorized does it cross-check API node/guest
+inventory and the API tag-style against fresh pmxcfs snapshots. PVE's parsed
+GET object and property-string PUT representation are both supported.
 It skips reconciliation on incomplete, offline or ambiguous inventory.
 No guest tags or registered tag definitions are removed, and unmatched
 custom color entries remain untouched. Prompt mode asks separately before

@@ -749,9 +749,7 @@ def color_plan(options, tags, prune=False):
     Unknown or malformed formats fail closed."""
     if not isinstance(options, dict):
         raise ValueError("unexpected cluster options format")
-    style = options.get("tag-style", "")
-    if not isinstance(style, str):
-        raise ValueError("unexpected tag-style format")
+    style = tag_style_string(options.get("tag-style", ""))
     fields, colors, index, order_index = [], {}, None, None
     for field in style.split(",") if style else []:
         if "=" not in field:
@@ -804,7 +802,7 @@ def live_color_inventory():
     """Full cluster inventory, including stopped guests, templates and pending tags.
     Cross-check API identities against pmxcfs; fail closed for inaccessible nodes,
     unidentified resources/configs, or an inventory change during the read."""
-    nodes = pvesh("get", "/nodes")
+    nodes = pvesh("get", "/nodes", timeout=15)
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("unavailable node inventory")
     names = set()
@@ -815,7 +813,7 @@ def live_color_inventory():
         names.add(node["node"])
     if names != set(cluster_nodes()):
         raise ValueError("API and local node inventories differ")
-    resources = pvesh("get", "/cluster/resources", {"type": "vm"})
+    resources = pvesh("get", "/cluster/resources", {"type": "vm"}, timeout=15)
     if not isinstance(resources, list):
         raise ValueError("unavailable guest inventory")
     identities = set()
@@ -829,13 +827,115 @@ def live_color_inventory():
         identities.add(identity)
     if len({i[2] for i in identities}) != len(identities):
         raise ValueError("ambiguous guest identity")
-    snapshot = _pve_text(".vmlist")
-    ids = json.loads(snapshot)["ids"]
-    if not isinstance(ids, dict):
-        raise ValueError("invalid local guest inventory")
-    local_ids = {(v["node"], v["type"], int(k)) for k, v in ids.items()}
-    if local_ids != identities or len(ids) != len(identities):
+    local = local_color_inventory()
+    if local[0] != identities:
         raise ValueError("API and local guest inventories differ")
+    return local
+
+
+def tag_style_string(style):
+    """PVE GET returns a parsed property hash; PUT accepts the property string."""
+    if isinstance(style, str):
+        fields = style.split(",") if style else []
+    elif isinstance(style, dict):
+        fields = []
+        for key, value in style.items():
+            if key == "case-sensitive" and type(value) in (bool, int) and value in (0, 1):
+                value = str(int(value))
+            if not isinstance(value, str) or not isinstance(key, str):
+                raise ValueError("unexpected tag-style property type")
+            fields.append(key + "=" + value)
+    else:
+        raise ValueError("unexpected tag-style format")
+    seen = set()
+    for field in fields:
+        key, sep, value = field.partition("=")
+        if (not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in seen
+                or "," in value or "\n" in value or "\r" in value):
+            raise ValueError("unknown or duplicate tag-style property")
+        seen.add(key)
+    return ",".join(fields)
+
+
+def ordering_configured(style):
+    return "ordering=config" in tag_style_string(style).split(",")
+
+
+def tag_style_semantic(style):
+    fields = dict(field.split("=", 1) for field in tag_style_string(style).split(",") if field)
+    if "color-map" in fields:
+        fields["color-map"] = sorted(fields["color-map"].split(";"))
+    return fields
+
+
+def local_tag_style():
+    """Cheap pmxcfs snapshot, including unrelated Datacenter settings for race checks."""
+    try:
+        raw = _pve_text("datacenter.cfg")
+    except FileNotFoundError:
+        raw = None
+    style = None
+    for line in (raw or "").splitlines():
+        if line.startswith("tag-style:"):
+            if style is not None:
+                raise ValueError("duplicate tag-style in datacenter.cfg")
+            style = tag_style_string(line.split(":", 1)[1].strip())
+    return raw, style or ""
+
+
+def local_tag_order_supported():
+    try:
+        return ordering_configured(local_tag_style()[1])
+    except (OSError, ValueError):
+        return False
+
+
+def local_color_inventory():
+    """Read pmxcfs membership and every current/pending guest config, no API startup.
+    A standalone member list lacks cluster/nodelist. A cluster must be quorate and
+    all configured nodes must be explicitly online."""
+    member_raw = _pve_text(".members")
+    members = json.loads(member_raw)
+    names = set(cluster_nodes())
+    local = members["nodename"]
+    if not isinstance(local, str) or local not in names:
+        raise ValueError("unknown local member")
+    if "cluster" in members or "nodelist" in members:
+        cluster = members["cluster"]
+        nodelist = members["nodelist"]
+        if (not isinstance(nodelist, dict) or set(nodelist) != names or
+                cluster.get("quorate") != 1 or cluster.get("nodes") != len(names) or
+                any(not isinstance(node, dict) or node.get("online") != 1
+                    for node in nodelist.values())):
+            raise ValueError("offline, nonquorate or ambiguous cluster membership")
+    elif names != {local} or os.path.exists(os.path.join(PVE_DIR, "corosync.conf")):
+        raise ValueError("ambiguous standalone membership")
+    raw = _pve_text(".vmlist")
+    ids = json.loads(raw)["ids"]
+    if not isinstance(ids, dict):
+        raise ValueError("invalid guest inventory")
+    identities = set()
+    for vmid, entry in ids.items():
+        if (not re.fullmatch(r"[1-9][0-9]*", vmid) or not isinstance(entry, dict)
+                or entry.get("node") not in names or entry.get("type") not in CONF_DIRS):
+            raise ValueError("unknown guest identity")
+        identities.add((entry["node"], entry["type"], int(vmid)))
+    # Cross-check actual config paths, not just the current report (which excludes
+    # templates); any stale/extra/unreadable config blocks pruning and all writes.
+    listed = set()
+    for node in names:
+        for kind, subdir in CONF_DIRS.items():
+            path = os.path.join(PVE_DIR, "nodes", node, subdir)
+            try:
+                entries = os.listdir(path)
+            except FileNotFoundError:
+                continue
+            for name in entries:
+                match = re.fullmatch(r"([1-9][0-9]*)\.conf", name)
+                if match:
+                    listed.add((node, kind, int(match.group(1))))
+    if listed != identities:
+        raise ValueError("pmxcfs guest inventory and config files differ")
     tags = set()
     for node, kind, vmid in sorted(identities):
         cur, pending, _ = read_conf_file(node, vmid, kind)
@@ -846,33 +946,24 @@ def live_color_inventory():
                 if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", tag):
                     raise ValueError("unknown guest tag format")
                 tags.add(tag)
-    if _pve_text(".vmlist") != snapshot:
-        raise ValueError("guest inventory changed during scan")
-    # Include identity and all used tags in the confirmation race check.
+    if _pve_text(".vmlist") != raw or _pve_text(".members") != member_raw:
+        raise ValueError("guest inventory or cluster membership changed during scan")
     return frozenset(identities), frozenset(tags)
 
 
-def ordering_configured(style):
-    return isinstance(style, str) and "ordering=config" in style.split(",")
-
-
-def tag_style_semantic(style):
-    if not style:
-        return {}
-    fields = dict(field.split("=", 1) for field in style.split(","))
-    if "color-map" in fields:
-        fields["color-map"] = sorted(fields["color-map"].split(";"))
-    return fields
-
-
-def local_tag_order_supported():
-    try:
-        for line in _pve_text("datacenter.cfg").splitlines():
-            if line.startswith("tag-style:"):
-                return ordering_configured(line.split(":", 1)[1].strip())
-    except OSError:
-        pass
-    return False
+def verify_tag_style_write(inventory, local_snapshot):
+    """Expensive API checks only after a real mutation has been authorized."""
+    if live_color_inventory() != inventory:
+        raise ValueError("guest inventory or tags changed; aborting, re-run qmlint")
+    options = pvesh("get", "/cluster/options", timeout=15)
+    if not isinstance(options, dict):
+        raise ValueError("unexpected cluster options format")
+    if tag_style_semantic(options.get("tag-style", "")) != tag_style_semantic(local_snapshot[1]):
+        raise ValueError("API and local tag-style differ; aborting, re-run qmlint")
+    # Repeat cheap local membership/style snapshots as late as possible.
+    if local_color_inventory() != inventory or local_tag_style() != local_snapshot:
+        raise ValueError("guest inventory or Datacenter options changed; aborting, re-run qmlint")
+    return options
 
 
 def save_tag_policy(path, section, key, mode):
@@ -910,9 +1001,9 @@ def check_cluster_sorting(guests, interactive, path):
     try:
         if any(g.error or not g.cur or g.source == "offline" for g in guests):
             raise ValueError("incomplete guest inventory")
-        inventory = live_color_inventory()
-        options = pvesh("get", "/cluster/options")
-        style = options.get("tag-style", "")
+        inventory = local_color_inventory()
+        local_snapshot = local_tag_style()
+        style = local_snapshot[1]
         if ordering_configured(style):
             TAG_ORDER_SUPPORTED = True
             return
@@ -937,9 +1028,7 @@ def check_cluster_sorting(guests, interactive, path):
             return
         if choice != "y":
             return
-        if live_color_inventory() != inventory or pvesh("get", "/cluster/options") != options:
-            print(paint("Tag sorting: inventory/options changed; aborting.", OPT))
-            return
+        options = verify_tag_style_write(inventory, local_snapshot)
         params = {"tag-style": new_style}
         if isinstance(options.get("digest"), str) and options["digest"]:
             params["digest"] = options["digest"]
@@ -947,7 +1036,7 @@ def check_cluster_sorting(guests, interactive, path):
             print("No API digest; avoid concurrent Datacenter edits.")
         print("Previous tag-style: %s" % (style or "(unset)"))
         pvesh("set", "/cluster/options", params)
-        observed = pvesh("get", "/cluster/options")
+        observed = pvesh("get", "/cluster/options", timeout=15)
         if tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style):
             raise ValueError("post-write verification failed")
         TAG_ORDER_SUPPORTED = True
@@ -966,11 +1055,11 @@ def check_cluster_colors(guests, fix=False, confirm=None,
         print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
         return False
     try:
-        inventory = live_color_inventory()
+        inventory = local_color_inventory()
         TAG_LAST_INVENTORY = inventory
         tags = inventory[1]
-        options = pvesh("get", "/cluster/options")
-        new_style, changes = color_plan(options, tags, prune=TAG_COLORS_PRUNE)
+        local_snapshot = local_tag_style()
+        new_style, changes = color_plan({"tag-style": local_snapshot[1]}, tags, prune=TAG_COLORS_PRUNE)
         if not changes:
             print(paint("Tag colors: compliant", OK))
             return True
@@ -996,13 +1085,7 @@ def check_cluster_colors(guests, fix=False, confirm=None,
                 asker = confirm or ask_key
                 if asker("Apply only these tag colors? [y/N] ") != "y":
                     return False
-        if live_color_inventory() != inventory:
-            print(paint("Tag colors: guest inventory or tags changed; aborting, re-run qmlint.", OPT))
-            return False
-        fresh = pvesh("get", "/cluster/options")
-        if fresh != options:
-            print(paint("Tag colors: cluster options changed; aborting, re-run qmlint.", OPT))
-            return False
+        fresh = verify_tag_style_write(inventory, local_snapshot)
         params = {"tag-style": new_style} if new_style else {"delete": "tag-style"}
         # Only pass a digest when the API actually returns one. Older APIs expose
         # no CAS token; the re-read detects observable races but is not atomic.
@@ -1010,9 +1093,9 @@ def check_cluster_colors(guests, fix=False, confirm=None,
             params["digest"] = fresh["digest"]
         else:
             print("No API digest; re-read verified, but update is not atomic against other admins.")
-        print("Previous tag-style: %s" % (options.get("tag-style") or "(unset)"))
+        print("Previous tag-style: %s" % (local_snapshot[1] or "(unset)"))
         pvesh("set", "/cluster/options", params)
-        observed = pvesh("get", "/cluster/options")
+        observed = pvesh("get", "/cluster/options", timeout=15)
         if (not isinstance(observed, dict) or color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1] or
                 tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style)):
             print(paint("Tag colors: post-write verification failed; inspect Datacenter options.", BAD))
@@ -9177,7 +9260,7 @@ def main():
         color_mode = TAG_COLOR_MODE or color_mode
         if color_allowed and color_mode != "off" and TAG_LAST_INVENTORY is not None:
             try:
-                changed_inventory = live_color_inventory() != TAG_LAST_INVENTORY
+                changed_inventory = local_color_inventory() != TAG_LAST_INVENTORY
             except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError):
                 changed_inventory = False
             if changed_inventory:

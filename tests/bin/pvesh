@@ -163,9 +163,16 @@ def main():
         if params.get("delete") == "tag-style":
             opts.pop("tag-style", None)
         elif "tag-style" in params:
-            opts["tag-style"] = params["tag-style"]
+            opts["tag-style"] = dict(item.split("=", 1) for item in params["tag-style"].split(","))
         with open(STATE, "w") as f:
             json.dump(state, f)
+        dc = os.path.join(PVE, "datacenter.cfg")
+        previous = open(dc).read().splitlines() if os.path.exists(dc) else []
+        previous = [line for line in previous if not line.startswith("tag-style:")]
+        if "tag-style" in opts:
+            previous.append("tag-style: " + params["tag-style"])
+        with open(dc, "w") as f:
+            f.write("\n".join(previous) + "\n")
         out(None)
 
     if method == "create" and path.endswith("/agent/ping"):

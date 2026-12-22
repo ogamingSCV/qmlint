@@ -12,11 +12,17 @@ Q = load_qmlint()
 
 class TestTagColors(unittest.TestCase):
     def setUp(self):
-        # Existing reconciliation tests isolate API options from full inventory.
-        self.inventory = patch.object(Q, "live_color_inventory",
+        # Isolate reconciliation from synthetic local and API inventories.
+        self.inventory = patch.object(Q, "local_color_inventory",
                                       return_value=(frozenset({("pve1", "lxc", 100)}), frozenset({"prod"})))
         self.inventory_mock = self.inventory.start()
         self.addCleanup(self.inventory.stop)
+        self.live = patch.object(Q, "live_color_inventory", side_effect=lambda: self.inventory_mock.return_value)
+        self.live_mock = self.live.start()
+        self.addCleanup(self.live.stop)
+        self.style = patch.object(Q, "local_tag_style", return_value=("tag-style: shape=circle", "shape=circle"))
+        self.style_mock = self.style.start()
+        self.addCleanup(self.style.stop)
 
     def guest(self, tags):
         g = Q.CT({"vmid": 100, "name": "guest"})
@@ -51,16 +57,16 @@ class TestTagColors(unittest.TestCase):
 
     def test_read_only_decline_incomplete_and_race(self):
         g = self.guest("prod")
-        before = {"tag-style": "shape=circle"}
+        before = {"tag-style": {"shape": "circle"}}
         with patch.object(Q, "pvesh", return_value=before) as api:
             Q.check_cluster_colors([g], fix=False)
-            api.assert_called_once_with("get", "/cluster/options")
+            api.assert_not_called()
         with patch.object(Q, "pvesh", return_value=before) as api:
             Q.check_cluster_colors([g], fix=True, confirm=lambda _: "n")
-            api.assert_called_once_with("get", "/cluster/options")
-        with patch.object(Q, "pvesh", side_effect=[before, {"tag-style": "shape=square"}]) as api:
-            Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y")
-            self.assertEqual(api.call_count, 2)
+            api.assert_not_called()
+        with patch.object(Q, "pvesh", return_value={"tag-style": {"shape": "dense"}}) as api:
+            self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
+            api.assert_called_once_with("get", "/cluster/options", timeout=15)
         g.error = "unreadable"
         with patch.object(Q, "pvesh") as api:
             Q.check_cluster_colors([g], fix=True)
@@ -68,17 +74,17 @@ class TestTagColors(unittest.TestCase):
 
     def test_confirm_set_only_tag_style_with_digest(self):
         g = self.guest("prod")
-        before = {"tag-style": "shape=circle", "digest": "abc"}
+        before = {"tag-style": {"shape": "circle"}, "digest": "abc"}
         new = "shape=circle,color-map=prod:1E3A8A:FFFFFF"
-        after = {"tag-style": new, "digest": "new"}
-        with patch.object(Q, "pvesh", side_effect=[before, before, None, after]) as api:
+        after = {"tag-style": {"color-map": "prod:1E3A8A:FFFFFF", "shape": "circle"}, "digest": "new"}
+        with patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
             self.assertTrue(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
             api.assert_any_call("set", "/cluster/options", {"tag-style": new, "digest": "abc"})
 
     def test_no_digest_and_error(self):
         g = self.guest("prod")
-        before = {"tag-style": "shape=circle"}
-        with patch.object(Q, "pvesh", side_effect=[before, before, Q.PveshError("denied")]) as api:
+        before = {"tag-style": {"shape": "circle"}}
+        with patch.object(Q, "pvesh", side_effect=[before, Q.PveshError("denied")]) as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
             api.assert_any_call("set", "/cluster/options", {"tag-style": "shape=circle,color-map=prod:1E3A8A:FFFFFF"})
 
@@ -123,21 +129,23 @@ class TestTagColors(unittest.TestCase):
         self.assertIn("ubuntu22:", Q.color_plan({"tag-style": style}, ["ubuntu24"], prune=False)[0])
 
     def test_last_override_removed_and_registered_preserved(self):
-        opts = {"tag-style": "color-map=prod:000000:FFFFFF", "registered-tags": "prod"}
+        opts = {"tag-style": {"color-map": "prod:000000:FFFFFF"}, "registered-tags": "prod"}
         self.assertEqual(Q.color_plan(opts, [], prune=True)[0], "")
+        self.style_mock.return_value = ("tag-style: color-map=prod:000000:FFFFFF", "color-map=prod:000000:FFFFFF")
         self.inventory_mock.return_value = (frozenset(), frozenset())
-        with patch.object(Q, "pvesh", side_effect=[opts, opts, None, {"registered-tags": "prod"}]) as api:
+        with patch.object(Q, "pvesh", side_effect=[opts, None, {"registered-tags": "prod"}]) as api:
             self.assertTrue(Q.check_cluster_colors([], fix=True, confirm=lambda _: "y"))
             api.assert_any_call("set", "/cluster/options", {"delete": "tag-style"})
 
     def test_inventory_race_and_failure(self):
         g = self.guest("prod")
-        before = {"tag-style": "color-map=ubuntu22:000000:FFFFFF"}
+        self.style_mock.return_value = ("tag-style: color-map=ubuntu22:000000:FFFFFF", "color-map=ubuntu22:000000:FFFFFF")
         current = self.inventory_mock.return_value
-        self.inventory_mock.side_effect = [current, (current[0], current[1] | {"ubuntu22"})]
-        with patch.object(Q, "pvesh", return_value=before) as api:
+        self.live_mock.side_effect = None
+        self.live_mock.return_value = (current[0], current[1] | {"ubuntu22"})
+        with patch.object(Q, "pvesh") as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
-            api.assert_called_once_with("get", "/cluster/options")
+            api.assert_not_called()
         self.inventory_mock.side_effect = ValueError("unreachable node")
         with patch.object(Q, "pvesh") as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True))
@@ -145,35 +153,46 @@ class TestTagColors(unittest.TestCase):
 
     def test_full_inventory_templates_stopped_pending_and_offline(self):
         self.inventory.stop()
-        # Avoid double-stop issues: patch.stop is idempotent.
-        resources = [{"node": "pve1", "type": "qemu", "vmid": 100, "template": 1},
-                     {"node": "pve2", "type": "lxc", "vmid": 101, "status": "stopped"}]
-        nodes = [{"node": n, "status": "online"} for n in ("pve1", "pve2")]
-        snap = json.dumps({"ids": {str(r["vmid"]): r for r in resources}})
-        with patch.object(Q, "cluster_nodes", return_value=["pve1", "pve2"]), \
-             patch.object(Q, "_pve_text", return_value=snap), \
-             patch.object(Q, "read_conf_file", side_effect=[
-                 ({"template": "1", "tags": "debian12"}, {"tags": "debian13"}, set()),
-                 ({"tags": "ubuntu22"}, {}, set())]), \
-             patch.object(Q, "pvesh", side_effect=[nodes, resources]):
-            self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
-        nodes[1]["status"] = "offline"
-        with patch.object(Q, "pvesh", return_value=nodes):
+        self.live.stop()
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d, patch.object(Q, "PVE_DIR", d):
+            root = Path(d)
+            for path, content in (
+                ("nodes/pve1/qemu-server/100.conf", "template: 1\ntags: debian12\n[PENDING]\ntags: debian13\n"),
+                ("nodes/pve2/lxc/101.conf", "tags: ubuntu22\n"),
+            ):
+                target = root / path
+                target.parent.mkdir(parents=True)
+                target.write_text(content)
+            resources = [{"node": "pve1", "type": "qemu", "vmid": 100, "template": 1},
+                         {"node": "pve2", "type": "lxc", "vmid": 101, "status": "stopped"}]
+            nodes = [{"node": n, "status": "online"} for n in ("pve1", "pve2")]
+            members = {"nodename": "pve1", "cluster": {"quorate": 1, "nodes": 2},
+                       "nodelist": {n: {"online": 1} for n in ("pve1", "pve2")}}
+            (root / ".members").write_text(json.dumps(members))
+            (root / ".vmlist").write_text(json.dumps({"ids": {str(r["vmid"]): r for r in resources}}))
+            with patch.object(Q, "pvesh") as api:
+                self.assertEqual(Q.local_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
+                api.assert_not_called()
+            with patch.object(Q, "pvesh", side_effect=[nodes, resources]):
+                self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
+            with patch.object(Q, "pvesh", side_effect=[nodes, resources[:1]]):
+                with self.assertRaises(ValueError):
+                    Q.live_color_inventory()
+            members["nodelist"]["pve2"]["online"] = 0
+            (root / ".members").write_text(json.dumps(members))
             with self.assertRaises(ValueError):
-                Q.live_color_inventory()
-        nodes[1]["status"] = "online"
-        with patch.object(Q, "cluster_nodes", return_value=["pve1", "pve2"]), \
-             patch.object(Q, "_pve_text", return_value=snap), \
-             patch.object(Q, "pvesh", side_effect=[nodes, resources[:1]]):
-            with self.assertRaises(ValueError):
-                Q.live_color_inventory()
+                Q.local_color_inventory()
 
     def test_cli_color_prune_and_filter_guard(self):
         # No fake agent/QMP sockets: this test is deliberately config-only.
         with patch.object(Cluster, "_start_fakes"), Cluster(single=True) as c:
+            c.write(".members", json.dumps({"nodename": "pve1", "version": 1}))
+            c.write("datacenter.cfg", "tag-style: ordering=config,shape=full,color-map=ubuntu99:000000:FFFFFF;custom:000000:FFFFFF\n")
             c.patch_state(lambda state: state["api"].update({
                 "/nodes": [{"node": "pve1", "status": "online"}],
-                "/cluster/options": {"tag-style": "shape=circle,color-map=ubuntu99:000000:FFFFFF;custom:000000:FFFFFF",
+                "/cluster/options": {"tag-style": {"ordering": "config", "shape": "full",
+                                     "color-map": "ubuntu99:000000:FFFFFF;custom:000000:FFFFFF"},
                                      "registered-tags": "ubuntu99"}
             }))
             c.write("qmlint.conf", "[tag_colors]\nenabled=yes\n")
@@ -182,6 +201,8 @@ class TestTagColors(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Remove unused ubuntu99", result.stdout)
             self.assertNotIn("Remove unused custom", result.stdout)
+            self.assertNotIn("get /cluster/options", c.api_calls())
+            self.assertNotIn("get /nodes", c.api_calls())
             # On systems without /proc/self (e.g. macOS), collection uses
             # API-reported running state and may ping the guest agent. PVE's
             # ping endpoint uses "create" but performs no config mutation.
@@ -206,9 +227,13 @@ class TestTagColors(unittest.TestCase):
             self.assertEqual((writes[0]["method"], writes[0]["path"]), ("set", "/cluster/options"))
             self.assertNotIn("ubuntu99:", writes[0]["params"]["tag-style"])
             self.assertIn("custom:000000:FFFFFF", writes[0]["params"]["tag-style"])
-            self.assertNotIn("ordering=config", writes[0]["params"]["tag-style"])
+            self.assertIn("ordering=config", writes[0]["params"]["tag-style"])
+            self.assertIn("shape=full", writes[0]["params"]["tag-style"])
+            previous_calls = len(c.api_calls())
             result = run(c, *args)
             self.assertIn("Tag colors: compliant", result.stdout)
+            self.assertNotIn("get /cluster/options", c.api_calls()[previous_calls:])
+            self.assertNotIn("get /nodes", c.api_calls()[previous_calls:])
 
     def test_color_does_not_change_ordering_and_unmanaged_background_only(self):
         opts = {"tag-style": "case-sensitive=1,shape=circle,ordering=alphabetical,color-map=manual:123456"}
@@ -234,14 +259,43 @@ class TestTagColors(unittest.TestCase):
                 self.assertIn("vm_runtime=no", f.read())
 
     def test_sorting_independent_and_confirmed(self):
-        before = {"tag-style": "shape=circle,color-map=manual:123456"}
-        after = {"tag-style": "shape=circle,color-map=manual:123456,ordering=config"}
-        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None),              patch.object(Q, "read_key", return_value="y"), patch.object(Q, "save_tag_policy", return_value=True) as saved,              patch.object(Q, "pvesh", side_effect=[before, before, None, after]) as api:
+        before = {"tag-style": {"shape": "circle", "color-map": "manual:123456"}}
+        after = {"tag-style": {"shape": "circle", "color-map": "manual:123456", "ordering": "config"}}
+        self.style_mock.return_value = ("tag-style: shape=circle,color-map=manual:123456", "shape=circle,color-map=manual:123456")
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None), \
+             patch.object(Q, "read_key", return_value="y"), patch.object(Q, "save_tag_policy", return_value=True) as saved, \
+             patch.object(Q, "pvesh", side_effect=[before, None, after]) as api:
             Q.check_cluster_sorting([self.guest("prod")], True, "/unused")
             self.assertTrue(Q.TAG_ORDER_SUPPORTED)
-            api.assert_any_call("set", "/cluster/options", {"tag-style": after["tag-style"]})
+            api.assert_any_call("set", "/cluster/options", {"tag-style": "shape=circle,color-map=manual:123456,ordering=config"})
             saved.assert_called_once_with("/unused", "tags", "sorting", "on")
-        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None),              patch.object(Q, "read_key", return_value="o"), patch.object(Q, "save_tag_policy", return_value=True),              patch.object(Q, "pvesh", return_value=before) as api:
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None), \
+             patch.object(Q, "read_key", return_value="o"), patch.object(Q, "save_tag_policy", return_value=True), \
+             patch.object(Q, "pvesh", return_value=before) as api:
             Q.check_cluster_sorting([self.guest("prod")], True, "/unused")
             self.assertEqual(Q.TAG_SORT_MODE, "off")
-            api.assert_called_once_with("get", "/cluster/options")
+            api.assert_not_called()
+
+    def test_real_api_style_object(self):
+        style, changes = Q.color_plan({"tag-style": {"ordering": "config", "shape": "full", "case-sensitive": 1}}, ["prod"])
+        self.assertIn("ordering=config", style)
+        self.assertIn("shape=full", style)
+        self.assertIn("case-sensitive=1", style)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(Q.tag_style_semantic({"ordering": "config", "shape": "full"}),
+                         Q.tag_style_semantic("shape=full,ordering=config"))
+        with self.assertRaises(ValueError):
+            Q.color_plan({"tag-style": {"color-map": ["invalid"]}}, ["prod"])
+
+    def test_local_datacenter_race_aborts_and_compliant_no_api(self):
+        before = {"tag-style": {"ordering": "config", "shape": "full"}}
+        snapshot = ("tag-style: shape=full,ordering=config", "shape=full,ordering=config")
+        self.style_mock.side_effect = [snapshot, ("tag-style: shape=full,ordering=config\nconsole: html5", snapshot[1])]
+        with patch.object(Q, "pvesh", return_value=before) as api:
+            self.assertFalse(Q.check_cluster_colors([self.guest("prod")], auto=True))
+            api.assert_called_once_with("get", "/cluster/options", timeout=15)
+        self.style_mock.side_effect = None
+        self.style_mock.return_value = ("tag-style: color-map=prod:1E3A8A:FFFFFF", "color-map=prod:1E3A8A:FFFFFF")
+        with patch.object(Q, "pvesh") as api:
+            self.assertTrue(Q.check_cluster_colors([self.guest("prod")], auto=True))
+            api.assert_not_called()
