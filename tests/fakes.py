@@ -63,6 +63,10 @@ def serve_qga(path, mode):
                 _send(conn, {"return": {"version": "9.2.0"}})
             elif cmd == "guest-get-osinfo" and isinstance(mode, dict):
                 _send(conn, {"return": mode})
+            elif cmd == "guest-exec" and isinstance(mode, dict):
+                _send(conn, {"return": {"pid": 42}})
+            elif cmd == "guest-exec-status" and isinstance(mode, dict):
+                _send(conn, {"return": {"exited": True, "exitcode": mode.get("runtime_bits", 0)}})
             else:
                 _send(conn, {"error": {"class": "CommandNotFound", "desc": "not supported"}})
     return _Server(path, handler)

@@ -22,8 +22,8 @@ class TestTagColors(unittest.TestCase):
             self.assertIn("manual:010203:FFFFFF", style)
             self.assertIn("ubuntu24:123456:FFFFFF", style)
             self.assertIn("ubuntu30:E95420:111827", style)
-            self.assertIn("vlan2:475569:FFFFFF", style)
-            self.assertIn("vlan10:475569:FFFFFF", style)
+            self.assertIn("vlan2:D1D5DB:1F2937", style)
+            self.assertIn("vlan10:D1D5DB:1F2937", style)
             self.assertEqual(len(changes), 4)
             self.assertEqual(Q.color_plan({"tag-style": style}, ["ubuntu24", "ubuntu30", "vlan2", "vlan10", "manual"])[1], [])
 

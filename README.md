@@ -283,9 +283,9 @@ For example: `prod;debian13;docker;ansible;paperless;vlan20;vlan40`.
 
 OS tags use the existing configured OS format; legacy Ubuntu release-number
 tags such as `22.04` are recognized only if Ubuntu is independently detected.
-An existing `docker` tag is preserved if detection is unavailable (VMs) or
+An existing `docker` tag is preserved if detection is unavailable or
 the known executable paths do not confirm Docker; a positive CT detection
-adds it. No arbitrary guest commands are executed to infer runtime.
+adds it. Only the fixed, bounded VM binary-presence probe described below is executed.
 
 VLAN tags derive from explicitly configured NIC access VLANs (`tag=N`).
 Trunks, untagged NICs and invalid VLAN values are not guessed; existing VLAN
@@ -312,7 +312,7 @@ debian* = A80030:FFFFFF
 rhel* = EE0000:000000
 docker = 2496ED:111827
 podman = 892CA0:FFFFFF
-vlan* = 475569:FFFFFF
+vlan* = D1D5DB:1F2937
 ```
 
 Color sync is opt-in. The built-in palette covers the common environment
@@ -320,7 +320,7 @@ names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
 case-insensitive shell-style `*` and `?`; exact names win, then the
 longest literal prefix, then lexical order. RGB pairs contain no leading
 hash. Invalid color rules disable synchronization instead of partially
-applying it. VLANs share a slate-gray default; numeric ordering is unchanged.
+applying it. VLANs share a light-gray default; numeric ordering is unchanged.
 
 A complete, unfiltered qmlint run reads Datacenter options and reports
 only colors of currently used tags covered by a rule. `qmlint --fix` asks
@@ -340,7 +340,16 @@ without executing it, starting a daemon, or querying only root's workloads.
 The runtime display indicates installed engines, not active workloads.
 Docker's keyctl rule is unchanged; Podman installation without nesting
 produces only an advisory to review actual nesting needs.
-VM runtime tags remain manual and are never guessed.
+VM runtime detection runs a fixed read-only QEMU guest-agent command in
+running Linux VMs where the agent is reachable on the local node (including
+SSH collectors on other nodes). It tests executable presence using shell
+built-ins and returns a bit mask, without starting either runtime, accessing
+files beyond binary existence, or reading container workload data. It shares
+the existing parallel VM collection and has a 0.8-second budget per probe.
+Unsupported guest-exec, stopped VMs, disabled agents, API-only remote
+fallback, timeouts and invalid results leave runtime unknown. A manually
+assigned runtime tag is preserved rather than deleted on negative evidence.
+Disable VM probing with `[collect] vm_runtime = no` or `--no-agent`.
 
 ## Updates
 
