@@ -731,8 +731,6 @@ class Cluster(object):
             self._servers.append(fakes.serve_qmp(os.path.join(self.run, "%d.qmp" % vmid), active))
         # pid files: a process looking like QEMU ('-id <vmid>' in its command line);
         # an outdated QEMU is a deleted binary copy. Stopped VMs get a stale pid file.
-        self.outdated_qemu = False          # could a deleted-binary QEMU be simulated here?
-        self.outdated_qemu_pve2 = False
         for vmid, (node, status, _) in self.vms.items():
             if node != "pve1":
                 continue
@@ -741,11 +739,11 @@ class Cluster(object):
                 pid = 999999
             elif vmid in OUTDATED_QEMU_LOCAL and sys.platform.startswith("linux"):
                 pid = fakes.spawn_deleted_binary(self.dir, vmid)
-                self.outdated_qemu = pid is not None
             if pid is None:
                 pid = fakes.spawn_qemu_like(vmid)
             if pid != 999999:
                 self._procs.append(pid)
+                self._proc_exe(node, pid, vmid in OUTDATED_QEMU_LOCAL)
             with open(os.path.join(self.run, "%d.pid" % vmid), "w") as f:
                 f.write(str(pid))
         if self.single:
@@ -761,12 +759,24 @@ class Cluster(object):
             pid = None
             if vmid in OUTDATED_QEMU_PVE2 and sys.platform.startswith("linux"):
                 pid = fakes.spawn_deleted_binary(self.dir, vmid)
-                self.outdated_qemu_pve2 = pid is not None
             if pid is None:
                 pid = fakes.spawn_qemu_like(vmid)
             self._procs.append(pid)
+            self._proc_exe(node, pid, vmid in OUTDATED_QEMU_PVE2)
             with open(os.path.join(self.run2, "%d.pid" % vmid), "w") as f:
                 f.write(str(pid))
+
+    def _proc_exe(self, node, pid, outdated):
+        """<proc>/<pid>/exe as qmlint reads it: the real link target where there is a /proc
+        (Linux: '... (deleted)' for a replaced binary), the same text made up elsewhere."""
+        try:
+            exe = os.readlink("/proc/%d/exe" % pid)
+        except OSError:
+            exe = "/usr/bin/qemu-system-x86_64"
+        if outdated and not exe.endswith(" (deleted)"):
+            exe = "/usr/bin/qemu-system-x86_64 (deleted)"
+        os.makedirs(os.path.join(self.proc(node), str(pid)), exist_ok=True)
+        os.symlink(exe, os.path.join(self.proc(node), str(pid), "exe"))
 
     def env(self, **extra):
         env = dict(os.environ)

@@ -1528,7 +1528,7 @@ def local_qemu_outdated(vmid):
     try:
         with open(os.path.join(RUN_DIR, "%d.pid" % vmid)) as f:
             pid = int(f.read().strip())
-        return os.readlink("/proc/%d/exe" % pid).endswith(" (deleted)")
+        return os.readlink(os.path.join(PROC_DIR, str(pid), "exe")).endswith(" (deleted)")
     except (OSError, ValueError):
         return None
 

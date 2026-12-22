@@ -1,14 +1,11 @@
 """Report tests against the simulated cluster (read-only, one cluster for all tests)."""
 
 import os
-import sys
 import tempfile
 import unittest
 
 from fixture import Cluster
 from helpers import details, row, run
-
-LINUX = sys.platform.startswith("linux")
 
 
 class TestReport(unittest.TestCase):
@@ -71,10 +68,7 @@ class TestReport(unittest.TestCase):
         self.assertNotIn("no connection", d)
         self.assertIn("agent ok, no info", row(self.out, 105))
 
-    @unittest.skipUnless(LINUX, "needs /proc")
     def test_outdated_qemu_local(self):
-        if not self.c.outdated_qemu:
-            self.skipTest("cannot simulate a deleted QEMU binary on this system")
         self.assertIn("Q!", row(self.out, 106))
         self.assertIn("runs an outdated QEMU binary", details(self.out, 106))
 
@@ -98,10 +92,8 @@ class TestReport(unittest.TestCase):
 
     def test_remote_eol_legacy_boot_and_qemu(self):
         r = row(self.out, 201)
-        for s in ("Debian 10 EOL", "legacy:cdn", "virtio0"):
+        for s in ("Debian 10 EOL", "legacy:cdn", "virtio0", "Q!"):
             self.assertIn(s, r)
-        if self.c.outdated_qemu_pve2:           # deleted-binary QEMU possible here (Linux)
-            self.assertIn("Q!", r)
 
     def test_storage_media(self):
         for s in ("local-zfs@pve1       ssd", "hddpool@pve1         hdd",

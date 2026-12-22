@@ -1,14 +1,13 @@
 """Fewer pvesh calls (reading /etc/pve), storage media cache, agent timeout."""
 
 import os
-import sys
 import tempfile
 import unittest
 
 from fixture import Cluster
 from helpers import details, load_qmlint, row, run
 
-LINUX = sys.platform.startswith("linux")
+LINUX = os.path.isdir("/proc/self")        # not on macOS
 
 
 def api_reads(cluster):
