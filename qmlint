@@ -1003,7 +1003,7 @@ def save_color_mode(path, mode):
     return save_tag_policy(path, "tag_colors", "mode", mode)
 
 
-def check_cluster_sorting(guests, interactive, path):
+def check_cluster_sorting(guests, interactive, path, verbose=False):
     """Independent sort policy; never changes Datacenter ordering without confirmation."""
     global TAG_ORDER_SUPPORTED, TAG_SORT_MODE
     if TAG_SORT_MODE == "off":
@@ -1058,7 +1058,10 @@ def check_cluster_sorting(guests, interactive, path):
             params["digest"] = options["digest"]
         else:
             print("No API digest; avoid concurrent Datacenter edits.")
-        print("Previous tag-style: %s" % (style or "(unset)"))
+        previous_order = "alphabetical" if order_fields else "(default: alphabetical)"
+        print("Previous tag style: ordering=%s" % previous_order)
+        if verbose:
+            print("Previous full tag-style (recovery): %s" % (style or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options", timeout=15)
         verify_tag_style_persisted(observed, new_style)
@@ -1071,7 +1074,7 @@ def check_cluster_sorting(guests, interactive, path):
 
 
 def check_cluster_colors(guests, fix=False, confirm=None,
-                         auto=False, config_path=None, mode=None):
+                         auto=False, config_path=None, mode=None, verbose=False):
     """One cluster style finding; no guest changes."""
     global TAG_COLOR_MODE
     if any(g.error or not g.cur or g.source == "offline" for g in guests):
@@ -1117,7 +1120,8 @@ def check_cluster_colors(guests, fix=False, confirm=None,
             params["digest"] = fresh["digest"]
         else:
             print("No API digest; re-read verified, but update is not atomic against other admins.")
-        print("Previous tag-style: %s" % (local_snapshot[1] or "(unset)"))
+        if verbose:
+            print("Previous full tag-style (recovery): %s" % (local_snapshot[1] or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options", timeout=15)
         verify_tag_style_persisted(observed, new_style)
@@ -9272,7 +9276,7 @@ def main():
     # requires interactive input or a slow, verified Datacenter API update.
     sys.stdout.flush()
     if full_tag_scope and not probe.stats.get("errors"):
-        check_cluster_sorting(shown, interactive, args.config)
+        check_cluster_sorting(shown, interactive, args.config, verbose=args.verbose)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
     # One color proposal based on the final guest inventory. In --fix runs,
@@ -9283,7 +9287,7 @@ def main():
         else:
             check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
                                  auto=color_mode == "auto",
-                                 config_path=args.config, mode=color_mode)
+                                 config_path=args.config, mode=color_mode, verbose=args.verbose)
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

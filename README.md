@@ -375,8 +375,9 @@ after confirmation (independent read-only API requests run concurrently),
 re-reads local guest inventory and options, aborts on detected concurrent
 edits, and verifies the result in both the API and pmxcfs. Proxmox versions lacking a digest do not offer compare-and-swap;
 do not run this while another administrator edits Datacenter options.
-The previous tag-style is printed before writing; cluster color changes
-are not in the guest config undo log. Restore manually via Datacenter
+Normal output shows only the changed ordering or colors. Use `qmlint -v`
+before applying changes to capture the previous full tag-style for
+recovery; cluster tag-style changes are not in the guest config undo log. Restore manually via Datacenter
 Options if needed, after checking for concurrent changes. Unknown formats
 are read-only and skipped. For `--fix` runs, color reconciliation happens
 once, after the guest fixes, so the final inventory includes newly added

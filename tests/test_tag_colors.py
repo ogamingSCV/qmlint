@@ -1,5 +1,7 @@
 """Configurable tag ordering and cluster color reconciliation."""
 import tempfile
+import io
+from contextlib import redirect_stdout
 import json
 import re
 import sys
@@ -385,3 +387,42 @@ class TestTagColors(unittest.TestCase):
             self.assertIn("\n\nTag colors:", text)
             self.assertLess(text.index("Containers"), text.index("Apply tag style?"))
             self.assertNotIn("get /cluster/options", c.api_calls())
+
+    def test_sorting_previous_style_only_changed_property(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                fields = {"shape": "full", "case-sensitive": "1"}
+                if explicit:
+                    fields["ordering"] = "alphabetical"
+                before = Q.tag_style_string(fields)
+                after = Q.tag_style_string(dict(fields, ordering="config"))
+                snapshot = ("tag-style: " + before, before)
+                updated = ("tag-style: " + after, after)
+                for verbose in (False, True):
+                    with self.subTest(verbose=verbose), patch.object(Q, "TAG_ORDER_SUPPORTED", False), \
+                         patch.object(Q, "TAG_SORT_MODE", None), patch.object(Q, "read_key", return_value="y"), \
+                         patch.object(Q, "save_tag_policy", return_value=True), \
+                         patch.object(Q, "pvesh", side_effect=[{"tag-style": fields}, None, {"tag-style": dict(fields, ordering="config")}]) as api, \
+                         redirect_stdout(io.StringIO()) as out:
+                        self.style_mock.side_effect = [snapshot, snapshot, snapshot, updated]
+                        Q.check_cluster_sorting([self.guest("prod")], True, "/unused", verbose=verbose)
+                        label = "alphabetical" if explicit else "(default: alphabetical)"
+                        self.assertIn("Previous tag style: ordering=" + label + "\n", out.getvalue())
+                        self.assertEqual("shape=full" in out.getvalue(), verbose)
+                        api.assert_any_call("set", "/cluster/options", {"tag-style": after})
+
+    def test_color_previous_full_style_only_verbose(self):
+        fields = {"shape": "full", "ordering": "config"}
+        style = Q.tag_style_string(fields)
+        new_style = style + ",color-map=prod:1E3A8A:FFFFFF"
+        snapshot = ("tag-style: " + style, style)
+        updated = ("tag-style: " + new_style, new_style)
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose), patch.object(Q, "pvesh", side_effect=[
+                {"tag-style": fields}, None, {"tag-style": dict(fields, **{"color-map": "prod:1E3A8A:FFFFFF"})}
+            ]) as api, redirect_stdout(io.StringIO()) as out:
+                self.style_mock.side_effect = [snapshot, snapshot, updated]
+                self.assertTrue(Q.check_cluster_colors([self.guest("prod")], auto=True, verbose=verbose))
+                self.assertEqual("shape=full" in out.getvalue(), verbose)
+                self.assertIn("Add prod: (default)", out.getvalue())
+                api.assert_any_call("set", "/cluster/options", {"tag-style": new_style})
