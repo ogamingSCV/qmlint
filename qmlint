@@ -137,7 +137,7 @@ SHORT_OS_NAMES = [
 # Which existing tags count as "OS tags" (only these are compared/replaced)
 OS_TAG_RE = re.compile(
     r"^(win(\d{1,2}|2k\d{1,2}(r2)?)|windows[\w.-]*|deb(ian)?\d*|ubuntu[\d.]*|"
-    r"centos\d*|rhel\d*|rocky\d*|alma(linux)?\d*|ol\d+|oracle[\w.-]*|sles\d*|"
+    r"(?:centos|rhel|rocky|alma(?:linux)?)(?:\d+(?:\.\d+)?)?|ol\d+(?:\.\d+)?|oracle[\w.-]*|sles\d*|"
     r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
     r"opnsense[\w.-]*|pfsense[\w.-]*|alpine[\d.]*|arch(linux)?|gentoo|nixos[\d.]*)$")
 
@@ -1086,16 +1086,20 @@ def check_cluster_colors(guests, fix=False, confirm=None,
         local_snapshot = local_tag_style()
         new_style, changes = color_plan({"tag-style": local_snapshot[1]}, tags, prune=TAG_COLORS_PRUNE)
         if not changes:
-            print(paint("Tag colors: compliant", OK))
+            if not auto:
+                print(paint("Tag colors: compliant", OK))
             return True
+        quiet_auto = auto and not verbose
         print()
-        print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
-        for tag, old, new in changes:
-            action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
-            print("  %s %s: %s → %s" % (action, tag, old or "(default)", new or "(default)"))
+        if not quiet_auto:
+            print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
+            for tag, old, new in changes:
+                action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
+                print("  %s %s: %s → %s" % (action, tag, old or "(default)", new or "(default)"))
         if not (fix or auto):
             return False
-        print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
+        if not quiet_auto:
+            print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
         remember_auto = False
         if not auto:
             if config_path and mode == "prompt" and confirm is None:
@@ -1112,22 +1116,30 @@ def check_cluster_colors(guests, fix=False, confirm=None,
                 asker = confirm or ask_key
                 if asker("Apply only these tag colors? [y/N] ") != "y":
                     return False
-        fresh = verify_tag_style_write(inventory, local_snapshot)
-        params = {"tag-style": new_style} if new_style else {"delete": "tag-style"}
-        # Only pass a digest when the API actually returns one. Older APIs expose
-        # no CAS token; the re-read detects observable races but is not atomic.
-        if isinstance(fresh.get("digest"), str) and fresh["digest"]:
-            params["digest"] = fresh["digest"]
+        with ActionSpinner('Applying tag color changes…', enabled=quiet_auto):
+            fresh = verify_tag_style_write(inventory, local_snapshot)
+            params = {"tag-style": new_style} if new_style else {"delete": "tag-style"}
+            # Only pass a digest when the API actually returns one. Older APIs expose
+            # no CAS token; the re-read detects observable races but is not atomic.
+            if isinstance(fresh.get("digest"), str) and fresh["digest"]:
+                params["digest"] = fresh["digest"]
+            elif not quiet_auto:
+                print("No API digest; re-read verified, but update is not atomic against other admins.")
+            if verbose:
+                print("Previous full tag-style (recovery): %s" % (local_snapshot[1] or "(unset)"))
+            pvesh("set", "/cluster/options", params)
+            observed = pvesh("get", "/cluster/options", timeout=15)
+            verify_tag_style_persisted(observed, new_style)
+            if color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1]:
+                raise ValueError("post-write color plan still differs; inspect Datacenter options")
+        if auto:
+            added = sum(old is None for _, old, new in changes)
+            recolored = sum(old is not None and new is not None for _, old, new in changes)
+            removed = sum(new is None for _, old, new in changes)
+            print(paint("✓ Tag colors synchronized (%d added, %d recolored, %d removed)"
+                        % (added, recolored, removed), OK))
         else:
-            print("No API digest; re-read verified, but update is not atomic against other admins.")
-        if verbose:
-            print("Previous full tag-style (recovery): %s" % (local_snapshot[1] or "(unset)"))
-        pvesh("set", "/cluster/options", params)
-        observed = pvesh("get", "/cluster/options", timeout=15)
-        verify_tag_style_persisted(observed, new_style)
-        if color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1]:
-            raise ValueError("post-write color plan still differs; inspect Datacenter options")
-        print(paint("Tag colors: verified", OK))
+            print(paint("Tag colors: verified", OK))
         if remember_auto and save_color_mode(config_path, "auto"):
             TAG_COLOR_MODE = "auto"
         return True
@@ -3036,6 +3048,40 @@ def print_collected(probe):
 # --------------------------------------------------------------------------
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+class ActionSpinner:
+    """One-line terminal spinner using the same frames as collection progress.
+    Only presentation runs in a thread; the actual mutation stays synchronous."""
+    def __init__(self, label, enabled=True):
+        self.label = label
+        self.enabled = enabled and sys.stdout.isatty()
+        self.stop_event = None
+        self.thread = None
+
+    def _draw(self, frame):
+        sys.stdout.write("\r\x1b[2K" + paint(SPIN[frame % len(SPIN)], "hdr") + " " + self.label)
+        sys.stdout.flush()
+
+    def __enter__(self):
+        if self.enabled:
+            self.stop_event = threading.Event()
+            self._draw(0)
+            def spin():
+                frame = 1
+                while not self.stop_event.wait(0.1):
+                    self._draw(frame)
+                    frame += 1
+            self.thread = threading.Thread(target=spin)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.thread is not None:
+            self.stop_event.set()
+            self.thread.join()
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
 
 
 class Progress(object):

@@ -350,7 +350,11 @@ The interactive color prompt appears after the guest table and offers
 `y` apply once, `a` apply and remember auto, `o` disable, or Enter/
 `n` skip. Only explicit permanent choices update qmlint.conf; auto is
 saved after the first successful application. Auto color
-sync never alters Datacenter ordering. The built-in palette covers the common environment
+sync never alters Datacenter ordering. Automatic color mode stays silent
+when already synchronized; actual changes show a terminal spinner and a
+short verified added/recolored/removed summary (no animation in pipes).
+Use `-v` for per-tag details and recovery information; failures remain visible.
+The built-in palette covers the common environment
 names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
 case-insensitive shell-style `*` and `?`; exact names win, then the
 longest literal prefix, then lexical order. RGB pairs contain no leading

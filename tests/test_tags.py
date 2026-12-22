@@ -67,3 +67,20 @@ class TestTagNormalization(unittest.TestCase):
             self.assertIsNone(Q.normalized_tags(g, conf)[1])
         with patch.object(Q, "TAG_ORDER_SUPPORTED", True):
             self.assertIn("Tag order", Q.normalized_tags(g, conf)[1][1])
+
+    def test_named_rhel_family_dotted_stale_tags(self):
+        g = self.guest(os_id="debian", major="13", runtime=None)
+        conf = {"tags": "prod;debian13;vlan99;docker;podman;centos4;rhel3.33;ubuntu54;debian4"}
+        new, finding = Q.normalized_tags(g, conf)
+        self.assertEqual(new, ["prod", "debian13", "docker", "podman", "vlan99"])
+        self.assertIsNotNone(finding)
+        variants = ["rhel9.4", "rocky9.2", "alma8.10", "almalinux9.11", "centos7.123", "ol8.10"]
+        manual = ["rhel-data", "rhel3.33-custom", "rocky9.test", "rhel9.4.1", "3.33"]
+        conf["tags"] = ";".join(["debian13"] + variants + manual)
+        self.assertEqual(Q.normalized_tags(g, conf)[0], ["debian13"] + manual)
+        g.detected = None
+        self.assertTrue(set(variants).issubset(Q.normalized_tags(g, conf)[0]))
+        # Custom configured RHEL major.minor keeps the exact detected canonical tag.
+        with patch.dict(Q.TAG_RULES, {"rhel": "rhel{major}.{minor}"}):
+            g.detected = Q.detect_os({"id": "rhel", "name": "Red Hat Enterprise Linux", "version-id": "9.4"})
+            self.assertEqual(Q.normalized_tags(g, {"tags": "rhel9;rhel9.3"})[0], ["rhel9.4"])

@@ -232,9 +232,10 @@ class TestTagColors(unittest.TestCase):
             c.write("qmlint.conf", "[tag_colors]\nmode=auto\n")
             result = run(c, *args, "--fix", "--only", "tag", input="n\n")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("Tag colors: verified", result.stdout)
-            self.assertEqual(result.stdout.count("optional cluster change(s)"), 1)
-            self.assertLess(result.stdout.index("Containers"), result.stdout.index("Tag colors:"))
+            self.assertIn("Tag colors synchronized", result.stdout)
+            self.assertEqual(result.stdout.count("Tag colors synchronized"), 1)
+            self.assertNotIn("optional cluster change(s)", result.stdout)
+            self.assertLess(result.stdout.index("Containers"), result.stdout.index("Tag colors synchronized"))
             writes = mutations()
             self.assertEqual(len(writes), 1)
             self.assertEqual((writes[0]["method"], writes[0]["path"]), ("set", "/cluster/options"))
@@ -244,7 +245,7 @@ class TestTagColors(unittest.TestCase):
             self.assertIn("shape=full", writes[0]["params"]["tag-style"])
             previous_calls = len(c.api_calls())
             result = run(c, *args)
-            self.assertIn("Tag colors: compliant", result.stdout)
+            self.assertNotIn("Tag colors", result.stdout)
             self.assertNotIn("get /cluster/options", c.api_calls()[previous_calls:])
             self.assertNotIn("get /nodes", c.api_calls()[previous_calls:])
 
@@ -424,5 +425,59 @@ class TestTagColors(unittest.TestCase):
                 self.style_mock.side_effect = [snapshot, snapshot, updated]
                 self.assertTrue(Q.check_cluster_colors([self.guest("prod")], auto=True, verbose=verbose))
                 self.assertEqual("shape=full" in out.getvalue(), verbose)
-                self.assertIn("Add prod: (default)", out.getvalue())
+                self.assertEqual("Add prod: (default)" in out.getvalue(), verbose)
+                self.assertIn("Tag colors synchronized (1 added, 0 recolored, 0 removed)", out.getvalue())
                 api.assert_any_call("set", "/cluster/options", {"tag-style": new_style})
+
+    def test_auto_counts_noop_and_failure(self):
+        before_style = "shape=full,ordering=config,color-map=test:000000:FFFFFF;ubuntu99:000000:FFFFFF"
+        after_style = "shape=full,ordering=config,color-map=test:FACC15:111827;prod:1E3A8A:FFFFFF"
+        snapshot = ("tag-style: " + before_style, before_style)
+        updated = ("tag-style: " + after_style, after_style)
+        self.inventory_mock.return_value = (self.inventory_mock.return_value[0], frozenset({"prod", "test"}))
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose), patch.object(Q, "pvesh", side_effect=[
+                {"tag-style": before_style}, None, {"tag-style": after_style}
+            ]) as api, redirect_stdout(io.StringIO()) as out:
+                self.style_mock.side_effect = [snapshot, snapshot, updated]
+                self.assertTrue(Q.check_cluster_colors([self.guest("prod;test")], auto=True, verbose=verbose))
+                output = out.getvalue()
+                self.assertIn("✓ Tag colors synchronized (1 added, 1 recolored, 1 removed)", output)
+                self.assertEqual("No API digest" in output, verbose)
+                self.assertEqual("Remove unused ubuntu99" in output, verbose)
+                self.assertEqual("Previous full tag-style" in output, verbose)
+                self.assertNotIn("Applying tag color changes", output)  # non-TTY
+                self.assertNotIn("\x1b[2K", output)
+                api.assert_any_call("set", "/cluster/options", {"tag-style": after_style})
+        self.style_mock.side_effect = None
+        self.style_mock.return_value = updated
+        with patch.object(Q, "pvesh") as api, redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(Q.check_cluster_colors([self.guest("prod;test")], auto=True))
+            self.assertEqual(out.getvalue(), "")
+            api.assert_not_called()
+        self.style_mock.return_value = snapshot
+        with patch.object(Q, "pvesh", side_effect=Q.PveshError("permission denied")), redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(Q.check_cluster_colors([self.guest("prod;test")], auto=True))
+            self.assertIn("permission denied", out.getvalue())
+            self.assertNotIn("synchronized", out.getvalue())
+
+    def test_auto_interactive_spinner_only_on_actual_change(self):
+        with patch.object(Cluster, "_start_fakes"), Cluster(single=True) as c:
+            c.write(".members", json.dumps({"nodename": "pve1", "version": 1}))
+            c.write("datacenter.cfg", "tag-style: shape=full,ordering=config\n")
+            c.patch_state(lambda state: state["api"].update({
+                "/nodes": [{"node": "pve1", "status": "online"}],
+                "/cluster/options": {"tag-style": {"shape": "full", "ordering": "config"}}
+            }))
+            c.write("qmlint.conf", "[tags]\nsorting=off\n[tag_colors]\nmode=auto\n")
+            cmd = [sys.executable, QMLINT, "--no-update-check", "--color", "never", "--config", c.pve + "/qmlint.conf"]
+            text = run_pty(cmd, c.env(), [], timeout=15)
+            self.assertIn("Applying tag color changes…", text)
+            self.assertIn("✓ Tag colors synchronized", text)
+            self.assertLess(text.index("Containers"), text.index("Applying tag color changes…"))
+            self.assertNotIn("Add prod:", text)
+            previous_calls = len(c.api_calls())
+            text = run_pty(cmd, c.env(), [], timeout=15)
+            self.assertNotIn("Applying tag color changes", text)
+            self.assertNotIn("Tag colors", text)
+            self.assertNotIn("get /cluster/options", c.api_calls()[previous_calls:])
