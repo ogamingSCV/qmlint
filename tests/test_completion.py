@@ -42,7 +42,7 @@ class TestCompletion(unittest.TestCase):
     def test_first_word_lists_commands(self):
         self.assertEqual(self.complete("qmlint "),
                          ["show", "explain", "accept", "unaccept", "accepted", "log", "undo",
-                          "redo"])
+                          "redo", "housekeeping"])
         self.assertEqual(self.complete("qmlint un"), ["unaccept", "undo"])
 
     def test_after_fix_no_commands(self):

@@ -60,9 +60,7 @@ class TestSetup(unittest.TestCase):
             self.assertIn("[storage]", f.read())
         with open(self.compl) as f:
             self.assertIn("complete -F _qmlint qmlint", f.read())
-        if shutil.which("systemctl"):
-            with open(os.path.join(self.units, "qmlint-housekeeping.service")) as f:
-                self.assertIn("%s --housekeeping" % self.dest, f.read())
+        self.assertEqual(os.listdir(self.units), [])        # the timer is never installed here
 
     def test_rerun_keeps_config(self):
         self.setup_sh()

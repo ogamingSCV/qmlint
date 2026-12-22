@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fake systemctl for the qmlint tests: logs unit changes, remembers 'enable'.
+[ "$1" = is-active ] && { echo inactive; exit 3; }     # KSM check
+dir="${QMLINT_SYSTEMD_DIR:?}"
+[ -n "$QMLINT_TEST_SYSTEMCTL_FAIL" ] && exit 1
+case "$1" in
+  is-enabled) [ -e "$dir/../.timer-enabled" ]; exit ;;
+  enable) : > "$dir/../.timer-enabled" ;;
+esac
+echo "$*" >> "$dir/../systemctl.log"

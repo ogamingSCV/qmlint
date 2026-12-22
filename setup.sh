@@ -123,11 +123,6 @@ else
   ok "Created config template $CONF - run 'qmlint --init' to declare SSD/HDD storages"
 fi
 
-if command -v systemctl >/dev/null 2>&1 && [[ -d "${QMLINT_SYSTEMD_DIR:-/etc/systemd/system}" ]]; then
-  # daily housekeeping: only runs deletions of conversion backups you scheduled yourself
-  "$DEST" --_install-units && ok "qmlint-housekeeping.timer installed (daily, journalctl -t qmlint)"
-fi
-
 if [[ -d "$(dirname "$COMPLETION")" && -w "$(dirname "$COMPLETION")" ]]; then
   "$DEST" --print-completion > "$COMPLETION"
   ok "Bash completion installed (new shells: 'qmlint dc<TAB>')"

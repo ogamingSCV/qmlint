@@ -51,6 +51,7 @@ qmlint accept web01 raw         # accept findings on purpose (exception, shown a
 qmlint accepted                 # list exceptions: active, expired, no longer needed
 qmlint log [dc1]                # every change qmlint made (who, when, old → new)
 qmlint undo last                # revert the newest qmlint run (again: one step further back)
+qmlint housekeeping             # planned / due deletions of conversion backups
 qmlint redo last                # re-apply what the last undo reverted
 qmlint <command> --help         # help for one command (show, accept, undo, ...)
 qmlint explain                  # list of all checks
@@ -114,14 +115,17 @@ qmlint accept web01 snap before-upgrade # keep one snapshot on purpose
 **Conversion backups.** After `--only unpriv` qmlint asks once for all converted CTs - the
 prompt can stay open while you check them: `[d]` delete the backups now, `[s]` delete them in
 `keep_days` (14, Enter) or `[k]` keep them. Scheduled deletions are run by
-`qmlint-housekeeping.timer` (daily, installed by `setup.sh` or when you first schedule one) or by
-`qmlint --housekeeping` yourself (lists what is due and asks). Every step is logged to the
+`qmlint-housekeeping.timer` (daily). **It is not part of the installation**: qmlint installs it,
+with a one-line notice, on the node where you schedule the first deletion - never before, and
+not for `[d]` or `[k]`. `qmlint housekeeping` shows what is planned and runs what is due by hand
+(asks for `yes`). Every step is logged to the
 journal (`journalctl -t qmlint`) and the change log. Before a deletion qmlint checks that the
 backup is exactly the recorded one - same volume ID, creation time, size, qmlint note, still
 protected, the storage ID still points to the same server/datastore/namespace or path, the
 conversion is in the change log and the CT is still in the state the conversion left it -
-otherwise it skips it and shows `~` in `-v`. In a cluster the CT's node does the deletion (other
-nodes take over 2 days after the due date), guarded by a pmxcfs lock; qmlint uses the local
+otherwise it skips it and shows `~` in `-v`. In a cluster the node where
+it was scheduled does the deletion (another node that has the timer takes over 2 days after the due
+date; overdue ones show `~`), guarded by a pmxcfs lock; qmlint uses the local
 API as root (`pvesh`), no extra credentials. Kept backups are flagged after `keep_days`; `undo`
 of a conversion cancels its scheduled deletion.
 

@@ -633,6 +633,7 @@ class Cluster(object):
         self._build_cts()
         self.sshcfg = os.path.join(self.dir, "ssh.json")
         self.sshlog = os.path.join(self.dir, "ssh.log")
+        os.makedirs(os.path.join(self.dir, "systemd"))
         with open(self.sshcfg, "w") as f:
             json.dump({n: {"QMLINT_RUN_DIR": self.run if n == "pve1" else self.run2,
                            "QMLINT_CPUINFO": self.cpuinfo + ("" if n == "pve1" else "-pve2"),

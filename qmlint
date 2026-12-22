@@ -356,7 +356,7 @@ CHECK_INFO = {
                    "fill the backup storage.",
                    "'qmlint --fix --only convbackup' deletes them (each one checked first); "
                    "scheduled deletions run daily via qmlint-housekeeping.timer or 'qmlint "
-                   "--housekeeping'.", "convbackup"),
+                   "housekeeping'.", "convbackup"),
     "priv": ("Unprivileged CT", "Priv",
              "Containers run unprivileged (root in the CT is mapped to an unprivileged host UID).",
              "In a privileged CT, root is real root on the host: a kernel bug, a writable "
@@ -5336,7 +5336,7 @@ def _unpriv_action(ct, timeout):
 
 
 # --------------------------------------------------------------------------
-# Conversion backups: registry, scheduled deletion (qmlint --housekeeping + daily timer)
+# Conversion backups: registry, scheduled deletion (qmlint housekeeping + daily timer)
 #
 # /etc/pve/qmlint/cleanup holds every backup an unpriv conversion made, with the decision
 # taken after the conversion (delete now / in N days / keep). A deletion only happens if the
@@ -5561,14 +5561,19 @@ def delete_conv_backup(e, rec, how):
     return True
 
 
+def runner(e):
+    """Node whose timer runs the deletion: where it was scheduled (it has the timer)."""
+    return e.get("runner") or e.get("node")
+
+
 def due_entries(entries, timer):
-    """Scheduled entries this node should run now. The timer respects the node; overdue
+    """Scheduled entries this node should run now. The timer respects the runner; overdue
     entries of other nodes are taken over after TAKEOVER_DAYS."""
     now, me, out = time.time(), local_node(), []
     for e in entries:
         if e.get("state") != "scheduled" or now < e.get("due", 0):
             continue
-        mine = e.get("node") == me
+        mine = runner(e) == me
         if timer and not mine and now < e["due"] + TAKEOVER_DAYS * 86400:
             continue
         out.append(e)
@@ -5576,30 +5581,37 @@ def due_entries(entries, timer):
 
 
 def run_housekeeping():
-    """qmlint --housekeeping: due scheduled deletions. In a terminal: list + 'yes'."""
+    """qmlint housekeeping: due scheduled deletions. In a terminal: overview, list, 'yes'."""
     entries = read_cleanup()
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     due = due_entries(entries, timer=not tty)
+    later = [e for e in entries if e.get("state") == "scheduled" and e not in due]
     if due and not shutil.which("pvesh"):
         jlog("qmlint housekeeping: pvesh not found - nothing done", "err")
         return 1
+    if tty and later:
+        print(paint("═══ Scheduled deletions, not due yet (%d) ═══" % len(later), "hdr"))
+        for e in sorted(later, key=lambda e: e.get("due", 0)):
+            print("   %d %-16s %s  (%s, by %s)" % (
+                e["vmid"], trunc(e["name"], 16), e["volid"], _day(e.get("due")), runner(e)))
+        if any(runner(e) == local_node() for e in later):
+            ensure_timer()
     if not due:
         if tty:
-            print("Nothing due.  (%d conversion backup(s) registered - 'qmlint --fix --only "
-                  "convbackup' lists them)" % len(entries))
+            print("Nothing due.")
         return 0
     if tty:
         print(paint("═══ Scheduled deletions due (%d) ═══" % len(due), "hdr"))
         for e in due:
-            print("   %d %-16s %s  (scheduled for %s on %s)" % (
-                e["vmid"], trunc(e["name"], 16), e["volid"], _day(e.get("due")), e["node"]))
+            print("   %d %-16s %s  (scheduled for %s, by %s)" % (
+                e["vmid"], trunc(e["name"], 16), e["volid"], _day(e.get("due")), runner(e)))
         if not confirm("Type 'yes' to delete these backups: "):
             print("Aborted, nothing deleted.")
             return 1
     rec = ChangeLog("cleanup")
     for e in due:
-        if e.get("node") != local_node():
-            jlog("qmlint housekeeping: taking over %s from node %s" % (e["volid"], e["node"]))
+        if runner(e) != local_node():
+            jlog("qmlint housekeeping: taking over %s from node %s" % (e["volid"], runner(e)))
         delete_conv_backup(e, rec, "scheduled %s" % _day(e.get("decided")))
     rec.save()
     return 0
@@ -5612,7 +5624,7 @@ ConditionPathExists=%(cleanup)s
 
 [Service]
 Type=oneshot
-ExecStart=%(exe)s --housekeeping --no-update-check --color never
+ExecStart=%(exe)s housekeeping --no-update-check --color never
 SyslogIdentifier=qmlint
 Nice=10
 """
@@ -5629,35 +5641,64 @@ WantedBy=timers.target
 """
 
 
-def install_units(create):
-    """qmlint-housekeeping.service/.timer: refresh installed ones; create=True installs."""
-    files = {"qmlint-housekeeping.service": UNIT_SERVICE % {
-        "cleanup": cleanup_path(), "exe": self_path()},
-        "qmlint-housekeeping.timer": UNIT_TIMER}
-    paths = dict((n, os.path.join(SYSTEMD_DIR, n)) for n in files)
-    present = os.path.exists(paths["qmlint-housekeeping.timer"])
-    if not present and not create:
+TIMER = "qmlint-housekeeping.timer"
+
+
+def _systemctl(*args):
+    try:
+        return subprocess.run(["systemctl"] + list(args), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _write_units():
+    """Write the unit files where they differ and reload systemd. OSError if not possible."""
     changed = False
-    for n, text in files.items():
+    for n, body in (("qmlint-housekeeping.service", UNIT_SERVICE % {
+            "cleanup": cleanup_path(), "exe": self_path()}), (TIMER, UNIT_TIMER)):
+        path = os.path.join(SYSTEMD_DIR, n)
         try:
-            with open(paths[n], encoding="utf-8") as f:
-                if f.read() == text:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == body:
                     continue
         except OSError:
             pass
+        write_config(path, body)
+        changed = True
+    if changed:
+        _systemctl("daemon-reload")
+
+
+def refresh_units():
+    """Every run: keep an installed timer in line with this version. Never installs one."""
+    if os.path.exists(os.path.join(SYSTEMD_DIR, TIMER)):
         try:
-            write_config(paths[n], text)
-            changed = True
+            _write_units()
         except OSError:
-            return False
-    if changed and shutil.which("systemctl") and not os.environ.get("QMLINT_SYSTEMD_DIR"):
-        subprocess.run(["systemctl", "daemon-reload"], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-        if not present:
-            subprocess.run(["systemctl", "enable", "--now", "qmlint-housekeeping.timer"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return True
+            pass
+
+
+def ensure_timer():
+    """Install and enable the daily timer on this node. Only called when a deletion is
+    scheduled here - a host that never schedules one never gets the timer. -> bool"""
+    ok = False
+    if shutil.which("systemctl") and os.path.isdir(SYSTEMD_DIR):
+        if os.path.exists(os.path.join(SYSTEMD_DIR, TIMER)) and _systemctl("is-enabled", TIMER):
+            return True
+        try:
+            _write_units()
+            ok = _systemctl("enable", "--now", TIMER)
+        except OSError:
+            pass
+    if ok:
+        print("  Installed systemd timer %s on %s (daily; only runs deletions you scheduled)" % (
+            TIMER, local_node()))
+        jlog("qmlint: %s installed (first scheduled deletion on this node)" % TIMER)
+    else:
+        print(paint("  ! systemd timer %s could not be installed - run 'qmlint housekeeping' "
+                    "yourself when it is due" % TIMER, OPT))
+    return ok
 
 
 def decide_conversions(rec):
@@ -5680,6 +5721,7 @@ def decide_conversions(rec):
         e["decided"] = now
         e["state"] = {"d": "scheduled", "s": "scheduled", "k": "keep"}[k]
         e["due"] = now if k == "d" else now + days * 86400
+        e["runner"] = local_node()
     try:
         with ClusterLock("qmlint-cleanup"):
             entries = read_cleanup() + CONV_NEW
@@ -5696,12 +5738,9 @@ def decide_conversions(rec):
         for e in CONV_NEW:
             delete_conv_backup(e, rec, "now, right after the conversion")
     elif k == "s":
-        ok = install_units(create=True)
-        print(paint("  Scheduled for %s: qmlint-housekeeping.timer on %s deletes %s (or run "
-                    "'qmlint --housekeeping' yourself)%s" % (
-                        _day(CONV_NEW[0]["due"]), local_node(),
-                        "it" if len(CONV_NEW) == 1 else "them",
-                        "" if ok else " - timer NOT installed, run it yourself"), NA))
+        timer = ensure_timer()
+        print(paint("  Scheduled for %s%s ('qmlint housekeeping' shows it)" % (
+            _day(CONV_NEW[0]["due"]), " on %s" % local_node() if timer else ""), NA))
     else:
         print(paint("  Kept (protected). 'qmlint --fix --only convbackup' deletes it later.",
                     NA))
@@ -5731,6 +5770,9 @@ def conv_check(ct, add):
         if st == "keep" and age >= days:
             add(OPT, "conversion backup %s kept (protected, %d days) -> delete it once the CT "
                      "runs fine (--only convbackup)" % (e["volid"], age))
+        elif st == "scheduled" and time.time() > e.get("due", 0) + (TAKEOVER_DAYS + 1) * 86400:
+            add(OPT, "conversion backup %s: deletion overdue since %s (timer on %s not running?) "
+                     "-> qmlint housekeeping" % (e["volid"], _day(e.get("due")), runner(e)))
         elif st in ("skipped", "failed"):
             add(OPT, "conversion backup %s not deleted: %s -> --only convbackup, or delete "
                      "it by hand" % (e["volid"], e.get("reason", "?")))
@@ -7033,7 +7075,8 @@ CONFIG_TEMPLATE = """\
 # and saved here on first use.
 #storage = nas
 # After a conversion qmlint asks: delete the backup now, in keep_days (default), or keep it.
-# Scheduled deletions run via qmlint-housekeeping.timer (or 'qmlint --housekeeping').
+# Scheduled deletions run via qmlint-housekeeping.timer (installed
+# when you schedule the first one, not before) or 'qmlint housekeeping'.
 #keep_days = 14
 
 [snapshots]
@@ -7730,7 +7773,7 @@ _qmlint() {
       --fix) fix=1 ;;
       --only) [[ "${COMP_WORDS[i+1]}" != -* ]] && ((i++)) ;;
       -*) [[ "$vopts" == *" $w "* ]] && ((i++)) ;;
-      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo " == *" $w "* ]]; then
+      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo housekeeping " == *" $w "* ]]; then
            cmd="$w"
          else
            ((npos++))
@@ -7767,7 +7810,7 @@ _qmlint() {
         return
       fi
       [[ $npos -gt 1 ]] && return ;;
-    accepted) return ;;
+    accepted|housekeeping) return ;;
     undo|redo) [[ $npos -eq 0 ]] && words="last $(qmlint --_complete runs 2>/dev/null)" ;;
     "")
       # first word: Tab alone lists the commands; with a prefix, commands and guests
@@ -7903,7 +7946,9 @@ COMMANDS = [
     ("log", "every change qmlint made (who, when, old → new)"),
     ("undo", "revert qmlint changes: the last run, a run, a guest, one key"),
     ("redo", "re-apply what undo reverted"),
+    ("housekeeping", "scheduled deletions of conversion backups: what is planned, run what is due"),
 ]
+COMMAND_NAMES = [c for c, _ in COMMANDS]
 GUESTS_HELP = ("VMID, name, short hostname (dc1 -> dc1.example.com) or unique name prefix; "
                "VMs and containers")
 ARG_DEFAULTS = {
@@ -7913,7 +7958,7 @@ ARG_DEFAULTS = {
     "reason": None, "until": None, "no_ssh": False, "fqdn": False, "wide": False,
     "color": "auto", "name_width": 24, "workers": 8, "config": None, "missing": False,
     "print_config": False, "init": False, "update": False, "yes": False,
-    "no_update_check": False, "os": None, "housekeeping": False,
+    "no_update_check": False, "os": None,
 }
 
 
@@ -7998,9 +8043,6 @@ def _grp_common(ap, setup=False):
         g.add_argument("--update", action="store_true",
                        help="check for a new signed release and offer to install it")
         g.add_argument("--yes", action="store_true", help="with --update: install without asking")
-        g.add_argument("--housekeeping", action="store_true",
-                       help="run due scheduled deletions of conversion backups (the daily "
-                            "qmlint-housekeeping.timer does the same)")
     g.add_argument("--config", default=None, metavar="FILE",
                    help="config file (default: /etc/pve/qmlint/qmlint.conf, cluster-wide; "
                         "/etc/qmlint.conf on hosts without /etc/pve)")
@@ -8031,7 +8073,7 @@ def build_parser(command):
                       "(qmlint <command> --help)",
                 description="Lint and fix Proxmox VE guests (VMs and containers) against "
                             "best practices.\n\nCommands:\n" + "\n".join(
-                                "  %-9s %s" % c for c in COMMANDS),
+                                "  %-12s %s" % c for c in COMMANDS),
                 epilog="Examples:\n"
                        "  qmlint                     report for all guests\n"
                        "  qmlint dc1 105 -v          two guests with details\n"
@@ -8106,6 +8148,16 @@ def build_parser(command):
                 epilog="Example:\n  qmlint log snlas910")
         ap.add_argument_group("Guests").add_argument("targets", nargs="*", metavar="guest",
                                                      help=GUESTS_HELP)
+    elif command == "housekeeping":
+        ap = mk(prog="qmlint housekeeping", usage="qmlint housekeeping [options]",
+                description="Deletions of conversion backups you scheduled after 'qmlint --fix "
+                            "--only unpriv': shows what is planned, lists what is due and "
+                            "deletes it after 'yes'. Every backup is checked first."
+                            "\nWithout a terminal (systemd timer) it runs what is due on this "
+                            "node. The daily qmlint-housekeeping.timer is only installed once "
+                            "a deletion has been scheduled, never before.",
+                epilog="Examples:\n  qmlint housekeeping\n"
+                       "  journalctl -t qmlint                 what the timer did")
     else:                                                       # undo / redo
         undo = command == "undo"
         ap = mk(prog="qmlint " + command,
@@ -8153,8 +8205,6 @@ def main():
     if sys.argv[1:] == ["--print-completion"]:
         sys.stdout.write(COMPLETION_SCRIPT)
         return
-    if sys.argv[1:] == ["--_install-units"]:                 # setup.sh
-        sys.exit(0 if install_units(create=True) else 1)
     command, i = None, 1
     value_opts = {"--color", "--config", "--skip", "--shutdown-timeout", "--ssd-storage",
                   "--hdd-storage", "--name-width", "--workers", "--reason", "--until", "--os"}
@@ -8163,7 +8213,7 @@ def main():
         if a.startswith("-"):
             i += 2 if a in value_opts else 1
             continue
-        if a in ("show", "explain", "accept", "unaccept", "accepted", "log", "undo", "redo"):
+        if a in COMMAND_NAMES:
             command = sys.argv.pop(i)
         break
     ap, args = parse_args(command)
@@ -8182,7 +8232,7 @@ def main():
     load_config(args.config)
     CONFIG_IN_USE[0] = args.config
     refresh_completion()
-    install_units(create=False)
+    refresh_units()
     write_names_cache()
     if "name_width" in UPDATE_CFG and args.name_width == 24:
         args.name_width = UPDATE_CFG["name_width"]
@@ -8205,7 +8255,7 @@ def main():
         USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
         offer_update(Updater(UPDATE_CFG["proxy"]).start(), args, explicit=True)
         return
-    if args.housekeeping:
+    if command == "housekeeping":
         sys.exit(run_housekeeping())
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
