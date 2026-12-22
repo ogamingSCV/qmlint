@@ -307,6 +307,7 @@ order = environment, os, runtime, manual, vlan
 
 [tag_colors]
 enabled = yes
+prune_unused = yes
 prod = 1E3A8A:FFFFFF
 test = FACC15:111827
 dev = 64748B:FFFFFF
@@ -337,10 +338,16 @@ hash. Invalid color rules disable synchronization instead of partially
 applying it. VLANs share a light-gray default; numeric ordering is unchanged.
 
 A complete, unfiltered qmlint run reads Datacenter options and reports
-only colors of currently used tags covered by a rule. `qmlint --fix` asks
+additions and recolors for used managed tags, and removals of unused
+managed color overrides (disable removals with `prune_unused = no`).
+It validates the API node/guest inventory against pmxcfs and reads every
+guest config, including stopped guests, templates and pending tag changes.
+It skips reconciliation on incomplete, offline or ambiguous inventory.
+No guest tags or registered tag definitions are removed, and unmatched
+custom color entries remain untouched. `qmlint --fix` asks
 separately before changing the cluster-wide tag-style. It preserves
 unmanaged entries and other tag-style properties. It reads options again
-after confirmation, aborts on detected concurrent edits, and verifies the
+after confirmation, re-reads the guest inventory and tags, aborts on detected concurrent edits, and verifies the
 result. Proxmox versions lacking a digest do not offer compare-and-swap;
 do not run this while another administrator edits Datacenter options.
 The previous tag-style is printed before writing; cluster color changes

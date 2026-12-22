@@ -158,6 +158,15 @@ def main():
         fail("no such path: %s" % path, 404)
 
     log(method, path, params)
+    if method == "set" and path == "/cluster/options":
+        opts = api[path]
+        if params.get("delete") == "tag-style":
+            opts.pop("tag-style", None)
+        elif "tag-style" in params:
+            opts["tag-style"] = params["tag-style"]
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        out(None)
 
     if method == "create" and path.endswith("/agent/ping"):
         osinfo = path.replace("/ping", "/get-osinfo")

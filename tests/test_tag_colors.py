@@ -1,13 +1,22 @@
 """Configurable tag ordering and cluster color reconciliation."""
 import tempfile
+import json
 import unittest
 from unittest.mock import patch
-from helpers import load_qmlint
+from helpers import load_qmlint, run
+from fixture import Cluster
 
 Q = load_qmlint()
 
 
 class TestTagColors(unittest.TestCase):
+    def setUp(self):
+        # Existing reconciliation tests isolate API options from full inventory.
+        self.inventory = patch.object(Q, "live_color_inventory",
+                                      return_value=(frozenset({("pve1", "lxc", 100)}), frozenset({"prod"})))
+        self.inventory_mock = self.inventory.start()
+        self.addCleanup(self.inventory.stop)
+
     def guest(self, tags):
         g = Q.CT({"vmid": 100, "name": "guest"})
         g.cur = {"tags": tags}
@@ -99,3 +108,89 @@ class TestTagColors(unittest.TestCase):
             Q.TAG_COLOR_RULES.update(original)
             Q.TAG_COLORS_ENABLED = enabled
             Q.TAG_ORDER[:] = order
+
+    def test_prune_managed_only_and_idempotent(self):
+        style = "shape=circle,color-map=ubuntu22:000000:FFFFFF;ubuntu24:000000:FFFFFF;manual:ABCDEF:123456;vlan20:D1D5DB:1F2937"
+        result, changes = Q.color_plan({"tag-style": style}, ["ubuntu24", "vlan20"], prune=True)
+        self.assertIn("ubuntu24:E95420:111827", result)
+        self.assertIn("manual:ABCDEF:123456", result)
+        self.assertIn("vlan20:D1D5DB:1F2937", result)
+        self.assertNotIn("ubuntu22:", result)
+        self.assertIn(("ubuntu22", "000000:FFFFFF", None), changes)
+        self.assertEqual(Q.color_plan({"tag-style": result}, ["ubuntu24", "vlan20"], prune=True)[1], [])
+        self.assertIn("ubuntu22:", Q.color_plan({"tag-style": style}, ["ubuntu24"], prune=False)[0])
+
+    def test_last_override_removed_and_registered_preserved(self):
+        opts = {"tag-style": "color-map=prod:000000:FFFFFF", "registered-tags": "prod"}
+        self.assertEqual(Q.color_plan(opts, [], prune=True)[0], "")
+        self.inventory_mock.return_value = (frozenset(), frozenset())
+        with patch.object(Q, "pvesh", side_effect=[opts, opts, None, {"registered-tags": "prod"}]) as api:
+            self.assertTrue(Q.check_cluster_colors([], fix=True, confirm=lambda _: "y"))
+            api.assert_any_call("set", "/cluster/options", {"delete": "tag-style"})
+
+    def test_inventory_race_and_failure(self):
+        g = self.guest("prod")
+        before = {"tag-style": "color-map=ubuntu22:000000:FFFFFF"}
+        current = self.inventory_mock.return_value
+        self.inventory_mock.side_effect = [current, (current[0], current[1] | {"ubuntu22"})]
+        with patch.object(Q, "pvesh", return_value=before) as api:
+            self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
+            api.assert_called_once_with("get", "/cluster/options")
+        self.inventory_mock.side_effect = ValueError("unreachable node")
+        with patch.object(Q, "pvesh") as api:
+            self.assertFalse(Q.check_cluster_colors([g], fix=True))
+            api.assert_not_called()
+
+    def test_full_inventory_templates_stopped_pending_and_offline(self):
+        self.inventory.stop()
+        # Avoid double-stop issues: patch.stop is idempotent.
+        resources = [{"node": "pve1", "type": "qemu", "vmid": 100, "template": 1},
+                     {"node": "pve2", "type": "lxc", "vmid": 101, "status": "stopped"}]
+        nodes = [{"node": n, "status": "online"} for n in ("pve1", "pve2")]
+        snap = json.dumps({"ids": {str(r["vmid"]): r for r in resources}})
+        with patch.object(Q, "cluster_nodes", return_value=["pve1", "pve2"]), \
+             patch.object(Q, "_pve_text", return_value=snap), \
+             patch.object(Q, "read_conf_file", side_effect=[
+                 ({"template": "1", "tags": "debian12"}, {"tags": "debian13"}, set()),
+                 ({"tags": "ubuntu22"}, {}, set())]), \
+             patch.object(Q, "pvesh", side_effect=[nodes, resources]):
+            self.assertEqual(Q.live_color_inventory()[1], {"debian12", "debian13", "ubuntu22"})
+        nodes[1]["status"] = "offline"
+        with patch.object(Q, "pvesh", return_value=nodes):
+            with self.assertRaises(ValueError):
+                Q.live_color_inventory()
+        nodes[1]["status"] = "online"
+        with patch.object(Q, "cluster_nodes", return_value=["pve1", "pve2"]), \
+             patch.object(Q, "_pve_text", return_value=snap), \
+             patch.object(Q, "pvesh", side_effect=[nodes, resources[:1]]):
+            with self.assertRaises(ValueError):
+                Q.live_color_inventory()
+
+    def test_cli_color_prune_and_filter_guard(self):
+        # No fake agent/QMP sockets: this test is deliberately config-only.
+        with patch.object(Cluster, "_start_fakes"), Cluster(single=True) as c:
+            c.patch_state(lambda state: state["api"].update({
+                "/nodes": [{"node": "pve1", "status": "online"}],
+                "/cluster/options": {"tag-style": "shape=circle,color-map=ubuntu99:000000:FFFFFF;custom:000000:FFFFFF",
+                                     "registered-tags": "ubuntu99"}
+            }))
+            c.write("qmlint.conf", "[tag_colors]\nenabled=yes\n")
+            args = ["--config", c.pve + "/qmlint.conf"]
+            result = run(c, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Remove unused ubuntu99", result.stdout)
+            self.assertNotIn("Remove unused custom", result.stdout)
+            self.assertFalse(c.calls())
+            result = run(c, *args, "--vm")
+            self.assertNotIn("Tag colors:", result.stdout)
+            result = run(c, *args, "--fix", "--only", "tag", input="n\nn\n")
+            self.assertFalse(any(x["path"] == "/cluster/options" for x in c.calls()))
+            result = run(c, *args, "--fix", "--only", "tag", input="y\nn\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Tag colors: verified", result.stdout)
+            writes = [x for x in c.calls() if x["path"] == "/cluster/options"]
+            self.assertEqual(len(writes), 1)
+            self.assertNotIn("ubuntu99:", writes[0]["params"]["tag-style"])
+            self.assertIn("custom:000000:FFFFFF", writes[0]["params"]["tag-style"])
+            result = run(c, *args)
+            self.assertIn("Tag colors: compliant", result.stdout)

@@ -628,6 +628,7 @@ TAG_CATEGORIES = ["environment", "os", "runtime", "manual", "vlan"]
 TAG_ORDER = TAG_CATEGORIES[:]
 RUNTIME_TAGS = {"docker", "podman"}
 TAG_COLORS_ENABLED = False
+TAG_COLORS_PRUNE = True
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
     "prod": "1E3A8A:FFFFFF", "production": "1E3A8A:FFFFFF",
@@ -726,7 +727,7 @@ def color_rule(tag):
     return None
 
 
-def color_plan(options, tags):
+def color_plan(options, tags, prune=False):
     """Preserve unrelated tag-style properties and all unmanaged color entries.
     Unknown or malformed formats fail closed."""
     if not isinstance(options, dict):
@@ -759,14 +760,75 @@ def color_plan(options, tags):
         if target and colors.get(tag, "").upper() != target:
             changes.append((tag, colors.get(tag), target))
             colors[tag] = target
+    if prune:
+        # Case-insensitive retention is conservative: never remove an override
+        # while any equivalent tag exists, even if an old spelling survives.
+        used = {tag.lower() for tag in tags}
+        for tag in sorted(colors):
+            if tag.lower() not in used and color_rule(tag):
+                changes.append((tag, colors.pop(tag), None))
     if not changes:
         return style, changes
     field = "color-map=" + ";".join("%s:%s" % pair for pair in colors.items())
-    if index is None:
+    if not colors and index is not None:
+        del fields[index]
+    elif index is None:
         fields.append(field)
     else:
         fields[index] = field
     return ",".join(fields), changes
+
+
+def live_color_inventory():
+    """Full cluster inventory, including stopped guests, templates and pending tags.
+    Cross-check API identities against pmxcfs; fail closed for inaccessible nodes,
+    unidentified resources/configs, or an inventory change during the read."""
+    nodes = pvesh("get", "/nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("unavailable node inventory")
+    names = set()
+    for node in nodes:
+        if (not isinstance(node, dict) or node.get("status") != "online" or
+                not isinstance(node.get("node"), str) or node["node"] in names):
+            raise ValueError("offline or ambiguous cluster node")
+        names.add(node["node"])
+    if names != set(cluster_nodes()):
+        raise ValueError("API and local node inventories differ")
+    resources = pvesh("get", "/cluster/resources", {"type": "vm"})
+    if not isinstance(resources, list):
+        raise ValueError("unavailable guest inventory")
+    identities = set()
+    for r in resources:
+        if (not isinstance(r, dict) or r.get("type") not in CONF_DIRS or
+                r.get("node") not in names or type(r.get("vmid")) is not int):
+            raise ValueError("unknown guest identity")
+        identity = (r["node"], r["type"], r["vmid"])
+        if identity in identities:
+            raise ValueError("duplicate guest identity")
+        identities.add(identity)
+    if len({i[2] for i in identities}) != len(identities):
+        raise ValueError("ambiguous guest identity")
+    snapshot = _pve_text(".vmlist")
+    ids = json.loads(snapshot)["ids"]
+    if not isinstance(ids, dict):
+        raise ValueError("invalid local guest inventory")
+    local_ids = {(v["node"], v["type"], int(k)) for k, v in ids.items()}
+    if local_ids != identities or len(ids) != len(identities):
+        raise ValueError("API and local guest inventories differ")
+    tags = set()
+    for node, kind, vmid in sorted(identities):
+        cur, pending, _ = read_conf_file(node, vmid, kind)
+        if not cur:
+            raise ValueError("empty guest config")
+        for conf in (cur, pending):
+            for tag in parse_tags(conf.get("tags")):
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", tag):
+                    raise ValueError("unknown guest tag format")
+                tags.add(tag)
+    if _pve_text(".vmlist") != snapshot:
+        raise ValueError("guest inventory changed during scan")
+    # Include identity and all used tags in the confirmation race check.
+    return frozenset(identities), frozenset(tags)
 
 
 def check_cluster_colors(guests, fix=False, confirm=None):
@@ -774,27 +836,32 @@ def check_cluster_colors(guests, fix=False, confirm=None):
     if any(g.error or not g.cur or g.source == "offline" for g in guests):
         print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
         return False
-    tags = {tag for g in guests for tag in parse_tags(g.cur.get("tags"))}
     try:
+        inventory = live_color_inventory()
+        tags = inventory[1]
         options = pvesh("get", "/cluster/options")
-        new_style, changes = color_plan(options, tags)
+        new_style, changes = color_plan(options, tags, prune=TAG_COLORS_PRUNE)
         if not changes:
             print(paint("Tag colors: compliant", OK))
             return True
         print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
         for tag, old, new in changes:
-            print("  %s: %s → %s" % (tag, old or "(default)", new))
+            action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
+            print("  %s %s: %s → %s" % (action, tag, old or "(default)", new or "(default)"))
         if not fix:
             return False
-        print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style edits.")
+        print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
         asker = confirm or ask_key
         if asker("Apply only these tag colors? [y/N] ") != "y":
+            return False
+        if live_color_inventory() != inventory:
+            print(paint("Tag colors: guest inventory or tags changed; aborting, re-run qmlint.", OPT))
             return False
         fresh = pvesh("get", "/cluster/options")
         if fresh != options:
             print(paint("Tag colors: cluster options changed; aborting, re-run qmlint.", OPT))
             return False
-        params = {"tag-style": new_style}
+        params = {"tag-style": new_style} if new_style else {"delete": "tag-style"}
         # Only pass a digest when the API actually returns one. Older APIs expose
         # no CAS token; the re-read detects observable races but is not atomic.
         if isinstance(fresh.get("digest"), str) and fresh["digest"]:
@@ -804,13 +871,13 @@ def check_cluster_colors(guests, fix=False, confirm=None):
         print("Previous tag-style: %s" % (options.get("tag-style") or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options")
-        if (not isinstance(observed, dict) or color_plan(observed, tags)[1] or
-                observed.get("tag-style") != new_style):
+        if (not isinstance(observed, dict) or color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1] or
+                observed.get("tag-style", "") != new_style):
             print(paint("Tag colors: post-write verification failed; inspect Datacenter options.", BAD))
             return False
         print(paint("Tag colors: verified", OK))
         return True
-    except (ValueError, PveshError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
         print(paint("Tag colors: skipped or failed (%s)" % exc, OPT))
         return False
 
@@ -7372,6 +7439,8 @@ CONFIG_TEMPLATE = """\
 [tag_colors]
 # Opt-in cluster-level color check; `--fix` asks separately before changing Datacenter options.
 #enabled = yes
+# Remove unused overrides matching managed color rules (full cluster inventory only).
+#prune_unused = yes
 # Exact names override shell-style wildcard patterns; hex RGB background:foreground.
 #prod = 1E3A8A:FFFFFF
 #test = FACC15:111827
@@ -7448,7 +7517,7 @@ def _cfgparser():
 
 
 def load_config(path):
-    global TAG_COLORS_ENABLED
+    global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE
     """Apply the config file on top of the built-in defaults. [node:<name>] sections: bare
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
@@ -7548,11 +7617,13 @@ def load_config(path):
         block = cp["tag_colors"]
         try:
             TAG_COLORS_ENABLED = block.getboolean("enabled", False)
+            TAG_COLORS_PRUNE = block.getboolean("prune_unused", True)
         except ValueError:
-            warn("[tag_colors] enabled must be yes/no")
+            warn("[tag_colors] enabled and prune_unused must be yes/no")
+            TAG_COLORS_ENABLED = False
         invalid = False
         for pattern, value in block.items():
-            if pattern == "enabled":
+            if pattern in ("enabled", "prune_unused"):
                 continue
             value = value.strip().replace("#", "").upper()
             if (not re.fullmatch(r"[A-Za-z0-9_.*?+-]+", pattern)
@@ -8708,7 +8779,10 @@ def main():
         color_fix = (args.fix is not None and args.only != "?" and "tag" not in skip
                      and "tag" not in IGNORE and (not only or "tag" in only))
         if "tag" not in IGNORE:
-            check_cluster_colors(shown, fix=color_fix)
+            if probe.stats.get("errors"):
+                print(paint("Tag colors: skipped (node collection failed)", OPT))
+            else:
+                check_cluster_colors(shown, fix=color_fix)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
