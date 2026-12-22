@@ -630,13 +630,17 @@ RUNTIME_TAGS = {"docker", "podman"}
 TAG_COLORS_ENABLED = False
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
-    "prod": "B91C1C:FFFFFF", "production": "B91C1C:FFFFFF",
-    "prd": "B91C1C:FFFFFF", "live": "B91C1C:FFFFFF",
-    "stage": "F59E0B:111827", "staging": "F59E0B:111827",
-    "test": "047857:FFFFFF", "testing": "047857:FFFFFF",
-    "dev": "0F766E:FFFFFF", "lab": "0F766E:FFFFFF",
-    "ubuntu*": "E95420:111827", "debian*": "A80030:FFFFFF",
-    "rhel*": "EE0000:000000", "win*": "2563EB:FFFFFF",
+    "prod": "1E3A8A:FFFFFF", "production": "1E3A8A:FFFFFF",
+    "prd": "1E3A8A:FFFFFF", "live": "1E3A8A:FFFFFF",
+    "stage": "64748B:FFFFFF", "staging": "64748B:FFFFFF",
+    "dev": "64748B:FFFFFF", "devel": "64748B:FFFFFF", "development": "64748B:FFFFFF",
+    "test": "FACC15:111827", "testing": "FACC15:111827", "training": "FACC15:111827",
+    "lab": "FACC15:111827", "demo": "FACC15:111827",
+    "sandbox": "FACC15:111827", "poc": "FACC15:111827",
+    "ubuntu*": "E95420:111827", "debian*": "A80030:FFFFFF", "deb*": "A80030:FFFFFF",
+    "rhel*": "EE0000:000000", "win*": "0078D4:FFFFFF",
+    "alma*": "0069DA:FFFFFF", "rocky*": "10B981:111827",
+    "centos*": "932279:FFFFFF", "linux": "FCC624:111827", "ansible": "000000:FFFFFF",
     "docker": "2496ED:111827", "podman": "892CA0:FFFFFF",
     "vlan*": "D1D5DB:1F2937",
 }
@@ -7369,6 +7373,10 @@ CONFIG_TEMPLATE = """\
 # Opt-in cluster-level color check; `--fix` asks separately before changing Datacenter options.
 #enabled = yes
 # Exact names override shell-style wildcard patterns; hex RGB background:foreground.
+#prod = 1E3A8A:FFFFFF
+#test = FACC15:111827
+#dev = 64748B:FFFFFF
+#stage = 64748B:FFFFFF
 #ubuntu* = E95420:111827
 #debian* = A80030:FFFFFF
 #rhel* = EE0000:000000

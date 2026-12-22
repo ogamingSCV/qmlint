@@ -307,6 +307,10 @@ order = environment, os, runtime, manual, vlan
 
 [tag_colors]
 enabled = yes
+prod = 1E3A8A:FFFFFF
+test = FACC15:111827
+dev = 64748B:FFFFFF
+stage = 64748B:FFFFFF
 ubuntu* = E95420:111827
 debian* = A80030:FFFFFF
 rhel* = EE0000:000000
@@ -314,6 +318,16 @@ docker = 2496ED:111827
 podman = 892CA0:FFFFFF
 vlan* = D1D5DB:1F2937
 ```
+
+Environment tags use navy for production, yellow for test, and muted slate
+blue for development/staging (aliases retain their default grouping). The
+distro and engine palette uses recognizable brand-inspired hues. Official
+references: [Ubuntu](https://design.ubuntu.com/brand/colour-palette),
+[Debian](https://wiki.debian.org/DebianLogo),
+[Red Hat](https://www.redhat.com/en/about/brand/standards/color), and
+[AlmaLinux](https://almalinux.org/branding/brand-book). Other hues are
+chosen defaults rather than asserted official color specifications; exact
+overrides can customize each tag.
 
 Color sync is opt-in. The built-in palette covers the common environment
 names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use

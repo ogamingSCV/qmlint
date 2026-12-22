@@ -27,6 +27,13 @@ class TestTagColors(unittest.TestCase):
             self.assertEqual(len(changes), 4)
             self.assertEqual(Q.color_plan({"tag-style": style}, ["ubuntu24", "ubuntu30", "vlan2", "vlan10", "manual"])[1], [])
 
+    def test_builtin_palette(self):
+        for tag, color in {"prod": "1E3A8A:FFFFFF", "test": "FACC15:111827",
+                           "dev": "64748B:FFFFFF", "stage": "64748B:FFFFFF",
+                           "vlan42": "D1D5DB:1F2937", "alma10": "0069DA:FFFFFF",
+                           "docker": "2496ED:111827", "podman": "892CA0:FFFFFF"}.items():
+            self.assertEqual(Q.color_rule(tag), color)
+
     def test_invalid_remote_format(self):
         for style in ("unexpected", "color-map=bad", "color-map=tag:000000:FFFFFF;tag:000000:FFFFFF"):
             with self.assertRaises(ValueError):
@@ -52,7 +59,7 @@ class TestTagColors(unittest.TestCase):
     def test_confirm_set_only_tag_style_with_digest(self):
         g = self.guest("prod")
         before = {"tag-style": "shape=circle", "digest": "abc"}
-        new = "shape=circle,color-map=prod:B91C1C:FFFFFF"
+        new = "shape=circle,color-map=prod:1E3A8A:FFFFFF"
         after = {"tag-style": new, "digest": "new"}
         with patch.object(Q, "pvesh", side_effect=[before, before, None, after]) as api:
             self.assertTrue(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
@@ -63,7 +70,7 @@ class TestTagColors(unittest.TestCase):
         before = {"tag-style": "shape=circle"}
         with patch.object(Q, "pvesh", side_effect=[before, before, Q.PveshError("denied")]) as api:
             self.assertFalse(Q.check_cluster_colors([g], fix=True, confirm=lambda _: "y"))
-            api.assert_any_call("set", "/cluster/options", {"tag-style": "shape=circle,color-map=prod:B91C1C:FFFFFF"})
+            api.assert_any_call("set", "/cluster/options", {"tag-style": "shape=circle,color-map=prod:1E3A8A:FFFFFF"})
 
     def test_order_and_podman(self):
         g = self.guest("")
