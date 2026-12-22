@@ -1016,6 +1016,7 @@ def check_cluster_sorting(guests, interactive, path):
         return
     if not interactive:
         if TAG_SORT_MODE == "on":
+            print()
             print(paint("Tag sorting: PVE ordering is alphabetical; order-only fixes skipped. "
                         "Run qmlint interactively to enable configuration ordering.", OPT))
         return
@@ -1040,8 +1041,10 @@ def check_cluster_sorting(guests, interactive, path):
         else:
             fields.append("ordering=config")
         new_style = ",".join(fields)
+        print()
         print(paint("Tag sorting: PVE currently sorts tags alphabetically. "
                     "Enable configuration ordering to preserve qmlint's category order.", OPT))
+        print("Cluster-wide: affects all users and nodes.")
         choice = read_key("Enable sorting? y=enable and remember, o=disable checks, N=skip: ", "yon", "n")
         if choice == "o":
             if save_tag_policy(path, "tags", "sorting", "off"):
@@ -1082,6 +1085,7 @@ def check_cluster_colors(guests, fix=False, confirm=None,
         if not changes:
             print(paint("Tag colors: compliant", OK))
             return True
+        print()
         print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
         for tag, old, new in changes:
             action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
