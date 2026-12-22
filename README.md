@@ -297,6 +297,51 @@ Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
 for a confirm-first proposal. The existing `tag` ignore/accept category applies
 to the whole normalization.
 
+### Tag ordering, runtime and cluster colors
+
+Configure category order in qmlint.conf. Use every category exactly once:
+
+```ini
+[tags]
+order = environment, os, runtime, manual, vlan
+
+[tag_colors]
+enabled = yes
+ubuntu* = E95420:111827
+debian* = A80030:FFFFFF
+rhel* = EE0000:000000
+docker = 2496ED:111827
+podman = 892CA0:FFFFFF
+vlan* = 475569:FFFFFF
+```
+
+Color sync is opt-in. The built-in palette covers the common environment
+names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
+case-insensitive shell-style `*` and `?`; exact names win, then the
+longest literal prefix, then lexical order. RGB pairs contain no leading
+hash. Invalid color rules disable synchronization instead of partially
+applying it. VLANs share a slate-gray default; numeric ordering is unchanged.
+
+A complete, unfiltered qmlint run reads Datacenter options and reports
+only colors of currently used tags covered by a rule. `qmlint --fix` asks
+separately before changing the cluster-wide tag-style. It preserves
+unmanaged entries and other tag-style properties. It reads options again
+after confirmation, aborts on detected concurrent edits, and verifies the
+result. Proxmox versions lacking a digest do not offer compare-and-swap;
+do not run this while another administrator edits Datacenter options.
+The previous tag-style is printed before writing; cluster color changes
+are not in the guest config undo log. Restore manually via Datacenter
+Options if needed, after checking for concurrent changes. Unknown formats
+are read-only and skipped. New guest tags receive color rules on the next
+complete lint/fix after they are actually applied.
+
+CT runtime inspection recognizes Podman from its standard binary locations
+without executing it, starting a daemon, or querying only root's workloads.
+The runtime display indicates installed engines, not active workloads.
+Docker's keyctl rule is unchanged; Podman installation without nesting
+produces only an advisory to review actual nesting needs.
+VM runtime tags remain manual and are never guessed.
+
 ## Updates
 
 Every run starts the update check and the data collection at the same time. The check reads

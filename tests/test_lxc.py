@@ -27,7 +27,7 @@ class TestCtReport(unittest.TestCase):
         self.assertIn("── Containers (11)", self.out)
         self.assertIn("11 CTs:", self.out)
         self.assertIsNone(row(self.out, 399))                       # template
-        for h in ("Priv", "Features", "Docker", "Mounts", "Raw"):
+        for h in ("Priv", "Features", "Runtime", "Mounts", "Raw"):
             self.assertIn(h, self.out)
 
     def test_compliant(self):

@@ -48,6 +48,7 @@ import argparse
 import configparser
 import datetime
 import glob
+import fnmatch
 import grp
 import json
 import os
@@ -372,7 +373,7 @@ CHECK_INFO = {
                 "logins are slow. On privileged CTs nesting exposes more of /proc and /sys.",
                 "'pct set <id> --features nesting=1' (takes effect after a restart).",
                 "nesting"),
-    "docker": ("Docker in CT", "Docker",
+    "docker": ("Container runtime", "Runtime",
                "CTs with Docker have the features it needs: nesting=1, and keyctl=1 on "
                "unprivileged CTs.",
                "Without them Docker fails to start containers. Proxmox recommends running Docker "
@@ -623,6 +624,23 @@ def os_tags(tags, detected=None):
             (ubuntu and re.fullmatch(r"[0-9]{2}\.(04|10)", t))]
 
 
+TAG_CATEGORIES = ["environment", "os", "runtime", "manual", "vlan"]
+TAG_ORDER = TAG_CATEGORIES[:]
+RUNTIME_TAGS = {"docker", "podman"}
+TAG_COLORS_ENABLED = False
+# Background and foreground RGB (explicitly configurable).
+TAG_COLOR_RULES = {
+    "prod": "B91C1C:FFFFFF", "production": "B91C1C:FFFFFF",
+    "prd": "B91C1C:FFFFFF", "live": "B91C1C:FFFFFF",
+    "stage": "F59E0B:111827", "staging": "F59E0B:111827",
+    "test": "047857:FFFFFF", "testing": "047857:FFFFFF",
+    "dev": "0F766E:FFFFFF", "lab": "0F766E:FFFFFF",
+    "ubuntu*": "E95420:111827", "debian*": "A80030:FFFFFF",
+    "rhel*": "EE0000:000000", "win*": "2563EB:FFFFFF",
+    "docker": "2496ED:111827", "podman": "892CA0:FFFFFF",
+    "vlan*": "475569:FFFFFF",
+}
+
 VLAN_TAG_RE = re.compile(r"^vlan([1-9][0-9]{0,3})$", re.I)
 
 
@@ -653,7 +671,7 @@ def normalized_tags(g, conf, exempt=False):
             env.append(tag)
         elif tag in old_os:
             continue
-        elif tag.lower() == "docker":
+        elif tag.lower() in RUNTIME_TAGS:
             runtime.append(tag)
         elif match and int(match.group(1)) <= 4094:
             old_vlan.add(int(match.group(1)))
@@ -662,11 +680,16 @@ def normalized_tags(g, conf, exempt=False):
     os_part = [expected] if expected else old_os
     docker = getattr(g, "docker", None)
     if docker is True:
-        runtime = ["docker"]
+        runtime = ["docker"] + [t for t in runtime if t.lower() != "docker"]
+    if getattr(g, "podman", None) is True:
+        runtime = [t for t in runtime if t.lower() != "podman"] + ["podman"]
+    runtime.sort(key=lambda t: t.lower())
     # A missing binary, stopped or inaccessible guest is not proof of no runtime.
     detected_vlan, complete = vlan_tags(conf)
     new_vlan = detected_vlan if complete else old_vlan | detected_vlan
-    new = env + os_part + runtime + manual + ["vlan%d" % v for v in sorted(new_vlan)]
+    groups = {"environment": env, "os": os_part, "runtime": runtime,
+              "manual": manual, "vlan": ["vlan%d" % v for v in sorted(new_vlan)]}
+    new = [tag for category in TAG_ORDER for tag in groups[category]]
     if new == tags:
         return new, None
     if expected and old_os != [expected]:
@@ -676,12 +699,116 @@ def normalized_tags(g, conf, exempt=False):
         sev, msg = OPT, "Tag order differs from canonical order"
         if docker is True and "docker" not in tags:
             msg = "Docker runtime tag missing or noncanonical -> docker"
+        if getattr(g, "podman", None) is True and "podman" not in tags:
+            msg = "Podman runtime tag missing or noncanonical -> podman"
         if detected_vlan - old_vlan:
             msg = "VLAN tag(s) missing -> %s" % ",".join("vlan%d" % v for v in sorted(detected_vlan - old_vlan))
         elif complete and old_vlan - detected_vlan:
             msg = "VLAN tags do not match configured access VLANs"
     return new, (sev, msg)
 
+
+
+def color_rule(tag):
+    """Exact overrides precede wildcards; longest literal prefix then lexical tie-break."""
+    t = tag.lower()
+    if t in TAG_COLOR_RULES:
+        return TAG_COLOR_RULES[t]
+    patterns = [p for p in TAG_COLOR_RULES if ("*" in p or "?" in p)
+                and fnmatch.fnmatchcase(t, p)]
+    if patterns:
+        patterns.sort(key=lambda p: (-len(re.split(r"[*?]", p, 1)[0]), p))
+        return TAG_COLOR_RULES[patterns[0]]
+    return None
+
+
+def color_plan(options, tags):
+    """Preserve unrelated tag-style properties and all unmanaged color entries.
+    Unknown or malformed formats fail closed."""
+    if not isinstance(options, dict):
+        raise ValueError("unexpected cluster options format")
+    style = options.get("tag-style", "")
+    if not isinstance(style, str):
+        raise ValueError("unexpected tag-style format")
+    fields, colors, index = [], {}, None
+    for field in style.split(",") if style else []:
+        if "=" not in field:
+            raise ValueError("unknown tag-style property")
+        key, val = field.split("=", 1)
+        if key == "color-map":
+            if index is not None:
+                raise ValueError("duplicate color-map")
+            index = len(fields)
+            for entry in val.split(";") if val else []:
+                parts = entry.split(":")
+                if (len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[0])
+                        or any(not re.fullmatch(r"[0-9A-Fa-f]{6}", p) for p in parts[1:])
+                        or parts[0] in colors):
+                    raise ValueError("unsupported color-map entry")
+                colors[parts[0]] = ":".join(parts[1:])
+        fields.append(field)
+    changes = []
+    for tag in sorted(set(tags)):
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", tag):
+            continue
+        target = color_rule(tag)
+        if target and colors.get(tag, "").upper() != target:
+            changes.append((tag, colors.get(tag), target))
+            colors[tag] = target
+    if not changes:
+        return style, changes
+    field = "color-map=" + ";".join("%s:%s" % pair for pair in colors.items())
+    if index is None:
+        fields.append(field)
+    else:
+        fields[index] = field
+    return ",".join(fields), changes
+
+
+def check_cluster_colors(guests, fix=False, confirm=None):
+    """One optional cluster finding and separate confirmation; no guest changes."""
+    if any(g.error or not g.cur or g.source == "offline" for g in guests):
+        print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
+        return False
+    tags = {tag for g in guests for tag in parse_tags(g.cur.get("tags"))}
+    try:
+        options = pvesh("get", "/cluster/options")
+        new_style, changes = color_plan(options, tags)
+        if not changes:
+            print(paint("Tag colors: compliant", OK))
+            return True
+        print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
+        for tag, old, new in changes:
+            print("  %s: %s → %s" % (tag, old or "(default)", new))
+        if not fix:
+            return False
+        print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style edits.")
+        asker = confirm or ask_key
+        if asker("Apply only these tag colors? [y/N] ") != "y":
+            return False
+        fresh = pvesh("get", "/cluster/options")
+        if fresh != options:
+            print(paint("Tag colors: cluster options changed; aborting, re-run qmlint.", OPT))
+            return False
+        params = {"tag-style": new_style}
+        # Only pass a digest when the API actually returns one. Older APIs expose
+        # no CAS token; the re-read detects observable races but is not atomic.
+        if isinstance(fresh.get("digest"), str) and fresh["digest"]:
+            params["digest"] = fresh["digest"]
+        else:
+            print("No API digest; re-read verified, but update is not atomic against other admins.")
+        print("Previous tag-style: %s" % (options.get("tag-style") or "(unset)"))
+        pvesh("set", "/cluster/options", params)
+        observed = pvesh("get", "/cluster/options")
+        if (not isinstance(observed, dict) or color_plan(observed, tags)[1] or
+                observed.get("tag-style") != new_style):
+            print(paint("Tag colors: post-write verification failed; inspect Datacenter options.", BAD))
+            return False
+        print(paint("Tag colors: verified", OK))
+        return True
+    except (ValueError, PveshError, OSError) as exc:
+        print(paint("Tag colors: skipped or failed (%s)" % exc, OPT))
+        return False
 
 
 TAG_FAMILY_ALIAS = {"deb": "debian", "almalinux": "alma", "windows": "win", "archlinux": "arch"}
@@ -1205,6 +1332,7 @@ class CT(VM):
         self.raw = []                 # raw lxc.* lines (key, value) of the current config
         self.os_source = None         # proc (running CT) / disk (stopped CT on ZFS)
         self.docker = None            # dockerd found inside (None = could not look)
+        self.podman = None            # podman executable found, not proof of running workloads
 
     @property
     def family(self):
@@ -1692,6 +1820,7 @@ CGROUP_DIR = os.environ.get("QMLINT_CGROUP_DIR", "/sys/fs/cgroup/lxc")   # test 
 PROC_DIR = os.environ.get("QMLINT_PROC_DIR", "/proc")                   # test override
 FS_PREFIX = os.environ.get("QMLINT_FS_PREFIX", "")                      # test override
 DOCKERD = ("usr/bin/dockerd", "usr/sbin/dockerd", "usr/local/bin/dockerd")
+PODMAN = ("usr/bin/podman", "usr/sbin/podman", "usr/local/bin/podman")
 
 
 def _lxc_info(vmid, opt):
@@ -1802,6 +1931,7 @@ def inspect_ct(ct, storages):
                     ct.osinfo = parse_os_release(f.read())
                 break
         ct.docker = any(os.path.exists(in_root(root, d) or "/nonexistent") for d in DOCKERD)
+        ct.podman = any(os.path.exists(in_root(root, d) or "/nonexistent") for d in PODMAN)
         ct.os_source = src
     except OSError:
         pass
@@ -2176,7 +2306,7 @@ def collect_node(spec):
             return
         inspect_ct(ct, storages)
         out["cts"][str(vmid)] = {"status": ct.status, "osinfo": ct.osinfo,
-                                 "os_source": ct.os_source, "docker": ct.docker}
+                                 "os_source": ct.os_source, "docker": ct.docker, "podman": ct.podman}
 
     probe = MediaProbe(storages, {}, local=node, refresh=True)
 
@@ -2407,6 +2537,7 @@ def gather(args, only_ids=None, progress=None, select=None):
                     g.agent_version = d.get("agent_version")
                 else:
                     g.os_source, g.docker = d.get("os_source"), d.get("docker")
+                    g.podman = d.get("podman")
             g.source = "ssh"
             P.tick("node:" + n)
         for sid, (m, note) in (data.get("media") or {}).items():
@@ -3295,6 +3426,20 @@ def evaluate_ct(ct, conf, storages):
     else:
         cells["docker"] = C("–", NA)
 
+    if getattr(ct, "podman", None) is True:
+        # Podman is daemonless and may be rootless: binary presence is not use.
+        # Do not impose Docker's keyctl requirement on it.
+        psev = OPT if not nesting else OK
+        if not nesting:
+            add(OPT, "Podman installed; review nesting if running nested workloads")
+        old = cells["docker"]
+        segs_runtime = old.segs if ct.docker else []
+        cells["docker"] = Cell(segs_runtime + [(" + " if segs_runtime else "", PLAIN),
+                                               ("Podman", psev)])
+    if ct.docker:
+        old = cells["docker"]
+        cells["docker"] = Cell([("Docker ", PLAIN)] + old.segs)
+
     # Mount points
     segs = []
     for key, vol, opts, kind in ct_mounts(conf):
@@ -3753,7 +3898,7 @@ def print_details(vm, probe):
 
 CT_COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
               ("os", "OS"), ("ostype", "OSType"), ("tag", "OS tag"), ("priv", "Priv"),
-              ("feat", "Features"), ("docker", "Docker"), ("mps", "Mounts"), ("raw", "Raw"),
+              ("feat", "Features"), ("docker", "Runtime"), ("mps", "Mounts"), ("raw", "Raw"),
               ("startup", "Startup"), ("onboot", "OnB"), ("snap", "Snap"), ("backup", "Bkp"),
               ("ha", "HA"), ("pending", "P"), ("result", "Result")]
 CT_HIDE_ORDER = ["startup", "feat", "raw", "snap", "ha", "ostype"]
@@ -6813,8 +6958,12 @@ def _ct_ok_text(k, ct):
     if k == "nesting":
         return "features: %s" % (c.get("features") or "none (not needed)")
     if k == "docker":
-        return {True: "Docker, features ok", False: "no Docker"}.get(ct.docker,
-                                                                    "not checkable")
+        found = []
+        if ct.docker:
+            found.append("Docker installed")
+        if getattr(ct, "podman", None) is True:
+            found.append("Podman installed (workloads not inspected)")
+        return ", ".join(found) if found else "not checkable" if ct.docker is None else "no runtime detected"
     if k == "mpbackup":
         vols = [m for m in mounts if m[3] == "volume"]
         return "all %d volume mount points in backup" % len(vols) if vols else "no mount points"
@@ -6871,8 +7020,10 @@ def show_ct(ct, storages):
              ("Resources", "cores %s · %s MB RAM · %s MB swap" % (
                  c.get("cores", "all"), c.get("memory", "512"), c.get("swap", "512"))),
              ("Features", c.get("features") or "–"),
-             ("Docker", {True: "yes (dockerd found)", False: "no"}.get(ct.docker,
-                                                                       "not checkable")),
+             ("Runtime", ", ".join([label for present, label in
+                         ((ct.docker, "Docker (dockerd found)"),
+                          (getattr(ct, "podman", None), "Podman (binary found)")) if present])
+                         or ("not checkable" if ct.docker is None else "none detected")),
              ("Rootfs", c.get("rootfs", "?"))]
     for i, (key, vol, opts, kind) in enumerate(ct_mounts(c)):
         facts.append(("Mounts" if i == 0 else "", "%s %s -> %s [%s]%s" % (
@@ -7142,6 +7293,19 @@ CONFIG_TEMPLATE = """\
 #appliance = appliance, noagent
 # ... and VMs that run VMs themselves (KVM, Hyper-V/WSL2): need vmx/svm in the CPU type
 #nested = nested
+# Category order: each category exactly once, VLANs always sorted numerically within theirs.
+#order = environment, os, runtime, manual, vlan
+
+[tag_colors]
+# Opt-in cluster-level color check; `--fix` asks separately before changing Datacenter options.
+#enabled = yes
+# Exact names override shell-style wildcard patterns; hex RGB background:foreground.
+#ubuntu* = E95420:111827
+#debian* = A80030:FFFFFF
+#rhel* = EE0000:000000
+#docker = 2496ED:111827
+#podman = 892CA0:FFFFFF
+#vlan* = 475569:FFFFFF
 
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
@@ -7207,6 +7371,7 @@ def _cfgparser():
 
 
 def load_config(path):
+    global TAG_COLORS_ENABLED
     """Apply the config file on top of the built-in defaults. [node:<name>] sections: bare
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
@@ -7291,6 +7456,31 @@ def load_config(path):
             if key in t:
                 target.clear()
                 target.update(x.lower() for x in _list(t[key]))
+    if cp.has_section("tags") and "order" in cp["tags"]:
+        order = [x.lower() for x in _list(cp["tags"]["order"])]
+        if len(order) == len(TAG_CATEGORIES) and set(order) == set(TAG_CATEGORIES):
+            TAG_ORDER[:] = order
+        else:
+            warn("[tags] order must include each category once: " + ", ".join(TAG_CATEGORIES))
+    if cp.has_section("tag_colors"):
+        block = cp["tag_colors"]
+        try:
+            TAG_COLORS_ENABLED = block.getboolean("enabled", False)
+        except ValueError:
+            warn("[tag_colors] enabled must be yes/no")
+        invalid = False
+        for pattern, value in block.items():
+            if pattern == "enabled":
+                continue
+            value = value.strip().replace("#", "").upper()
+            if (not re.fullmatch(r"[A-Za-z0-9_.*?+-]+", pattern)
+                    or not re.fullmatch(r"[0-9A-F]{6}:[0-9A-F]{6}", value)):
+                warn("[tag_colors] invalid pattern or BG:FG color: %s" % pattern)
+                invalid = True
+                continue
+            TAG_COLOR_RULES[pattern.lower()] = value
+        if invalid:
+            TAG_COLORS_ENABLED = False
     if cp.has_section("checks"):
         c = cp["checks"]
         for k in _list(c.get("ignore")):
@@ -8429,6 +8619,14 @@ def main():
         print_report([g for g in shown if g.kind == "qemu"], args, probe,
                      [g for g in shown if g.kind == "lxc"])
 
+    if (TAG_COLORS_ENABLED and command is None and not targets and not args.vm and not args.ct
+            and not args.os and not args.no_agent and len(shown) == probe.stats["guests_all"]):
+        only = set(_list(args.only)) if args.only and args.only != "?" else set()
+        skip = set(_list(args.skip))
+        color_fix = (args.fix is not None and args.only != "?" and "tag" not in skip
+                     and "tag" not in IGNORE and (not only or "tag" in only))
+        if "tag" not in IGNORE:
+            check_cluster_colors(shown, fix=color_fix)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
