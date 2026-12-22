@@ -96,7 +96,7 @@ class TestTagColors(unittest.TestCase):
 
     def test_invalid_config_disables_colors(self):
         original = dict(Q.TAG_COLOR_RULES)
-        enabled, order = Q.TAG_COLORS_ENABLED, list(Q.TAG_ORDER)
+        enabled, order, mode = Q.TAG_COLORS_ENABLED, list(Q.TAG_ORDER), Q.TAG_COLOR_MODE
         try:
             with tempfile.NamedTemporaryFile(mode="w") as f:
                 f.write("[tags]\norder=manual,os,environment,runtime,vlan\n[tag_colors]\nenabled=yes\ninvalid*=oops\n")
@@ -108,6 +108,7 @@ class TestTagColors(unittest.TestCase):
             Q.TAG_COLOR_RULES.clear()
             Q.TAG_COLOR_RULES.update(original)
             Q.TAG_COLORS_ENABLED = enabled
+            Q.TAG_COLOR_MODE = mode
             Q.TAG_ORDER[:] = order
 
     def test_prune_managed_only_and_idempotent(self):
@@ -193,7 +194,11 @@ class TestTagColors(unittest.TestCase):
             self.assertNotIn("Tag colors:", result.stdout)
             result = run(c, *args, "--fix", "--only", "tag", input="n\nn\n")
             self.assertEqual(mutations(), [])
-            result = run(c, *args, "--fix", "--only", "tag", input="y\nn\n")
+            # Explicit prompt mode cannot write in a pipe, even if stdin says yes.
+            result = run(c, *args, "--fix", "--only", "tag", input="n\n")
+            self.assertEqual(mutations(), [])
+            c.write("qmlint.conf", "[tag_colors]\nmode=auto\n")
+            result = run(c, *args, "--fix", "--only", "tag", input="n\n")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Tag colors: verified", result.stdout)
             writes = mutations()
@@ -201,5 +206,42 @@ class TestTagColors(unittest.TestCase):
             self.assertEqual((writes[0]["method"], writes[0]["path"]), ("set", "/cluster/options"))
             self.assertNotIn("ubuntu99:", writes[0]["params"]["tag-style"])
             self.assertIn("custom:000000:FFFFFF", writes[0]["params"]["tag-style"])
+            self.assertNotIn("ordering=config", writes[0]["params"]["tag-style"])
             result = run(c, *args)
             self.assertIn("Tag colors: compliant", result.stdout)
+
+    def test_color_does_not_change_ordering_and_unmanaged_background_only(self):
+        opts = {"tag-style": "case-sensitive=1,shape=circle,ordering=alphabetical,color-map=manual:123456"}
+        style, changes = Q.color_plan(opts, ["prod"], prune=True)
+        self.assertIn("ordering=alphabetical", style)
+        self.assertIn("manual:123456", style)
+        self.assertIn("case-sensitive=1", style)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(Q.color_plan({"tag-style": style}, ["prod"], prune=True)[1], [])
+
+    def test_policy_config_and_save_preserves_other_sections(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = d + "/qmlint.conf"
+            with open(path, "w") as f:
+                f.write("[collect]\nvm_runtime=no\n[tag_colors]\nenabled=no\nprod=123456:FFFFFF\n")
+            with patch.object(Q, "TAG_COLOR_MODE", None), patch.dict(Q.TAG_COLOR_RULES):
+                Q.load_config(path)
+                self.assertEqual(Q.TAG_COLOR_MODE, "off")
+                self.assertTrue(Q.save_color_mode(path, "auto"))
+                Q.load_config(path)
+                self.assertEqual(Q.TAG_COLOR_MODE, "auto")
+            with open(path) as f:
+                self.assertIn("vm_runtime=no", f.read())
+
+    def test_sorting_independent_and_confirmed(self):
+        before = {"tag-style": "shape=circle,color-map=manual:123456"}
+        after = {"tag-style": "shape=circle,color-map=manual:123456,ordering=config"}
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None),              patch.object(Q, "read_key", return_value="y"), patch.object(Q, "save_tag_policy", return_value=True) as saved,              patch.object(Q, "pvesh", side_effect=[before, before, None, after]) as api:
+            Q.check_cluster_sorting([self.guest("prod")], True, "/unused")
+            self.assertTrue(Q.TAG_ORDER_SUPPORTED)
+            api.assert_any_call("set", "/cluster/options", {"tag-style": after["tag-style"]})
+            saved.assert_called_once_with("/unused", "tags", "sorting", "on")
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", False), patch.object(Q, "TAG_SORT_MODE", None),              patch.object(Q, "read_key", return_value="o"), patch.object(Q, "save_tag_policy", return_value=True),              patch.object(Q, "pvesh", return_value=before) as api:
+            Q.check_cluster_sorting([self.guest("prod")], True, "/unused")
+            self.assertEqual(Q.TAG_SORT_MODE, "off")
+            api.assert_called_once_with("get", "/cluster/options")

@@ -627,7 +627,11 @@ def os_tags(tags, detected=None):
 TAG_CATEGORIES = ["environment", "os", "runtime", "manual", "vlan"]
 TAG_ORDER = TAG_CATEGORIES[:]
 RUNTIME_TAGS = {"docker", "podman"}
-TAG_COLORS_ENABLED = False
+TAG_COLORS_ENABLED = False  # legacy config/test compatibility
+TAG_COLOR_MODE = None  # implicit prompt on an interactive first run
+TAG_SORT_MODE = None  # implicit prompt on interactive full scans
+TAG_ORDER_SUPPORTED = True  # main detects actual Datacenter setting and policy
+TAG_LAST_INVENTORY = None
 TAG_COLORS_PRUNE = True
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
@@ -695,8 +699,18 @@ def normalized_tags(g, conf, exempt=False):
     groups = {"environment": env, "os": os_part, "runtime": runtime,
               "manual": manual, "vlan": ["vlan%d" % v for v in sorted(new_vlan)]}
     new = [tag for category in TAG_ORDER for tag in groups[category]]
+    if not TAG_ORDER_SUPPORTED:
+        # Keep retained tags in their existing relative order; append new
+        # detected tags. PVE may sort on write, so don't request reorder-only fixes.
+        remaining = list(new)
+        retained = []
+        for tag in tags:
+            if tag in remaining:
+                retained.append(tag)
+                remaining.remove(tag)
+        new = retained + remaining
     if new == tags:
-        return new, None
+        return tags, None
     if expected and old_os != [expected]:
         sev, msg = (tag_mismatch(old_os, expected, det["label"]) if old_os else
                     (OPT, "OS tag missing -> '%s'" % expected))
@@ -735,18 +749,22 @@ def color_plan(options, tags, prune=False):
     style = options.get("tag-style", "")
     if not isinstance(style, str):
         raise ValueError("unexpected tag-style format")
-    fields, colors, index = [], {}, None
+    fields, colors, index, order_index = [], {}, None, None
     for field in style.split(",") if style else []:
         if "=" not in field:
             raise ValueError("unknown tag-style property")
         key, val = field.split("=", 1)
+        if key == "ordering":
+            if order_index is not None or val not in ("config", "alphabetical"):
+                raise ValueError("unsupported tag ordering")
+            order_index = len(fields)
         if key == "color-map":
             if index is not None:
                 raise ValueError("duplicate color-map")
             index = len(fields)
             for entry in val.split(";") if val else []:
                 parts = entry.split(":")
-                if (len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[0])
+                if (len(parts) not in (2, 3) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[0])
                         or any(not re.fullmatch(r"[0-9A-Fa-f]{6}", p) for p in parts[1:])
                         or parts[0] in colors):
                     raise ValueError("unsupported color-map entry")
@@ -772,9 +790,9 @@ def color_plan(options, tags, prune=False):
     field = "color-map=" + ";".join("%s:%s" % pair for pair in colors.items())
     if not colors and index is not None:
         del fields[index]
-    elif index is None:
+    elif index is None and colors:
         fields.append(field)
-    else:
+    elif index is not None:
         fields[index] = field
     return ",".join(fields), changes
 
@@ -831,13 +849,122 @@ def live_color_inventory():
     return frozenset(identities), frozenset(tags)
 
 
-def check_cluster_colors(guests, fix=False, confirm=None):
-    """One optional cluster finding and separate confirmation; no guest changes."""
+def ordering_configured(style):
+    return isinstance(style, str) and "ordering=config" in style.split(",")
+
+
+def tag_style_semantic(style):
+    if not style:
+        return {}
+    fields = dict(field.split("=", 1) for field in style.split(","))
+    if "color-map" in fields:
+        fields["color-map"] = sorted(fields["color-map"].split(";"))
+    return fields
+
+
+def local_tag_order_supported():
+    try:
+        for line in _pve_text("datacenter.cfg").splitlines():
+            if line.startswith("tag-style:"):
+                return ordering_configured(line.split(":", 1)[1].strip())
+    except OSError:
+        pass
+    return False
+
+
+def save_tag_policy(path, section, key, mode):
+    # Only called after an explicit permanent policy choice.
+    try:
+        text = CONFIG_TEMPLATE
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        write_config(path, set_keys(text, section, {key: mode}))
+        print("Saved [%s] %s=%s to %s" % (section, key, mode, path))
+        return True
+    except OSError as exc:
+        print(paint("Could not save tag policy: %s" % exc, OPT))
+        return False
+
+
+def save_color_mode(path, mode):
+    return save_tag_policy(path, "tag_colors", "mode", mode)
+
+
+def check_cluster_sorting(guests, interactive, path):
+    """Independent sort policy; never changes Datacenter ordering without confirmation."""
+    global TAG_ORDER_SUPPORTED, TAG_SORT_MODE
+    if TAG_SORT_MODE == "off":
+        TAG_ORDER_SUPPORTED = False
+        return
+    if TAG_ORDER_SUPPORTED:
+        return
+    if not interactive:
+        if TAG_SORT_MODE == "on":
+            print(paint("Tag sorting: PVE ordering is alphabetical; order-only fixes skipped. "
+                        "Run qmlint interactively to enable configuration ordering.", OPT))
+        return
+    try:
+        if any(g.error or not g.cur or g.source == "offline" for g in guests):
+            raise ValueError("incomplete guest inventory")
+        inventory = live_color_inventory()
+        options = pvesh("get", "/cluster/options")
+        style = options.get("tag-style", "")
+        if ordering_configured(style):
+            TAG_ORDER_SUPPORTED = True
+            return
+        # Parse independently of color rules; never touch color overrides.
+        fields = style.split(",") if style else []
+        if any("=" not in field for field in fields):
+            raise ValueError("unsupported tag-style format")
+        order_fields = [i for i, f in enumerate(fields) if f.startswith("ordering=")]
+        if len(order_fields) > 1 or (order_fields and fields[order_fields[0]] != "ordering=alphabetical"):
+            raise ValueError("unsupported tag-style ordering")
+        if order_fields:
+            fields[order_fields[0]] = "ordering=config"
+        else:
+            fields.append("ordering=config")
+        new_style = ",".join(fields)
+        print(paint("Tag sorting: PVE currently sorts tags alphabetically. "
+                    "Enable configuration ordering to preserve qmlint's category order.", OPT))
+        choice = read_key("Enable sorting? y=enable and remember, o=disable checks, N=skip: ", "yon", "n")
+        if choice == "o":
+            if save_tag_policy(path, "tags", "sorting", "off"):
+                TAG_SORT_MODE = "off"
+            return
+        if choice != "y":
+            return
+        if live_color_inventory() != inventory or pvesh("get", "/cluster/options") != options:
+            print(paint("Tag sorting: inventory/options changed; aborting.", OPT))
+            return
+        params = {"tag-style": new_style}
+        if isinstance(options.get("digest"), str) and options["digest"]:
+            params["digest"] = options["digest"]
+        else:
+            print("No API digest; avoid concurrent Datacenter edits.")
+        print("Previous tag-style: %s" % (style or "(unset)"))
+        pvesh("set", "/cluster/options", params)
+        observed = pvesh("get", "/cluster/options")
+        if tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style):
+            raise ValueError("post-write verification failed")
+        TAG_ORDER_SUPPORTED = True
+        if save_tag_policy(path, "tags", "sorting", "on"):
+            TAG_SORT_MODE = "on"
+        print(paint("Tag sorting: configuration ordering verified", OK))
+    except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
+        print(paint("Tag sorting: skipped or failed (%s)" % exc, OPT))
+
+
+def check_cluster_colors(guests, fix=False, confirm=None,
+                         auto=False, config_path=None, mode=None):
+    """One cluster style finding; no guest changes."""
+    global TAG_LAST_INVENTORY, TAG_COLOR_MODE
     if any(g.error or not g.cur or g.source == "offline" for g in guests):
         print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
         return False
     try:
         inventory = live_color_inventory()
+        TAG_LAST_INVENTORY = inventory
         tags = inventory[1]
         options = pvesh("get", "/cluster/options")
         new_style, changes = color_plan(options, tags, prune=TAG_COLORS_PRUNE)
@@ -848,12 +975,24 @@ def check_cluster_colors(guests, fix=False, confirm=None):
         for tag, old, new in changes:
             action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
             print("  %s %s: %s → %s" % (action, tag, old or "(default)", new or "(default)"))
-        if not fix:
+        if not (fix or auto):
             return False
         print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
-        asker = confirm or ask_key
-        if asker("Apply only these tag colors? [y/N] ") != "y":
-            return False
+        if not auto:
+            if config_path and mode == "prompt" and confirm is None:
+                choice = read_key("Apply tag style? y=once, p=apply and always prompt, "
+                                  "a=apply and auto next time, o=turn off, N=skip: ", "ypaon", "n")
+                if choice in ("p", "a", "o"):
+                    policy = {"p": "prompt", "a": "auto", "o": "off"}[choice]
+                    if not save_color_mode(config_path, policy):
+                        return False
+                    TAG_COLOR_MODE = policy
+                if choice not in ("y", "p", "a"):
+                    return False
+            else:
+                asker = confirm or ask_key
+                if asker("Apply only these tag colors? [y/N] ") != "y":
+                    return False
         if live_color_inventory() != inventory:
             print(paint("Tag colors: guest inventory or tags changed; aborting, re-run qmlint.", OPT))
             return False
@@ -872,7 +1011,7 @@ def check_cluster_colors(guests, fix=False, confirm=None):
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options")
         if (not isinstance(observed, dict) or color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1] or
-                observed.get("tag-style", "") != new_style):
+                tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(new_style)):
             print(paint("Tag colors: post-write verification failed; inspect Datacenter options.", BAD))
             return False
         print(paint("Tag colors: verified", OK))
@@ -7435,10 +7574,14 @@ CONFIG_TEMPLATE = """\
 #nested = nested
 # Category order: each category exactly once, VLANs always sorted numerically within theirs.
 #order = environment, os, runtime, manual, vlan
+# Independent guest tag sorting: prompt (default), on, or off.
+#sorting = prompt
 
 [tag_colors]
-# Opt-in cluster-level color check; `--fix` asks separately before changing Datacenter options.
-#enabled = yes
+# Cluster tag-style policy: prompt, auto, off (alias never).
+# Without a policy, interactive full runs offer a prompt; noninteractive runs are off.
+#mode = prompt
+# Legacy enabled = yes maps to prompt; enabled = no maps to off.
 # Remove unused overrides matching managed color rules (full cluster inventory only).
 #prune_unused = yes
 # Exact names override shell-style wildcard patterns; hex RGB background:foreground.
@@ -7517,7 +7660,7 @@ def _cfgparser():
 
 
 def load_config(path):
-    global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE
+    global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE, TAG_COLOR_MODE, TAG_SORT_MODE
     """Apply the config file on top of the built-in defaults. [node:<name>] sections: bare
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
@@ -7613,17 +7756,34 @@ def load_config(path):
             TAG_ORDER[:] = order
         else:
             warn("[tags] order must include each category once: " + ", ".join(TAG_CATEGORIES))
+    if cp.has_section("tags") and "sorting" in cp["tags"]:
+        value = cp["tags"]["sorting"].strip().lower()
+        if value in ("prompt", "on", "off"):
+            TAG_SORT_MODE = value
+        else:
+            warn("[tags] sorting must be prompt/on/off")
+            TAG_SORT_MODE = "off"
     if cp.has_section("tag_colors"):
         block = cp["tag_colors"]
         try:
-            TAG_COLORS_ENABLED = block.getboolean("enabled", False)
+            if "mode" in block:
+                mode = block["mode"].strip().lower()
+                if mode == "never":
+                    mode = "off"
+                if mode not in ("off", "prompt", "auto"):
+                    raise ValueError("invalid mode")
+                TAG_COLOR_MODE = mode
+            elif "enabled" in block:
+                TAG_COLOR_MODE = "prompt" if block.getboolean("enabled") else "off"
+            TAG_COLORS_ENABLED = TAG_COLOR_MODE in ("prompt", "auto")
             TAG_COLORS_PRUNE = block.getboolean("prune_unused", True)
         except ValueError:
-            warn("[tag_colors] enabled and prune_unused must be yes/no")
+            warn("[tag_colors] use mode=off/prompt/auto, enabled and prune_unused yes/no")
             TAG_COLORS_ENABLED = False
+            TAG_COLOR_MODE = "off"
         invalid = False
         for pattern, value in block.items():
-            if pattern in ("enabled", "prune_unused"):
+            if pattern in ("enabled", "prune_unused", "mode"):
                 continue
             value = value.strip().replace("#", "").upper()
             if (not re.fullmatch(r"[A-Za-z0-9_.*?+-]+", pattern)
@@ -7634,6 +7794,7 @@ def load_config(path):
             TAG_COLOR_RULES[pattern.lower()] = value
         if invalid:
             TAG_COLORS_ENABLED = False
+            TAG_COLOR_MODE = "off"
     if cp.has_section("checks"):
         c = cp["checks"]
         for k in _list(c.get("ignore")):
@@ -8572,6 +8733,7 @@ def parse_args(command):
 
 
 def main():
+    global TAG_ORDER_SUPPORTED
     global USE_COLOR, WIDE
     if len(sys.argv) == 3 and sys.argv[1] == "--_collect":     # remote side of ssh_collect
         collect_node(json.loads(sys.argv[2]))
@@ -8750,6 +8912,25 @@ def main():
         sys.stderr.write(line)
     ids = sel["ids"]
     shown = list(vms) + list(cts)
+    TAG_ORDER_SUPPORTED = TAG_SORT_MODE != "off" and local_tag_order_supported()
+    color_mode = TAG_COLOR_MODE or ("prompt" if interactive else "off")
+    only = set(_list(args.only)) if args.only and args.only != "?" else set()
+    skip = set(_list(args.skip))
+    full_tag_scope = (command is None and not targets and not args.vm
+                     and not args.ct and not args.os and not args.no_agent
+                     and len(shown) == probe.stats["guests_all"] and "tag" not in IGNORE
+                     and "tag" not in skip and args.only != "?" and (not only or "tag" in only))
+    color_allowed = color_mode != "off" and full_tag_scope
+    if full_tag_scope and not probe.stats.get("errors"):
+        check_cluster_sorting(shown, interactive, args.config)
+    if color_allowed:
+        if probe.stats.get("errors"):
+            print(paint("Tag colors: skipped (node collection failed)", OPT))
+            color_allowed = False
+        else:
+            check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
+                                 auto=color_mode == "auto",
+                                 config_path=args.config, mode=color_mode)
     for g in shown:
         if g.kind == "lxc":
             assess_ct(g, storages)
@@ -8772,19 +8953,20 @@ def main():
         print_report([g for g in shown if g.kind == "qemu"], args, probe,
                      [g for g in shown if g.kind == "lxc"])
 
-    if (TAG_COLORS_ENABLED and command is None and not targets and not args.vm and not args.ct
-            and not args.os and not args.no_agent and len(shown) == probe.stats["guests_all"]):
-        only = set(_list(args.only)) if args.only and args.only != "?" else set()
-        skip = set(_list(args.skip))
-        color_fix = (args.fix is not None and args.only != "?" and "tag" not in skip
-                     and "tag" not in IGNORE and (not only or "tag" in only))
-        if "tag" not in IGNORE:
-            if probe.stats.get("errors"):
-                print(paint("Tag colors: skipped (node collection failed)", OPT))
-            else:
-                check_cluster_colors(shown, fix=color_fix)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
+        # Reconcile newly applied tags in the same run, without prompting twice
+        # on unchanged inventory or converting a declined proposal into a write.
+        color_mode = TAG_COLOR_MODE or color_mode
+        if color_allowed and color_mode != "off" and TAG_LAST_INVENTORY is not None:
+            try:
+                changed_inventory = live_color_inventory() != TAG_LAST_INVENTORY
+            except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError):
+                changed_inventory = False
+            if changed_inventory:
+                check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
+                                     auto=color_mode == "auto",
+                                     config_path=args.config, mode=color_mode)
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

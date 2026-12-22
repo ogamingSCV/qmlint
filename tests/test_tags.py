@@ -1,5 +1,6 @@
 """Tag normalization, including conservative detection and guided fix."""
 import unittest
+from unittest.mock import patch
 from helpers import load_qmlint, run
 from fixture import Cluster
 
@@ -53,3 +54,16 @@ class TestTagNormalization(unittest.TestCase):
             p = run(c, "--fix", "web01", "--only", "tag", input="yes\n")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("tags: debian12;web", c.conf(103))
+
+    def test_pve_alphabetical_no_order_only_repeated_fix(self):
+        g = self.guest()
+        conf = {"tags": "docker;prod;ubuntu24;vlan20", "net0": "name=eth0,bridge=vmbr0,tag=20"}
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", False):
+            self.assertEqual(Q.normalized_tags(g, conf), (conf["tags"].split(";"), None))
+            conf["tags"] = "docker;prod;ubuntu22;vlan20"
+            new, finding = Q.normalized_tags(g, conf)
+            self.assertIsNotNone(finding)
+            conf["tags"] = ";".join(sorted(new))  # model PVE get_unique_tags
+            self.assertIsNone(Q.normalized_tags(g, conf)[1])
+        with patch.object(Q, "TAG_ORDER_SUPPORTED", True):
+            self.assertIn("Tag order", Q.normalized_tags(g, conf)[1][1])

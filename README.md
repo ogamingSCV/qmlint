@@ -304,9 +304,10 @@ Configure category order in qmlint.conf. Use every category exactly once:
 ```ini
 [tags]
 order = environment, os, runtime, manual, vlan
+sorting = prompt
 
 [tag_colors]
-enabled = yes
+mode = prompt
 prune_unused = yes
 prod = 1E3A8A:FFFFFF
 test = FACC15:111827
@@ -330,7 +331,24 @@ references: [Ubuntu](https://design.ubuntu.com/brand/colour-palette),
 chosen defaults rather than asserted official color specifications; exact
 overrides can customize each tag.
 
-Color sync is opt-in. The built-in palette covers the common environment
+Sorting and colors are independent. Proxmox's API sorts tags alphabetically
+unless Datacenter → Options → Tag Style Override has ordering set to
+configuration ([upstream implementation](https://github.com/proxmox/pve-guest-common/blob/master/src/PVE/GuestHelpers.pm)).
+A full interactive qmlint run offers to enable that setting (and remember
+`sorting = on`) or disable sorting checks (`sorting = off`). Until ordering
+is configuration-based, and whenever sorting is off, qmlint preserves
+retained tag order and fixes missing or stale tags without proposing
+order-only updates. `sorting = prompt` is the default.
+
+Color policy defaults to a first-run prompt on full interactive scans;
+implicit noninteractive runs are off. Set `mode = prompt` to always report
+mismatches and ask before writes on interactive runs, `mode = auto` to
+explicitly authorize safe cluster-wide color synchronization without
+prompts, or `mode = off` (alias `never`) to disable color checks and writes.
+Legacy `enabled = yes/no` maps to prompt/off unless mode is specified.
+The interactive prompt allows apply once, save prompt, save auto, disable,
+or skip. Only explicit permanent choices update qmlint.conf. Auto color
+sync never alters Datacenter ordering. The built-in palette covers the common environment
 names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
 case-insensitive shell-style `*` and `?`; exact names win, then the
 longest literal prefix, then lexical order. RGB pairs contain no leading
@@ -344,8 +362,8 @@ It validates the API node/guest inventory against pmxcfs and reads every
 guest config, including stopped guests, templates and pending tag changes.
 It skips reconciliation on incomplete, offline or ambiguous inventory.
 No guest tags or registered tag definitions are removed, and unmatched
-custom color entries remain untouched. `qmlint --fix` asks
-separately before changing the cluster-wide tag-style. It preserves
+custom color entries remain untouched. Prompt mode asks separately before
+changing the cluster-wide tag-style, even on a normal interactive run. It preserves
 unmanaged entries and other tag-style properties. It reads options again
 after confirmation, re-reads the guest inventory and tags, aborts on detected concurrent edits, and verifies the
 result. Proxmox versions lacking a digest do not offer compare-and-swap;
@@ -353,8 +371,8 @@ do not run this while another administrator edits Datacenter options.
 The previous tag-style is printed before writing; cluster color changes
 are not in the guest config undo log. Restore manually via Datacenter
 Options if needed, after checking for concurrent changes. Unknown formats
-are read-only and skipped. New guest tags receive color rules on the next
-complete lint/fix after they are actually applied.
+are read-only and skipped. A guest-tag fix triggers a fresh inventory check, with additional color
+reconciliation when tags have changed; normal safety constraints apply.
 
 CT runtime inspection recognizes Podman from its standard binary locations
 without executing it, starting a daemon, or querying only root's workloads.
