@@ -32,7 +32,7 @@ class TestTagColors(unittest.TestCase):
             self.assertIn("\n#%s = %s\n" % (tag, color), Q.CONFIG_TEMPLATE)
 
     def test_patterns_do_not_catch_other_words(self):
-        for tag in ("debug", "wine", "window", "ol9", "ollama", "archive", "appliance", "nested",
+        for tag in ("debug", "wine", "window", "ol9", "ollama", "archive", "nested",
                     "noagent"):
             self.assertIsNone(Q.color_rule(tag), tag)
         for tag in ("deb12", "win11", "win2k22", "windows10", "rhel9.4", "oracle9.6", "proxmox", "arch",
@@ -52,7 +52,7 @@ class TestTagColors(unittest.TestCase):
             self.assertIn("shape=circle", style)
             self.assertIn("manual:010203:FFFFFF", style)
             self.assertIn("ubuntu24:123456:FFFFFF", style)
-            self.assertIn("ubuntu30:E95420:111827", style)
+            self.assertIn("ubuntu30:DD4814:FFFFFF", style)
             self.assertIn("vlan2:D1D5DB:1F2937", style)
             self.assertIn("vlan10:D1D5DB:1F2937", style)
             self.assertEqual(len(changes), 4)
@@ -139,7 +139,7 @@ class TestTagColors(unittest.TestCase):
     def test_prune_managed_only_and_idempotent(self):
         style = "shape=circle,color-map=ubuntu22:000000:FFFFFF;ubuntu24:000000:FFFFFF;manual:ABCDEF:123456;vlan20:D1D5DB:1F2937"
         result, changes = Q.color_plan({"tag-style": style}, ["ubuntu24", "vlan20"], prune=True)
-        self.assertIn("ubuntu24:E95420:111827", result)
+        self.assertIn("ubuntu24:DD4814:FFFFFF", result)
         self.assertIn("manual:ABCDEF:123456", result)
         self.assertIn("vlan20:D1D5DB:1F2937", result)
         self.assertNotIn("ubuntu22:", result)

@@ -645,8 +645,8 @@ TAG_COLOR_RULES = {
     "test": "FACC15:111827", "testing": "FACC15:111827", "training": "FACC15:111827",
     "lab": "FACC15:111827", "demo": "FACC15:111827",
     "sandbox": "FACC15:111827", "poc": "FACC15:111827",
-    "ubuntu*": "E95420:111827", "debian*": "A80030:FFFFFF", "deb1*": "A80030:FFFFFF",
-    "rhel*": "EE0000:000000", "win1*": "0078D4:FFFFFF",
+    "ubuntu*": "DD4814:FFFFFF", "debian*": "A80030:FFFFFF", "deb1*": "A80030:FFFFFF",
+    "rhel*": "DC3545:FFFFFF", "win1*": "0078D4:FFFFFF",
     "win2*": "0078D4:FFFFFF", "windows*": "0078D4:FFFFFF",
     "alma*": "0069DA:FFFFFF", "rocky*": "10B981:111827",
     "centos*": "932279:FFFFFF", "oracle*": "C74634:FFFFFF", "fedora*": "51A2DA:111827",
@@ -654,7 +654,8 @@ TAG_COLOR_RULES = {
     "arch": "1793D1:111827", "archlinux": "1793D1:111827", "nixos*": "5277C3:000000",
     "gentoo": "54487A:FFFFFF", "freebsd*": "AB2B28:FFFFFF", "openbsd*": "F2CA30:111827",
     "netbsd*": "FF6600:FFFFFF", "opnsense*": "D94F00:FFFFFF", "pfsense*": "1C1475:FFFFFF",
-    "linux": "334155:FFFFFF", "proxmox": "E57000:FFFFFF", "ansible": "FF5851:FFFFFF",
+    "appliance": "374151:FFFFFF", "linux": "334155:FFFFFF", "proxmox": "E57000:FFFFFF",
+    "ansible": "FF5851:FFFFFF",
     "docker": "2496ED:111827", "podman": "892CA0:FFFFFF",
     "vlan*": "D1D5DB:1F2937",
 }
@@ -7843,10 +7844,10 @@ CONFIG_TEMPLATE = """\
 #demo = FACC15:111827
 #sandbox = FACC15:111827
 #poc = FACC15:111827
-#ubuntu* = E95420:111827
+#ubuntu* = DD4814:FFFFFF
 #debian* = A80030:FFFFFF
 #deb1* = A80030:FFFFFF
-#rhel* = EE0000:000000
+#rhel* = DC3545:FFFFFF
 #win1* = 0078D4:FFFFFF
 #win2* = 0078D4:FFFFFF
 #windows* = 0078D4:FFFFFF
@@ -7867,6 +7868,7 @@ CONFIG_TEMPLATE = """\
 #netbsd* = FF6600:FFFFFF
 #opnsense* = D94F00:FFFFFF
 #pfsense* = 1C1475:FFFFFF
+#appliance = 374151:FFFFFF
 #linux = 334155:FFFFFF
 #proxmox = E57000:FFFFFF
 #ansible = FF5851:FFFFFF
