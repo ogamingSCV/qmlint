@@ -103,6 +103,19 @@ class TestUndoRedo(ChangeCase):
         last = self.log_lines()[-1].split("\t")
         self.assertEqual((last[2], last[11]), ("undo", run_id))      # ref to the fix run
 
+    def test_undo_tags_resorted_by_pve(self):
+        """PVE may store the tags in another order; that is not a change by someone else."""
+        run(self.c, "--fix", "web01", "--only", "tag", input="yes\n")
+        path = os.path.join(self.c.pve, "nodes", "pve1", "qemu-server", "103.conf")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn("tags: debian12;web\n", text)
+        with open(path, "w") as f:
+            f.write(text.replace("tags: debian12;web\n", "tags: web;debian12\n"))
+        p = run(self.c, "undo", "last", input="yes\n")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("tags: web;debian11\n", self.c.conf(103))
+
     def test_undo_last_steps_back_and_redo_steps_forward(self):
         a = self.fix("dc1", "--only", "onboot")
         b = self.fix("dc10", "--only", "tag")

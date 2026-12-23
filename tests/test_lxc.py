@@ -27,7 +27,7 @@ class TestCtReport(unittest.TestCase):
         self.assertIn("── Containers (11)", self.out)
         self.assertIn("11 CTs:", self.out)
         self.assertIsNone(row(self.out, 399))                       # template
-        for h in ("Priv", "Features", "Docker", "Mounts", "Raw"):
+        for h in ("Priv", "Features", "Runtime", "Mounts", "Raw"):
             self.assertIn(h, self.out)
 
     def test_compliant(self):
@@ -246,7 +246,7 @@ class TestCtUnits(unittest.TestCase):
                                   'PRETTY_NAME="Rocky Linux 9.4 (Blue Onyx)"\n# x\n')
         det = Q.detect_os(info)
         self.assertEqual((det["label"], det["tag"], det["id"], det["major"]),
-                         ("Rocky 9.4", "rocky9", "rocky", "9"))
+                         ("Rocky 9.4", "rocky9.4", "rocky", "9"))
 
     def test_in_root_keeps_absolute_links_inside(self):
         import tempfile

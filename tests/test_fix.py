@@ -55,7 +55,7 @@ class TestFixPlan(FixCase):
         self.assertEqual(dc1["machine"], "pc-i440fx-9.2+pve1")      # pinned to running version
         self.assertEqual(dc1["ide2"], "none,media=cdrom")
         self.assertEqual(s[102]["tags"], "prod;win2k19;dc")         # other tags kept, in order
-        self.assertEqual(s[103]["tags"], "web;debian12")
+        self.assertEqual(s[103]["tags"], "debian12;web")
         self.assertNotIn("ssd=1", s[103]["scsi1"])                 # HDD storage
         self.assertEqual(s[108]["onboot"], "0")                    # test tag
         self.assertNotIn(107, s)                                   # compliant VM untouched
@@ -66,7 +66,7 @@ class TestFixPlan(FixCase):
         run(self.c, "--fix", "web01", input="yes\n")
         conf = self.c.conf(103)
         main, pending = conf.split("[PENDING]")
-        self.assertIn("tags: web;debian12", main)                  # tags apply immediately
+        self.assertIn("tags: debian12;web", main)                  # tags apply immediately
         self.assertIn("scsi1:", pending)                          # disk options pending
 
     def test_state_after_changes_is_shown(self):
@@ -97,7 +97,7 @@ class TestFixSelection(FixCase):
     def test_only_menu(self):
         p = run(self.c, "--fix", "--only", input="tag\n\n")
         self.assertIn("Fix categories", p.stdout)
-        self.assertRegex(p.stdout, r"tag\s+OS tag from guest agent\s+2 guest\(s\)")
+        self.assertRegex(p.stdout, r"tag\s+OS/runtime/VLAN tags and canonical order\s+2 guest\(s\)")
         self.assertIn("Only: tag", p.stdout)
         self.assertEqual(sets(self.c), {})                          # aborted at 'yes'
 

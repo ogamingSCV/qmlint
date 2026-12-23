@@ -45,9 +45,12 @@ Colors: green = compliant   yellow = optional   red = must change
 """
 
 import argparse
+import ast
 import configparser
 import datetime
+import errno
 import glob
+import fnmatch
 import grp
 import json
 import os
@@ -56,6 +59,7 @@ import random
 import shlex
 import shutil
 import socket
+import stat
 import textwrap
 import subprocess
 import sys
@@ -110,11 +114,11 @@ NONPROD_TAGS = {"test", "testing", "training", "dev", "devel", "development", "s
 # OS tag expected per guest OS (guest agent "id" -> format)
 TAG_RULES = {
     "debian": "debian{major}", "ubuntu": "ubuntu{major}",
-    "centos": "centos{major}", "rhel": "rhel{major}", "rocky": "rocky{major}",
-    "almalinux": "alma{major}", "ol": "ol{major}", "fedora": "fedora{major}",
-    "sles": "sles{major}", "opensuse-leap": "opensuse{major}",
-    "freebsd": "freebsd{major}", "openbsd": "openbsd{major}",
-    "netbsd": "netbsd{major}", "alpine": "alpine{major}.{minor}",
+    "centos": "centos{major}", "rhel": "rhel{major}.{minor}", "rocky": "rocky{major}.{minor}",
+    "almalinux": "alma{major}.{minor}", "ol": "oracle{major}.{minor}", "fedora": "fedora{major}",
+    "sles": "sles{major}.{minor}", "opensuse-leap": "opensuse{major}.{minor}",
+    "freebsd": "freebsd{major}.{minor}", "openbsd": "openbsd{major}.{minor}",
+    "netbsd": "netbsd{major}.{minor}", "alpine": "alpine{major}.{minor}",
 }
 WIN_TAGS = {
     "Windows 10": "win10", "Windows 11": "win11", "Server 2012": "win2k12",
@@ -133,7 +137,7 @@ SHORT_OS_NAMES = [
 # Which existing tags count as "OS tags" (only these are compared/replaced)
 OS_TAG_RE = re.compile(
     r"^(win(\d{1,2}|2k\d{1,2}(r2)?)|windows[\w.-]*|deb(ian)?\d*|ubuntu[\d.]*|"
-    r"centos\d*|rhel\d*|rocky\d*|alma(linux)?\d*|ol\d+|oracle[\w.-]*|sles\d*|"
+    r"(?:centos|rhel|rocky|alma(?:linux)?)(?:\d+(?:\.\d+)?)?|ol\d+(?:\.\d+)?|oracle[\w.-]*|sles\d*(?:\.\d+)?|"
     r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
     r"opnsense[\w.-]*|pfsense[\w.-]*|alpine[\d.]*|arch(linux)?|gentoo|nixos[\d.]*)$")
 
@@ -156,7 +160,7 @@ CAT_DESC = {
     "discard": "discard=on", "iothread": "iothread=1", "ssd": "ssd flag by storage media",
     "boot": "boot order = boot disk only", "agent": "enable guest agent option",
     "onboot": "start at boot (prod/test tags)", "ostype": "OS type from guest agent",
-    "tag": "OS tag from guest agent", "cdrom": "eject ISOs",
+    "tag": "OS/runtime/VLAN tags and canonical order", "cdrom": "eject ISOs",
     "machinepin": "pin Windows machine version", "cpu": "recommended CPU type",
     "efidisk": "EFI disk for UEFI VMs", "tpm": "TPM 2.0 for Windows 11",
     "balloon": "enable the balloon device", "unlock": "remove leftover locks",
@@ -215,8 +219,8 @@ CHECK_INFO = {
                "'qm set <id> --ostype win11|win10|l26|other', applies after a full stop/start.",
                "ostype"),
     "tag": ("OS tag", "OS tag",
-            "The VM has exactly one OS tag (e.g. debian12, win2k22, rhel9) that matches the guest "
-            "OS reported by the agent; other tags are left alone.",
+            "The VM has exactly one OS tag (e.g. debian12, win2k22, rhel9.4) that matches the guest "
+            "OS reported by the agent. Environment, OS, detected runtime, manual tags, and numeric VLANs are ordered consistently.",
             "Inventory and filtering by OS and major version, also for VMs that are stopped.",
             "Fix the tag in the VM's tags. Naming rules: [tag_format] / [tag_windows] in the "
             "config file.", "tag"),
@@ -372,7 +376,7 @@ CHECK_INFO = {
                 "logins are slow. On privileged CTs nesting exposes more of /proc and /sys.",
                 "'pct set <id> --features nesting=1' (takes effect after a restart).",
                 "nesting"),
-    "docker": ("Docker in CT", "Docker",
+    "docker": ("Container runtime", "Runtime",
                "CTs with Docker have the features it needs: nesting=1, and keyctl=1 on "
                "unprivileged CTs.",
                "Without them Docker fails to start containers. Proxmox recommends running Docker "
@@ -616,11 +620,554 @@ def parse_tags(s):
     return [t for t in re.split(r"[;,\s]+", s or "") if t]
 
 
-def os_tags(tags):
-    return [t for t in tags if OS_TAG_RE.match(t.lower())]
+def os_tags(tags, detected=None):
+    """Recognize bare Ubuntu release numbers only with independently detected Ubuntu."""
+    ubuntu = bool(detected and detected.get("id") == "ubuntu")
+    return [t for t in tags if OS_TAG_RE.match(t.lower()) or
+            (ubuntu and re.fullmatch(r"[0-9]{2}\.(04|10)", t))]
 
 
-TAG_FAMILY_ALIAS = {"deb": "debian", "almalinux": "alma", "windows": "win", "archlinux": "arch"}
+TAG_CATEGORIES = ["environment", "os", "runtime", "manual", "vlan"]
+TAG_ORDER = TAG_CATEGORIES[:]
+RUNTIME_TAGS = {"docker", "podman"}
+TAG_COLORS_ENABLED = False  # legacy config/test compatibility
+TAG_COLOR_MODE = None  # implicit prompt on an interactive first run
+TAG_SORT_MODE = None  # implicit prompt on interactive full scans
+TAG_ORDER_SUPPORTED = True  # main detects actual Datacenter setting and policy
+TAG_COLORS_PRUNE = True
+TAG_VLAN = True  # vlanN tags from the NICs' access VLANs
+# Background and foreground RGB (explicitly configurable).
+TAG_COLOR_RULES = {
+    "prod": "003366:FFFFFF", "production": "003366:FFFFFF",
+    "prd": "003366:FFFFFF", "live": "003366:FFFFFF",
+    "stage": "7C3AED:FFFFFF", "staging": "7C3AED:FFFFFF",
+    "dev": "64748B:FFFFFF", "devel": "64748B:FFFFFF", "development": "64748B:FFFFFF",
+    "test": "FACC15:111827", "testing": "FACC15:111827", "training": "FACC15:111827",
+    "lab": "FACC15:111827", "demo": "FACC15:111827",
+    "sandbox": "FACC15:111827", "poc": "FACC15:111827",
+    "ubuntu*": "E95420:111827", "debian*": "A80030:FFFFFF", "deb1*": "A80030:FFFFFF",
+    "rhel*": "EE0000:000000", "win1*": "0078D4:FFFFFF",
+    "win2*": "0078D4:FFFFFF", "windows*": "0078D4:FFFFFF",
+    "alma*": "0069DA:FFFFFF", "rocky*": "10B981:111827",
+    "centos*": "932279:FFFFFF", "oracle*": "C74634:FFFFFF", "fedora*": "51A2DA:111827",
+    "sles*": "0C322C:FFFFFF", "opensuse*": "73BA25:111827", "alpine*": "0D597F:FFFFFF",
+    "arch": "1793D1:111827", "archlinux": "1793D1:111827", "nixos*": "5277C3:000000",
+    "gentoo": "54487A:FFFFFF", "freebsd*": "AB2B28:FFFFFF", "openbsd*": "F2CA30:111827",
+    "netbsd*": "FF6600:FFFFFF", "opnsense*": "D94F00:FFFFFF", "pfsense*": "1C1475:FFFFFF",
+    "linux": "334155:FFFFFF", "proxmox": "E57000:FFFFFF", "ansible": "FF5851:FFFFFF",
+    "docker": "2496ED:111827", "podman": "892CA0:FFFFFF",
+    "vlan*": "D1D5DB:1F2937",
+}
+
+VLAN_TAG_RE = re.compile(r"^vlan([1-9][0-9]{0,3})$", re.I)
+
+
+def vlan_tags(conf):
+    """Explicit NIC access VLANs and whether all NICs can be classified safely."""
+    vlans, complete = set(), True
+    nets = [v for k, v in conf.items() if NET_RE.match(k)]
+    for net in nets:
+        _, opts = parse_opts(net)
+        value = opts.get("tag", "")
+        if opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
+            complete = False
+            continue
+        vlans.add(int(value))
+    return vlans, bool(nets) and complete
+
+
+def normalized_tags(g, conf, exempt=False):
+    """Return canonical tags and one guided finding; keep manual tags stable."""
+    tags = parse_tags(conf.get("tags"))
+    det = g.detected if not exempt else None
+    expected = det.get("tag") if det else None
+    old_os = [t for t in tags if t == expected or t in os_tags(tags, det)]
+    env, manual, runtime, old_vlan = [], [], [], set()
+    for tag in tags:
+        match = VLAN_TAG_RE.fullmatch(tag)
+        if tag.lower() in PROD_TAGS | NONPROD_TAGS:
+            env.append(tag)
+        elif tag in old_os:
+            continue
+        elif tag.lower() in RUNTIME_TAGS:
+            runtime.append(tag)
+        elif match and int(match.group(1)) <= 4094:
+            old_vlan.add(int(match.group(1)))
+        else:
+            manual.append(tag)
+    os_part = [expected] if expected else old_os
+    docker = getattr(g, "docker", None)
+    if docker is True:
+        runtime = ["docker"] + [t for t in runtime if t.lower() != "docker"]
+    if getattr(g, "podman", None) is True:
+        runtime = [t for t in runtime if t.lower() != "podman"] + ["podman"]
+    runtime.sort(key=lambda t: t.lower())
+    # A missing binary, stopped or inaccessible guest is not proof of no runtime.
+    detected_vlan, complete = vlan_tags(conf) if TAG_VLAN else (set(), False)
+    new_vlan = detected_vlan if complete else old_vlan | detected_vlan
+    groups = {"environment": env, "os": os_part, "runtime": runtime,
+              "manual": manual, "vlan": ["vlan%d" % v for v in sorted(new_vlan)]}
+    new = [tag for category in TAG_ORDER for tag in groups[category]]
+    if not TAG_ORDER_SUPPORTED:
+        # Keep retained tags in their existing relative order; append new
+        # detected tags. PVE may sort on write, so don't request reorder-only fixes.
+        remaining = list(new)
+        retained = []
+        for tag in tags:
+            if tag in remaining:
+                retained.append(tag)
+                remaining.remove(tag)
+        new = retained + remaining
+    if new == tags:
+        return tags, None
+    if expected and old_os != [expected]:
+        sev, msg = (tag_mismatch(old_os, expected, det["label"]) if old_os else
+                    (OPT, "OS tag missing -> '%s'" % expected))
+    else:
+        sev, msg = OPT, "Tag order differs from canonical order"
+        if docker is True and "docker" not in tags:
+            msg = "Docker runtime tag missing or noncanonical -> docker"
+        if getattr(g, "podman", None) is True and "podman" not in tags:
+            msg = "Podman runtime tag missing or noncanonical -> podman"
+        if detected_vlan - old_vlan:
+            msg = "VLAN tag(s) missing -> %s" % ",".join("vlan%d" % v for v in sorted(detected_vlan - old_vlan))
+        elif complete and old_vlan - detected_vlan:
+            msg = "VLAN tags do not match configured access VLANs"
+    return new, (sev, msg)
+
+
+
+def color_rule(tag):
+    """Exact overrides precede wildcards; longest literal prefix then lexical tie-break."""
+    t = tag.lower()
+    if t in TAG_COLOR_RULES:
+        return TAG_COLOR_RULES[t]
+    patterns = [p for p in TAG_COLOR_RULES if ("*" in p or "?" in p)
+                and fnmatch.fnmatchcase(t, p)]
+    if patterns:
+        patterns.sort(key=lambda p: (-len(re.split(r"[*?]", p, maxsplit=1)[0]), p))
+        return TAG_COLOR_RULES[patterns[0]]
+    return None
+
+
+def color_plan(options, tags, prune=False):
+    """Preserve unrelated tag-style properties and all unmanaged color entries.
+    Unknown or malformed formats fail closed."""
+    if not isinstance(options, dict):
+        raise ValueError("unexpected cluster options format")
+    style = tag_style_string(options.get("tag-style", ""))
+    fields, colors, index, order_index = [], {}, None, None
+    for field in style.split(",") if style else []:
+        if "=" not in field:
+            raise ValueError("unknown tag-style property")
+        key, val = field.split("=", 1)
+        if key == "ordering":
+            if order_index is not None or val not in ("config", "alphabetical"):
+                raise ValueError("unsupported tag ordering")
+            order_index = len(fields)
+        if key == "color-map":
+            if index is not None:
+                raise ValueError("duplicate color-map")
+            index = len(fields)
+            for entry in val.split(";") if val else []:
+                parts = entry.split(":")
+                if (len(parts) not in (2, 3) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[0])
+                        or any(not re.fullmatch(r"[0-9A-Fa-f]{6}", p) for p in parts[1:])
+                        or parts[0] in colors):
+                    raise ValueError("unsupported color-map entry")
+                colors[parts[0]] = ":".join(parts[1:])
+        fields.append(field)
+    changes = []
+    for tag in sorted(set(tags)):
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", tag):
+            continue
+        target = color_rule(tag)
+        if target and colors.get(tag, "").upper() != target:
+            changes.append((tag, colors.get(tag), target))
+            colors[tag] = target
+    if prune:
+        # Case-insensitive retention is conservative: never remove an override
+        # while any equivalent tag exists, even if an old spelling survives.
+        used = {tag.lower() for tag in tags}
+        for tag in sorted(colors):
+            if tag.lower() not in used and color_rule(tag):
+                changes.append((tag, colors.pop(tag), None))
+    if not changes:
+        return style, changes
+    field = "color-map=" + ";".join("%s:%s" % pair for pair in colors.items())
+    if not colors and index is not None:
+        del fields[index]
+    elif index is None and colors:
+        fields.append(field)
+    elif index is not None:
+        fields[index] = field
+    return ",".join(fields), changes
+
+
+def live_color_inventory():
+    """Full cluster inventory, including stopped guests, templates and pending tags.
+    Cross-check API identities against pmxcfs; fail closed for inaccessible nodes,
+    unidentified resources/configs, or an inventory change during the read."""
+    # Unfiltered cluster/resources includes both guests and node status. PVE's
+    # node entries use the same extract_node_stats as /nodes, so one Perl API
+    # process suffices. Older/incomplete responses may omit node entries;
+    # fall back to /nodes in that case, never on a reported offline node.
+    all_resources = pvesh("get", "/cluster/resources", timeout=15)
+    if not isinstance(all_resources, list) or any(not isinstance(r, dict) for r in all_resources):
+        raise ValueError("unavailable resource inventory")
+    nodes = [r for r in all_resources if r.get("type") == "node"]
+    resources = [r for r in all_resources if r.get("type") in CONF_DIRS]
+    if any(r.get("type") not in {"node", "qemu", "lxc", "storage", "pool", "sdn", "network"}
+           for r in all_resources):
+        raise ValueError("unknown cluster resource type")
+    if not nodes:
+        nodes = pvesh("get", "/nodes", timeout=15)
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("unavailable node inventory")
+    names = set()
+    for node in nodes:
+        if (not isinstance(node, dict) or node.get("status") != "online" or
+                not isinstance(node.get("node"), str) or node["node"] in names):
+            raise ValueError("offline or ambiguous cluster node")
+        names.add(node["node"])
+    if names != set(cluster_nodes()):
+        raise ValueError("API and local node inventories differ")
+    if not isinstance(resources, list):
+        raise ValueError("unavailable guest inventory")
+    identities = set()
+    for r in resources:
+        if (not isinstance(r, dict) or r.get("type") not in CONF_DIRS or
+                r.get("node") not in names or type(r.get("vmid")) is not int):
+            raise ValueError("unknown guest identity")
+        identity = (r["node"], r["type"], r["vmid"])
+        if identity in identities:
+            raise ValueError("duplicate guest identity")
+        identities.add(identity)
+    if len({i[2] for i in identities}) != len(identities):
+        raise ValueError("ambiguous guest identity")
+    local = local_color_inventory()
+    if local[0] != identities:
+        raise ValueError("API and local guest inventories differ")
+    return local
+
+
+def tag_style_string(style):
+    """PVE GET returns a parsed property hash; PUT accepts the property string."""
+    if isinstance(style, str):
+        fields = style.split(",") if style else []
+    elif isinstance(style, dict):
+        fields = []
+        for key, value in style.items():
+            if key == "case-sensitive" and type(value) in (bool, int) and value in (0, 1):
+                value = str(int(value))
+            if not isinstance(value, str) or not isinstance(key, str):
+                raise ValueError("unexpected tag-style property type")
+            fields.append(key + "=" + value)
+    else:
+        raise ValueError("unexpected tag-style format")
+    seen = set()
+    for field in fields:
+        key, sep, value = field.partition("=")
+        if (not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in seen
+                or "," in value or "\n" in value or "\r" in value):
+            raise ValueError("unknown or duplicate tag-style property")
+        seen.add(key)
+    return ",".join(fields)
+
+
+def ordering_configured(style):
+    return "ordering=config" in tag_style_string(style).split(",")
+
+
+def tag_style_semantic(style):
+    fields = dict(field.split("=", 1) for field in tag_style_string(style).split(",") if field)
+    if "color-map" in fields:
+        fields["color-map"] = sorted(fields["color-map"].split(";"))
+    return fields
+
+
+def local_tag_style():
+    """Cheap pmxcfs snapshot, including unrelated Datacenter settings for race checks."""
+    try:
+        raw = _pve_text("datacenter.cfg")
+    except FileNotFoundError:
+        raw = None
+    style = None
+    for line in (raw or "").splitlines():
+        if line.startswith("tag-style:"):
+            if style is not None:
+                raise ValueError("duplicate tag-style in datacenter.cfg")
+            style = tag_style_string(line.split(":", 1)[1].strip())
+    return raw, style or ""
+
+
+def local_tag_order_supported():
+    try:
+        return ordering_configured(local_tag_style()[1])
+    except (OSError, ValueError):
+        return False
+
+
+def local_color_inventory():
+    """Read pmxcfs membership and every current/pending guest config, no API startup.
+    A standalone member list lacks cluster/nodelist. A cluster must be quorate and
+    all configured nodes must be explicitly online."""
+    member_raw = _pve_text(".members")
+    members = json.loads(member_raw)
+    names = set(cluster_nodes())
+    local = members["nodename"]
+    if not isinstance(local, str) or local not in names:
+        raise ValueError("unknown local member")
+    if "cluster" in members or "nodelist" in members:
+        cluster = members["cluster"]
+        nodelist = members["nodelist"]
+        if (not isinstance(nodelist, dict) or set(nodelist) != names or
+                cluster.get("quorate") != 1 or cluster.get("nodes") != len(names) or
+                any(not isinstance(node, dict) or node.get("online") != 1
+                    for node in nodelist.values())):
+            raise ValueError("offline, nonquorate or ambiguous cluster membership")
+    elif names != {local} or os.path.exists(os.path.join(PVE_DIR, "corosync.conf")):
+        raise ValueError("ambiguous standalone membership")
+    raw = _pve_text(".vmlist")
+    ids = json.loads(raw)["ids"]
+    if not isinstance(ids, dict):
+        raise ValueError("invalid guest inventory")
+    identities = set()
+    for vmid, entry in ids.items():
+        if (not re.fullmatch(r"[1-9][0-9]*", vmid) or not isinstance(entry, dict)
+                or entry.get("node") not in names or entry.get("type") not in CONF_DIRS):
+            raise ValueError("unknown guest identity")
+        identities.add((entry["node"], entry["type"], int(vmid)))
+    # Cross-check actual config paths, not just the current report (which excludes
+    # templates); any stale/extra/unreadable config blocks pruning and all writes.
+    listed = set()
+    for node in names:
+        for kind, subdir in CONF_DIRS.items():
+            path = os.path.join(PVE_DIR, "nodes", node, subdir)
+            try:
+                entries = os.listdir(path)
+            except FileNotFoundError:
+                continue
+            for name in entries:
+                match = re.fullmatch(r"([1-9][0-9]*)\.conf", name)
+                if match:
+                    listed.add((node, kind, int(match.group(1))))
+    if listed != identities:
+        raise ValueError("pmxcfs guest inventory and config files differ")
+    tags = set()
+    for node, kind, vmid in sorted(identities):
+        cur, pending, _ = read_conf_file(node, vmid, kind)
+        if not cur:
+            raise ValueError("empty guest config")
+        for conf in (cur, pending):
+            for tag in parse_tags(conf.get("tags")):
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", tag):
+                    raise ValueError("unknown guest tag format")
+                tags.add(tag)
+    if _pve_text(".vmlist") != raw or _pve_text(".members") != member_raw:
+        raise ValueError("guest inventory or cluster membership changed during scan")
+    return frozenset(identities), frozenset(tags)
+
+
+def verify_tag_style_write(inventory, local_snapshot):
+    """Expensive API checks only after a real mutation has been authorized."""
+    # These are independent read-only GETs. Overlap Perl process startup, then
+    # wait for both and re-read local state before any write.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inventory_future = pool.submit(live_color_inventory)
+        options_future = pool.submit(pvesh, "get", "/cluster/options", timeout=15)
+        api_inventory = inventory_future.result()
+        options = options_future.result()
+    if api_inventory != inventory:
+        raise ValueError("guest inventory or tags changed; aborting, re-run qmlint")
+    if not isinstance(options, dict):
+        raise ValueError("unexpected cluster options format")
+    if tag_style_semantic(options.get("tag-style", "")) != tag_style_semantic(local_snapshot[1]):
+        raise ValueError("API and local tag-style differ; aborting, re-run qmlint")
+    # Repeat cheap local membership/style snapshots as late as possible.
+    if local_color_inventory() != inventory or local_tag_style() != local_snapshot:
+        raise ValueError("guest inventory or Datacenter options changed; aborting, re-run qmlint")
+    return options
+
+
+def verify_tag_style_persisted(observed, expected):
+    """Require both the API and pmxcfs to reflect the exact intended style.
+    A later concurrent edit is still possible; never retry or overwrite it."""
+    if (not isinstance(observed, dict) or
+            tag_style_semantic(observed.get("tag-style", "")) != tag_style_semantic(expected)):
+        raise ValueError("API post-write tag-style verification failed")
+    if tag_style_semantic(local_tag_style()[1]) != tag_style_semantic(expected):
+        raise ValueError("local pmxcfs tag-style differs after write; inspect Datacenter options")
+
+
+def save_tag_policy(path, section, key, mode):
+    # Only called after an explicit permanent policy choice.
+    try:
+        before, content = read_config_snapshot(path)
+        text = CONFIG_TEMPLATE if content is None else content.decode("utf-8")
+        parser = _cfgparser()
+        parser.read_string(text)
+        updated = set_keys(text, section, {key: mode})
+        parser = _cfgparser()
+        parser.read_string(updated)
+        replace_config_snapshot(path, before, content, updated.encode("utf-8"), new_mode=0o600)
+        print("Saved [%s] %s=%s to %s" % (section, key, mode, path))
+        return True
+    except (OSError, ValueError, UnicodeError, configparser.Error) as exc:
+        print(paint("Could not save tag policy: %s" % exc, OPT))
+        return False
+
+
+def save_color_mode(path, mode):
+    return save_tag_policy(path, "tag_colors", "mode", mode)
+
+
+def check_cluster_sorting(guests, interactive, path, verbose=False):
+    """Independent sort policy; never changes Datacenter ordering without confirmation."""
+    global TAG_ORDER_SUPPORTED, TAG_SORT_MODE
+    if TAG_SORT_MODE == "off":
+        TAG_ORDER_SUPPORTED = False
+        return
+    # The report may have been collected just before someone reset Datacenter
+    # ordering. Re-read the local setting before suppressing the proposal.
+    TAG_ORDER_SUPPORTED = local_tag_order_supported()
+    if TAG_ORDER_SUPPORTED:
+        return
+    if not interactive:
+        if TAG_SORT_MODE == "on":
+            print()
+            print(paint("Tag sorting: PVE ordering is alphabetical; order-only fixes skipped. "
+                        "Run qmlint interactively to enable configuration ordering.", OPT))
+        return
+    try:
+        if any(g.error or not g.cur or g.source == "offline" for g in guests):
+            raise ValueError("incomplete guest inventory")
+        inventory = local_color_inventory()
+        local_snapshot = local_tag_style()
+        style = local_snapshot[1]
+        if ordering_configured(style):
+            TAG_ORDER_SUPPORTED = True
+            return
+        # Parse independently of color rules; never touch color overrides.
+        fields = style.split(",") if style else []
+        if any("=" not in field for field in fields):
+            raise ValueError("unsupported tag-style format")
+        order_fields = [i for i, f in enumerate(fields) if f.startswith("ordering=")]
+        if len(order_fields) > 1 or (order_fields and fields[order_fields[0]] != "ordering=alphabetical"):
+            raise ValueError("unsupported tag-style ordering")
+        if order_fields:
+            fields[order_fields[0]] = "ordering=config"
+        else:
+            fields.append("ordering=config")
+        new_style = ",".join(fields)
+        print()
+        print(paint("Tag sorting: PVE currently sorts tags alphabetically. "
+                    "Enable configuration ordering to preserve qmlint's category order.", OPT))
+        print("Cluster-wide: affects all users and nodes.")
+        choice = read_key("Enable sorting? y=enable and remember, o=disable checks, N=skip: ", "yon", "n")
+        if choice == "o":
+            if save_tag_policy(path, "tags", "sorting", "off"):
+                TAG_SORT_MODE = "off"
+            return
+        if choice != "y":
+            return
+        options = verify_tag_style_write(inventory, local_snapshot)
+        params = {"tag-style": new_style}
+        if isinstance(options.get("digest"), str) and options["digest"]:
+            params["digest"] = options["digest"]
+        else:
+            print("No API digest; avoid concurrent Datacenter edits.")
+        previous_order = "alphabetical" if order_fields else "(default: alphabetical)"
+        print("Previous tag style: ordering=%s" % previous_order)
+        if verbose:
+            print("Previous full tag-style (recovery): %s" % (style or "(unset)"))
+        pvesh("set", "/cluster/options", params)
+        observed = pvesh("get", "/cluster/options", timeout=15)
+        verify_tag_style_persisted(observed, new_style)
+        TAG_ORDER_SUPPORTED = True
+        if save_tag_policy(path, "tags", "sorting", "on"):
+            TAG_SORT_MODE = "on"
+        print(paint("Tag sorting: configuration ordering verified", OK))
+    except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
+        print(paint("Tag sorting: skipped or failed (%s)" % exc, OPT))
+
+
+def check_cluster_colors(guests, fix=False, confirm=None,
+                         auto=False, config_path=None, mode=None, verbose=False):
+    """One cluster style finding; no guest changes."""
+    global TAG_COLOR_MODE
+    if any(g.error or not g.cur or g.source == "offline" for g in guests):
+        print(paint("Tag colors: skipped (incomplete guest inventory)", OPT))
+        return False
+    try:
+        inventory = local_color_inventory()
+        tags = inventory[1]
+        local_snapshot = local_tag_style()
+        new_style, changes = color_plan({"tag-style": local_snapshot[1]}, tags, prune=TAG_COLORS_PRUNE)
+        if not changes:
+            if not auto:
+                print(paint("Tag colors: compliant", OK))
+            return True
+        quiet_auto = auto and not verbose
+        print()
+        if not quiet_auto:
+            print(paint("Tag colors: %d optional cluster change(s)" % len(changes), OPT))
+            for tag, old, new in changes:
+                action = "Remove unused" if new is None else "Add" if old is None else "Recolor"
+                print("  %s %s: %s → %s" % (action, tag, old or "(default)", new or "(default)"))
+        if not (fix or auto):
+            return False
+        if not quiet_auto:
+            print("Cluster-wide tag-style update; ensure no concurrent Datacenter tag-style or guest tag edits.")
+        remember_auto = False
+        if not auto:
+            if config_path and mode == "prompt" and confirm is None:
+                choice = read_key("Apply tag style? y=apply once, a=apply and auto in future, "
+                                  "o=turn off, N=skip: ", "yaon", "n")
+                if choice == "o":
+                    if save_color_mode(config_path, "off"):
+                        TAG_COLOR_MODE = "off"
+                    return False
+                if choice not in ("y", "a"):
+                    return False
+                remember_auto = choice == "a"
+            else:
+                asker = confirm or ask_key
+                if asker("Apply only these tag colors? [y/N] ") != "y":
+                    return False
+        with ActionSpinner('Applying tag color changes…', enabled=quiet_auto):
+            fresh = verify_tag_style_write(inventory, local_snapshot)
+            params = {"tag-style": new_style} if new_style else {"delete": "tag-style"}
+            # Only pass a digest when the API actually returns one. Older APIs expose
+            # no CAS token; the re-read detects observable races but is not atomic.
+            if isinstance(fresh.get("digest"), str) and fresh["digest"]:
+                params["digest"] = fresh["digest"]
+            elif not quiet_auto:
+                print("No API digest; re-read verified, but update is not atomic against other admins.")
+            if verbose:
+                print("Previous full tag-style (recovery): %s" % (local_snapshot[1] or "(unset)"))
+            pvesh("set", "/cluster/options", params)
+            observed = pvesh("get", "/cluster/options", timeout=15)
+            verify_tag_style_persisted(observed, new_style)
+            if color_plan(observed, tags, prune=TAG_COLORS_PRUNE)[1]:
+                raise ValueError("post-write color plan still differs; inspect Datacenter options")
+        if auto:
+            added = sum(old is None for _, old, new in changes)
+            recolored = sum(old is not None and new is not None for _, old, new in changes)
+            removed = sum(new is None for _, old, new in changes)
+            print(paint("✓ Tag colors synchronized (%d added, %d recolored, %d removed)"
+                        % (added, recolored, removed), OK))
+        else:
+            print(paint("Tag colors: verified", OK))
+        if remember_auto and save_color_mode(config_path, "auto"):
+            TAG_COLOR_MODE = "auto"
+        return True
+    except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
+        print(paint("Tag colors: skipped or failed (%s)" % exc, OPT))
+        return False
+
+
+TAG_FAMILY_ALIAS = {"ol": "oracle", "oraclelinux": "oracle", "deb": "debian", "almalinux": "alma", "windows": "win", "archlinux": "arch"}
 
 
 def _tag_family(t):
@@ -629,11 +1176,16 @@ def _tag_family(t):
 
 
 def tag_mismatch(otags, exp_tag, label):
-    """(severity, message) when the OS tags differ from the expected one: only the
-    version missing (debian instead of debian13) is optional, anything else is wrong."""
+    """(severity, message) when the OS tags differ from the expected one. Optional: the
+    version is missing (debian -> debian13) or only the minor version differs (rhel9 or
+    rhel9.3 -> rhel9.4, i.e. after an update). Anything else is wrong."""
     txt = ",".join(otags)
     if all(not re.search(r"\d", t) and _tag_family(t) == _tag_family(exp_tag) for t in otags):
         return OPT, "OS tag '%s' without version -> '%s'" % (txt, exp_tag)
+    major = re.search(r"\d+(?=\.\d)", exp_tag)          # only for major.minor tags
+    if major and all(_tag_family(t) == _tag_family(exp_tag) and
+                     re.findall(r"\d+", t)[:1] in ([], [major.group()]) for t in otags):
+        return OPT, "OS tag '%s': minor version differs from %s -> '%s'" % (txt, label, exp_tag)
     return BAD, "OS tag '%s' does not match %s -> '%s'" % (txt, label, exp_tag)
 
 
@@ -712,8 +1264,18 @@ def _date(s):
 # Guest OS detection (QEMU guest agent)
 # --------------------------------------------------------------------------
 
+def tag_name(rule, major, minor):
+    """OS tag from a [tag_format] rule; '.{minor}' is dropped if the guest reports none."""
+    if not minor:
+        rule = re.sub(r"[._-]?\{minor\}", "", rule)
+    return rule.format(major=major, minor=minor)
+
+
 def detect_os(info):
-    if not info:
+    if (not isinstance(info, dict) or not info or any(
+            info.get(key) is not None and not isinstance(info[key], str)
+            for key in ("id", "name", "pretty-name", "version", "version-id",
+                        "kernel-release", "variant-id", "variant"))):
         return None
     oid = (info.get("id") or "").lower()
     names = " ".join(str(info.get(k, "")) for k in ("name", "pretty-name", "version"))
@@ -754,7 +1316,7 @@ def detect_os(info):
             "id": oid, "major": major,
             "ostype": "l26" if fam == "linux" else "other",
             "eol": _date(EOL_DATES.get((oid, major))),
-            "tag": rule.format(major=major, minor=minor) if rule and major else None}
+            "tag": tag_name(rule, major, minor) if rule and major else None}
 
 
 # --------------------------------------------------------------------------
@@ -1035,6 +1597,8 @@ class VM(object):
         self.agent_version = None
         self.agent_state = "n/a"  # up / down / off / n/a
         self.osinfo = None        # raw guest-get-osinfo answer
+        self.docker = None        # installed runtime, None if not checked
+        self.podman = None
         self.detected = None
         self.source = None        # how runtime data was collected: local / ssh / api / offline
         self.backup_jobs = []
@@ -1115,7 +1679,7 @@ CT_SYSTEMD = {"debian": 12, "ubuntu": 22, "fedora": 0, "arch": 0, "rhel": 9, "ro
               "opensuse-tumbleweed": 0, "sles": 15}
 TAG_OS_ID = [("debian", "debian"), ("deb", "debian"), ("ubuntu", "ubuntu"), ("rhel", "rhel"),
              ("rocky", "rocky"), ("almalinux", "almalinux"), ("alma", "almalinux"),
-             ("centos", "centos"), ("ol", "ol"), ("fedora", "fedora"), ("alpine", "alpine"),
+             ("centos", "centos"), ("ol", "ol"), ("oracle", "ol"), ("fedora", "fedora"), ("alpine", "alpine"),
              ("archlinux", "arch"), ("arch", "arch")]
 MP_RE = re.compile(r"^mp(\d+)$")
 
@@ -1141,6 +1705,7 @@ class CT(VM):
         self.raw = []                 # raw lxc.* lines (key, value) of the current config
         self.os_source = None         # proc (running CT) / disk (stopped CT on ZFS)
         self.docker = None            # dockerd found inside (None = could not look)
+        self.podman = None            # podman executable found, not proof of running workloads
 
     @property
     def family(self):
@@ -1431,36 +1996,131 @@ class QgaError(Exception):
     pass
 
 
-def qga_call(vmid, command, timeout=0.8):
-    """Talk to the guest agent socket directly (local node only)."""
+QGA_MAX_RESPONSE = 256 * 1024  # total bytes across sync + command response
+
+
+def qga_call(vmid, command, timeout=0.8, arguments=None, deadline=None):
+    """Local QGA transport: bounded bytes and absolute monotonic deadline."""
+    stop = time.monotonic() + timeout
+    if deadline is not None:
+        stop = min(stop, deadline)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    try:
-        s.connect(QGA_SOCK % vmid)
-        f = s.makefile("rb")
-        sync = random.randint(1, 2 ** 31 - 1)
-        s.sendall((json.dumps({"execute": "guest-sync", "arguments": {"id": sync}}) + "\n")
-                  .encode())
-        while True:  # skip stale replies until our sync id comes back
-            line = f.readline()
-            if not line:
+    buffer = bytearray()
+    received = 0
+
+    def limit():
+        remaining = stop - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("QGA request deadline")
+        s.settimeout(remaining)
+
+    def send(message):
+        limit()
+        s.sendall((json.dumps(message) + "\n").encode())
+        limit()
+
+    def reply():
+        nonlocal received
+        while True:
+            limit()
+            end = buffer.find(b"\n")
+            if end >= 0:
+                line = bytes(buffer[:end]).lstrip(b"\xff")
+                del buffer[:end+1]
+                try:
+                    result = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeError, RecursionError):
+                    raise QgaError("malformed QGA JSON response")
+                if not isinstance(result, dict):
+                    raise QgaError("unexpected QGA response type")
+                return result
+            if received >= QGA_MAX_RESPONSE:
+                raise QgaError("QGA response exceeds byte limit")
+            chunk = s.recv(min(4096, QGA_MAX_RESPONSE - received))
+            if not chunk:
                 raise OSError("agent socket closed")
-            try:
-                r = json.loads(line.decode("utf-8", "replace").strip().lstrip("\xff"))
-            except ValueError:
-                continue
-            if r.get("return") == sync:
+            received += len(chunk)
+            buffer.extend(chunk)
+
+    def returned(result):
+        if "error" in result:
+            error = result["error"]
+            desc = error.get("desc") if isinstance(error, dict) else None
+            raise QgaError(desc[:512] if isinstance(desc, str) else "invalid QGA error response")
+        if "return" not in result:
+            raise QgaError("missing QGA return value")
+        return result["return"]
+
+    try:
+        limit()
+        s.connect(QGA_SOCK % vmid)
+        sync = random.randint(1, 2 ** 31 - 1)
+        send({"execute": "guest-sync", "arguments": {"id": sync}})
+        while True:  # skip valid stale replies; byte and time limits still apply
+            r = reply()
+            if type(r.get("return")) is int and r["return"] == sync:
                 break
-        s.sendall((json.dumps({"execute": command}) + "\n").encode())
-        line = f.readline()
-        if not line:
-            raise OSError("agent socket closed")
-        r = json.loads(line.decode("utf-8", "replace"))
-        if "error" in r:
-            raise QgaError((r["error"] or {}).get("desc", "error"))
-        return r.get("return")
+        req = {"execute": command}
+        if arguments is not None:
+            req["arguments"] = arguments
+        send(req)
+        value = returned(reply())
+        if command in ("guest-get-osinfo", "guest-info", "guest-exec", "guest-exec-status"):
+            if not isinstance(value, dict):
+                raise QgaError("unexpected QGA command result type")
+            if command == "guest-get-osinfo" and any(
+                    value.get(key) is not None and not isinstance(value[key], str)
+                    for key in ("id", "name", "pretty-name", "version", "version-id",
+                                "kernel-release", "variant-id", "variant")):
+                raise QgaError("unexpected QGA OS information field type")
+            if command == "guest-info" and value.get("version") is not None and not isinstance(value["version"], str):
+                raise QgaError("unexpected QGA agent version type")
+        limit()
+        return value
     finally:
         s.close()
+
+
+# One constant probe; no guest tags, names, configuration or user input enter the command.
+# Shell built-ins only, no Docker/Podman subprocess, no output, no writes.
+VM_RUNTIME_SCRIPT = (
+    "d=0; p=0; "
+    "for f in /usr/bin/dockerd /usr/sbin/dockerd /usr/local/bin/dockerd; "
+    'do [ -x "$f" ] && d=1; done; '
+    "for f in /usr/bin/podman /usr/sbin/podman /usr/local/bin/podman; "
+    'do [ -x "$f" ] && p=2; done; exit $((d+p))')
+VM_RUNTIME_TIMEOUT = 0.8
+
+
+def probe_vm_runtime(vm, ctx):
+    """Bounded read-only QGA guest-exec on local/SSH collector; unknown on failure."""
+    if (not ctx.get("vm_runtime", False) or ctx.get("no_agent") or
+            vm.error or vm.status != "running" or vm.agent_state != "up" or
+            not vm.detected or vm.detected.get("family") != "linux" or
+            vm.node != ctx["local"] or not os.path.exists(QGA_SOCK % vm.vmid)):
+        return
+    deadline = time.monotonic() + VM_RUNTIME_TIMEOUT
+    try:
+        launched = qga_call(vm.vmid, "guest-exec", arguments={
+            "path": "/bin/sh", "arg": ["-c", VM_RUNTIME_SCRIPT], "capture-output": False},
+            deadline=deadline)
+        pid = launched.get("pid") if isinstance(launched, dict) else None
+        if type(pid) is not int or pid <= 0:
+            return
+        while time.monotonic() < deadline:
+            status = qga_call(vm.vmid, "guest-exec-status", arguments={"pid": pid},
+                              deadline=deadline)
+            if not isinstance(status, dict) or type(status.get("exited")) is not bool:
+                return
+            if status.get("exited") is True:
+                exitcode = status.get("exitcode")
+                if type(exitcode) is int and 0 <= exitcode <= 3:
+                    vm.docker, vm.podman = bool(exitcode & 1), bool(exitcode & 2)
+                return
+            time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+    except (QgaError, OSError, ValueError, socket.timeout):
+        pass
+
 
 
 def query_agent(vm, ctx):
@@ -1618,6 +2278,7 @@ def load_runtime(vm, ctx):
         vm.agent_state = "off"
     elif not ctx["no_agent"]:
         query_agent(vm, ctx)
+        probe_vm_runtime(vm, ctx)
 
 
 # --------------------------------------------------------------------------
@@ -1628,6 +2289,7 @@ CGROUP_DIR = os.environ.get("QMLINT_CGROUP_DIR", "/sys/fs/cgroup/lxc")   # test 
 PROC_DIR = os.environ.get("QMLINT_PROC_DIR", "/proc")                   # test override
 FS_PREFIX = os.environ.get("QMLINT_FS_PREFIX", "")                      # test override
 DOCKERD = ("usr/bin/dockerd", "usr/sbin/dockerd", "usr/local/bin/dockerd")
+PODMAN = ("usr/bin/podman", "usr/sbin/podman", "usr/local/bin/podman")
 
 
 def _lxc_info(vmid, opt):
@@ -1738,6 +2400,7 @@ def inspect_ct(ct, storages):
                     ct.osinfo = parse_os_release(f.read())
                 break
         ct.docker = any(os.path.exists(in_root(root, d) or "/nonexistent") for d in DOCKERD)
+        ct.podman = any(os.path.exists(in_root(root, d) or "/nonexistent") for d in PODMAN)
         ct.os_source = src
     except OSError:
         pass
@@ -1773,7 +2436,7 @@ LEGACY_CPUS = ("kvm64", "qemu64", "kvm32", "qemu32")
 NESTED_TAGS = {"nested"}
 NESTED_FLAGS = ("+nested-virt", "+vmx", "+svm")
 RHEL_IDS = {"rhel", "rocky", "almalinux", "centos", "ol"}
-RHEL_TAG_RE = re.compile(r"^(rhel|rocky|alma|almalinux|centos|ol)(\d+)$")
+RHEL_TAG_RE = re.compile(r"^(rhel|rocky|alma|almalinux|centos|ol|oracle|oraclelinux)(\d+)(?:\.\d+)?$")
 CPUINFO = os.environ.get("QMLINT_CPUINFO", "/proc/cpuinfo")       # test override
 CPU_CACHE_TTL = 24 * 3600
 
@@ -2073,7 +2736,7 @@ def backup_jobs_for(vm, jobs):
 # --------------------------------------------------------------------------
 
 COLLECT_MARK = "QMLINT-COLLECT "
-COLLECT_CFG = {"ssh": True}
+COLLECT_CFG = {"ssh": True, "vm_runtime": False}
 SSH_CONNECT_TIMEOUT = 3
 SSH_TIMEOUT = 90
 
@@ -2085,7 +2748,8 @@ def collect_node(spec):
         storages = dict((s["storage"], s) for s in read_storages())
     except (OSError, ValueError):
         storages = {}
-    ctx = {"jobs": [], "no_agent": spec.get("no_agent"), "local": node}
+    ctx = {"jobs": [], "no_agent": spec.get("no_agent"), "local": node,
+           "vm_runtime": spec.get("vm_runtime", False)}
     out = {"version": __version__, "vms": {}, "cts": {}, "media": {}, "cpu": None}
 
     known = spec.get("status") or {}        # status the main side already has (API)
@@ -2101,7 +2765,8 @@ def collect_node(spec):
         out["vms"][str(vmid)] = {
             "status": vm.status, "qemu_outdated": vm.qemu_outdated,
             "balloon_active": vm.balloon_active, "agent_state": vm.agent_state,
-            "osinfo": vm.osinfo, "agent_version": vm.agent_version}
+            "osinfo": vm.osinfo, "agent_version": vm.agent_version,
+            "docker": vm.docker, "podman": vm.podman}
 
     def ct_task(vmid):
         ct = CT({"vmid": vmid, "node": node})
@@ -2112,7 +2777,7 @@ def collect_node(spec):
             return
         inspect_ct(ct, storages)
         out["cts"][str(vmid)] = {"status": ct.status, "osinfo": ct.osinfo,
-                                 "os_source": ct.os_source, "docker": ct.docker}
+                                 "os_source": ct.os_source, "docker": ct.docker, "podman": ct.podman}
 
     probe = MediaProbe(storages, {}, local=node, refresh=True)
 
@@ -2230,7 +2895,8 @@ def gather(args, only_ids=None, progress=None, select=None):
         P.done("status", "local processes · %d guests" % len(wanted))
     storages = dict((s["storage"], s) for s in sto)
     ha = read_ha()
-    ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local}
+    ctx = {"jobs": jobs, "no_agent": args.no_agent, "local": local,
+           "vm_runtime": COLLECT_CFG["vm_runtime"]}
 
     cli = {}
     for opt, kind in ((args.ssd_storage, "ssd"), (args.hdd_storage, "hdd")):
@@ -2341,8 +3007,10 @@ def gather(args, only_ids=None, progress=None, select=None):
                     g.balloon_active = d.get("balloon_active")
                     g.agent_state = d.get("agent_state") or "n/a"
                     g.agent_version = d.get("agent_version")
+                    g.docker, g.podman = d.get("docker"), d.get("podman")
                 else:
                     g.os_source, g.docker = d.get("os_source"), d.get("docker")
+                    g.podman = d.get("podman")
             g.source = "ssh"
             P.tick("node:" + n)
         for sid, (m, note) in (data.get("media") or {}).items():
@@ -2358,6 +3026,7 @@ def gather(args, only_ids=None, progress=None, select=None):
         if use_ssh:
             for n in remote:
                 spec = {"node": n, "no_agent": bool(args.no_agent),
+                        "vm_runtime": COLLECT_CFG["vm_runtime"],
                         "vms": [g.vmid for g in vms if g.node == n],
                         "cts": [g.vmid for g in cts if g.node == n],
                         "media": sorted(s for (pn, s) in pairs if pn == n and probe.needs(pn, s)),
@@ -2454,6 +3123,40 @@ def print_collected(probe):
 # --------------------------------------------------------------------------
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+class ActionSpinner:
+    """One-line terminal spinner using the same frames as collection progress.
+    Only presentation runs in a thread; the actual mutation stays synchronous."""
+    def __init__(self, label, enabled=True):
+        self.label = label
+        self.enabled = enabled and sys.stdout.isatty()
+        self.stop_event = None
+        self.thread = None
+
+    def _draw(self, frame):
+        sys.stdout.write("\r\x1b[2K" + paint(SPIN[frame % len(SPIN)], "hdr") + " " + self.label)
+        sys.stdout.flush()
+
+    def __enter__(self):
+        if self.enabled:
+            self.stop_event = threading.Event()
+            self._draw(0)
+            def spin():
+                frame = 1
+                while not self.stop_event.wait(0.1):
+                    self._draw(frame)
+                    frame += 1
+            self.thread = threading.Thread(target=spin)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.thread is not None:
+            self.stop_event.set()
+            self.thread.join()
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
 
 
 class Progress(object):
@@ -2755,24 +3458,14 @@ def evaluate(vm, conf, storages, live_agent):
     else:
         cells["ostype"] = C(ot, OK if det else PLAIN)
 
-    # OS tag
-    otags = os_tags(parse_tags(conf.get("tags")))
-    txt = ",".join(otags) or "–"
-    exp_tag = det.get("tag") if det else None
-    if exp_tag and not exempt:
-        if otags == [exp_tag]:
-            cells["tag"] = C(txt, OK)
-        elif not otags:
-            cells["tag"] = C("–", OPT)
-            ck[0] = "tag"
-            add(OPT, "OS tag missing -> '%s'" % exp_tag)
-        else:
-            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
-            cells["tag"] = C(txt, sev)
-            ck[0] = "tag"
-            add(sev, msg)
-    else:
-        cells["tag"] = C(txt, PLAIN if otags else NA)
+    # OS / runtime / VLAN tags and their canonical order
+    otags = os_tags(parse_tags(conf.get("tags")), det)
+    _, finding = normalized_tags(vm, conf, exempt)
+    cells["tag"] = C(",".join(otags) or "–", finding[0] if finding else
+                     (OK if det and det.get("tag") and not exempt else PLAIN if otags else NA))
+    if finding:
+        ck[0] = "tag"
+        add(*finding)
 
     # Machine
     base, ver, _ = parse_machine(conf.get("machine"))
@@ -3182,23 +3875,14 @@ def evaluate_ct(ct, conf, storages):
     else:
         cells["ostype"] = C(ot, OK if exp else PLAIN)
 
-    # OS tag
-    otags = os_tags(parse_tags(conf.get("tags")))
-    txt = ",".join(otags) or "–"
-    exp_tag = det.get("tag") if det else None
-    ck[0] = "tag"
-    if exp_tag and not unmanaged:
-        if otags == [exp_tag]:
-            cells["tag"] = C(txt, OK)
-        elif not otags:
-            cells["tag"] = C("–", OPT)
-            add(OPT, "OS tag missing -> '%s'" % exp_tag)
-        else:
-            sev, msg = tag_mismatch(otags, exp_tag, det["label"])
-            cells["tag"] = C(txt, sev)
-            add(sev, msg)
-    else:
-        cells["tag"] = C(txt, PLAIN if otags else NA)
+    # OS / runtime / VLAN tags and their canonical order
+    otags = os_tags(parse_tags(conf.get("tags")), det)
+    _, finding = normalized_tags(ct, conf, unmanaged)
+    cells["tag"] = C(",".join(otags) or "–", finding[0] if finding else
+                     (OK if det and det.get("tag") and not unmanaged else PLAIN if otags else NA))
+    if finding:
+        ck[0] = "tag"
+        add(*finding)
 
     # Unprivileged
     unpriv = conf.get("unprivileged") == "1"
@@ -3249,6 +3933,20 @@ def evaluate_ct(ct, conf, storages):
         cells["docker"] = C("?", NA)
     else:
         cells["docker"] = C("–", NA)
+
+    if getattr(ct, "podman", None) is True:
+        # Podman is daemonless and may be rootless: binary presence is not use.
+        # Do not impose Docker's keyctl requirement on it.
+        psev = OPT if not nesting else OK
+        if not nesting:
+            add(OPT, "Podman installed; review nesting if running nested workloads")
+        old = cells["docker"]
+        segs_runtime = old.segs if ct.docker else []
+        cells["docker"] = Cell(segs_runtime + [(" + " if segs_runtime else "", PLAIN),
+                                               ("Podman", psev)])
+    if ct.docker:
+        old = cells["docker"]
+        cells["docker"] = Cell([("Docker ", PLAIN)] + old.segs)
 
     # Mount points
     segs = []
@@ -3708,7 +4406,7 @@ def print_details(vm, probe):
 
 CT_COLUMNS = [("id", "ID"), ("name", "Name"), ("node", "Node"), ("state", "S"),
               ("os", "OS"), ("ostype", "OSType"), ("tag", "OS tag"), ("priv", "Priv"),
-              ("feat", "Features"), ("docker", "Docker"), ("mps", "Mounts"), ("raw", "Raw"),
+              ("feat", "Features"), ("docker", "Runtime"), ("mps", "Mounts"), ("raw", "Raw"),
               ("startup", "Startup"), ("onboot", "OnB"), ("snap", "Snap"), ("backup", "Bkp"),
               ("ha", "HA"), ("pending", "P"), ("result", "Result")]
 CT_HIDE_ORDER = ["startup", "feat", "raw", "snap", "ha", "ostype"]
@@ -4031,24 +4729,13 @@ def _feat_op(**want):
 
 
 def _tag_item(g, conf, add):
-    det = g.detected
     tags = parse_tags(conf.get("tags"))
-    otags = os_tags(tags)
-    if otags == [det["tag"]]:
+    new, finding = normalized_tags(g, conf, g.exempt)
+    if not finding:
         return
-    new, placed = [], False
-    for t in tags:
-        if t in otags:
-            if not placed:
-                new.append(det["tag"])
-                placed = True
-        else:
-            new.append(t)
-    if not placed:
-        new.append(det["tag"])
-    add("tag", tag_mismatch(otags, det["tag"], det["label"])[0] if otags else OPT,
-        "tags: %s → %s (%s)" % (";".join(tags) or "(none)", ";".join(new), det["label"]),
-        WHY["tag"] if otags else WHY["tag_missing"], _set_op("tags", ";".join(new)))
+    sev, msg = finding
+    add("tag", sev, "tags: %s → %s" % (";".join(tags) or "(none)", ";".join(new)),
+        msg, _set_op("tags", ";".join(new)), finding=msg)
 
 
 def _onboot_item(g, conf, add):
@@ -4172,7 +4859,7 @@ def plan_ct_items(ct, skip):
             add("ostype", BAD, "ostype: %s → %s (%s)" % (conf.get("ostype", "?"), exp,
                                                         det["label"]),
                 WHY["ct_ostype"], _set_op("ostype", exp))
-    if "tag" not in skip and det and det.get("tag") and not ct.unmanaged:
+    if "tag" not in skip:
         _tag_item(ct, conf, add)
     if "mpbackup" not in skip:
         for key, vol, opts, kind in ct_mounts(conf):
@@ -4280,7 +4967,7 @@ def plan_items(vm, storages, skip):
             add("ostype", BAD, "ostype: %s → %s (%s)" % (ot, det["ostype"], det["label"]),
                 WHY["ostype"], _set_op("ostype", det["ostype"]))
 
-    if "tag" not in skip and det and det.get("tag") and not vm.exempt:
+    if "tag" not in skip:
         _tag_item(vm, conf, add)
 
     if "machinepin" not in skip and vm.family == "windows":
@@ -6378,7 +7065,9 @@ def check_change(e, g, direction):
     if g.kind != e["gkind"] or g.name != e["name"]:
         return "fail", "VMID %d is now %s %s - renamed or replaced" % (g.vmid, g.kind, g.name)
     now = _fmt_val(g.nxt.get(e["key"]))
-    if now != expect:
+    same = now == expect or (e["key"] == "tags" and UNSET not in (now, expect) and
+                             sorted(parse_tags(now)) == sorted(parse_tags(expect)))
+    if not same:                 # (PVE may re-sort tags when it saves them)
         return "skip", "changed since (now %s, expected %s)" % (now, expect)
     if e["key"] == "unprivileged":                 # converted by --only unpriv
         if direction == "redo":
@@ -6690,7 +7379,12 @@ def show_vm(vm, storages, probe):
     if vm.agent_version:
         osline += "  · agent %s" % vm.agent_version
     facts = [("Guest OS", osline + "  · ostype %s" % (c.get("ostype") or "other")),
-             ("Tags", ", ".join(vm.tags) or "–")]
+             ("Tags", ", ".join(vm.tags) or "–"),
+             ("Runtime", ", ".join(label for present, label in
+                         ((vm.docker, "Docker (installed)"),
+                          (vm.podman, "Podman (installed)")) if present)
+                         or ("not checkable" if vm.docker is None or vm.podman is None
+                             else "none detected"))]
     base, ver, _ = parse_machine(c.get("machine"))
     facts.append(("Hardware", " · ".join(x for x in (
         "%s %s" % (base, ver or "(latest)"), "UEFI" if c.get("bios") == "ovmf" else "BIOS",
@@ -6779,8 +7473,12 @@ def _ct_ok_text(k, ct):
     if k == "nesting":
         return "features: %s" % (c.get("features") or "none (not needed)")
     if k == "docker":
-        return {True: "Docker, features ok", False: "no Docker"}.get(ct.docker,
-                                                                    "not checkable")
+        found = []
+        if ct.docker:
+            found.append("Docker installed")
+        if getattr(ct, "podman", None) is True:
+            found.append("Podman installed (workloads not inspected)")
+        return ", ".join(found) if found else "not checkable" if ct.docker is None else "no runtime detected"
     if k == "mpbackup":
         vols = [m for m in mounts if m[3] == "volume"]
         return "all %d volume mount points in backup" % len(vols) if vols else "no mount points"
@@ -6837,8 +7535,10 @@ def show_ct(ct, storages):
              ("Resources", "cores %s · %s MB RAM · %s MB swap" % (
                  c.get("cores", "all"), c.get("memory", "512"), c.get("swap", "512"))),
              ("Features", c.get("features") or "–"),
-             ("Docker", {True: "yes (dockerd found)", False: "no"}.get(ct.docker,
-                                                                       "not checkable")),
+             ("Runtime", ", ".join([label for present, label in
+                         ((ct.docker, "Docker (dockerd found)"),
+                          (getattr(ct, "podman", None), "Podman (binary found)")) if present])
+                         or ("not checkable" if ct.docker is None else "none detected")),
              ("Rootfs", c.get("rootfs", "?"))]
     for i, (key, vol, opts, kind) in enumerate(ct_mounts(c)):
         facts.append(("Mounts" if i == 0 else "", "%s %s -> %s [%s]%s" % (
@@ -7041,7 +7741,8 @@ def run_accepted(guests):
 
 CONFIG_TEMPLATE = """\
 # qmlint settings - cluster-wide in /etc/pve/qmlint/qmlint.conf (/etc/qmlint.conf on hosts
-# without /etc/pve). Never overwritten by updates. Everything is optional; remove the '#'
+# without /etc/pve). Signed updates only add missing commented options; existing settings
+# are never overwritten. Everything is optional; remove the '#'
 # to use a line. Node-specific values go into [node:<name>] sections (see the end).
 
 [update]
@@ -7090,6 +7791,9 @@ CONFIG_TEMPLATE = """\
 # Data of other cluster nodes: qmlint runs itself there over SSH (root keys between
 # cluster nodes, as PVE uses for migration). 'no' = use the API instead (slower).
 #ssh = yes
+# Look for Docker/Podman in running Linux VMs: runs a small read-only shell check through the
+# guest agent on every run (0.8s budget). Off by default; containers are always checked.
+#vm_runtime = no
 
 [storage]
 # Storage media for shared storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS),
@@ -7108,6 +7812,67 @@ CONFIG_TEMPLATE = """\
 #appliance = appliance, noagent
 # ... and VMs that run VMs themselves (KVM, Hyper-V/WSL2): need vmx/svm in the CPU type
 #nested = nested
+# Category order: each category exactly once, VLANs always sorted numerically within theirs.
+#order = environment, os, runtime, manual, vlan
+# vlanN tags from the access VLANs of the guest's NICs; no = leave VLAN tags alone.
+#vlan = yes
+# Independent guest tag sorting: prompt (default), on, or off.
+#sorting = prompt
+
+[tag_colors]
+# Cluster tag-style policy: prompt, auto, off (alias never).
+# Without a policy, interactive full runs offer a prompt; noninteractive runs are off.
+#mode = prompt
+# Legacy enabled = yes maps to prompt; enabled = no maps to off.
+# Remove unused overrides matching managed color rules (full cluster inventory only).
+#prune_unused = yes
+# Exact names override shell-style wildcard patterns; hex RGB background:foreground.
+#prod = 003366:FFFFFF
+#production = 003366:FFFFFF
+#prd = 003366:FFFFFF
+#live = 003366:FFFFFF
+#stage = 7C3AED:FFFFFF
+#staging = 7C3AED:FFFFFF
+#dev = 64748B:FFFFFF
+#devel = 64748B:FFFFFF
+#development = 64748B:FFFFFF
+#test = FACC15:111827
+#testing = FACC15:111827
+#training = FACC15:111827
+#lab = FACC15:111827
+#demo = FACC15:111827
+#sandbox = FACC15:111827
+#poc = FACC15:111827
+#ubuntu* = E95420:111827
+#debian* = A80030:FFFFFF
+#deb1* = A80030:FFFFFF
+#rhel* = EE0000:000000
+#win1* = 0078D4:FFFFFF
+#win2* = 0078D4:FFFFFF
+#windows* = 0078D4:FFFFFF
+#alma* = 0069DA:FFFFFF
+#rocky* = 10B981:111827
+#centos* = 932279:FFFFFF
+#oracle* = C74634:FFFFFF
+#fedora* = 51A2DA:111827
+#sles* = 0C322C:FFFFFF
+#opensuse* = 73BA25:111827
+#alpine* = 0D597F:FFFFFF
+#arch = 1793D1:111827
+#archlinux = 1793D1:111827
+#nixos* = 5277C3:000000
+#gentoo = 54487A:FFFFFF
+#freebsd* = AB2B28:FFFFFF
+#openbsd* = F2CA30:111827
+#netbsd* = FF6600:FFFFFF
+#opnsense* = D94F00:FFFFFF
+#pfsense* = 1C1475:FFFFFF
+#linux = 334155:FFFFFF
+#proxmox = E57000:FFFFFF
+#ansible = FF5851:FFFFFF
+#docker = 2496ED:111827
+#podman = 892CA0:FFFFFF
+#vlan* = D1D5DB:1F2937
 
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
@@ -7123,7 +7888,8 @@ CONFIG_TEMPLATE = """\
 # OS tag naming per guest agent OS id ({major} / {minor} = version numbers)
 #debian = debian{major}
 #ubuntu = ubuntu{major}
-#rhel = rhel{major}
+#rhel = rhel{major}.{minor}
+#ol = oracle{major}.{minor}
 
 [tag_windows]
 # OS tag naming for Windows versions
@@ -7176,6 +7942,7 @@ def load_config(path):
     """Apply the config file on top of the built-in defaults. [node:<name>] sections: bare
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
+    global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE, TAG_COLOR_MODE, TAG_SORT_MODE, TAG_VLAN
     if not path or not os.path.exists(path):
         return False
     cp = _cfgparser()
@@ -7243,6 +8010,11 @@ def load_config(path):
             COLLECT_CFG["ssh"] = cp["collect"].getboolean("ssh", True)
         except ValueError:
             warn("[collect] ssh must be yes/no")
+        try:
+            COLLECT_CFG["vm_runtime"] = cp["collect"].getboolean("vm_runtime", False)
+        except ValueError:
+            warn("[collect] vm_runtime must be yes/no")
+            COLLECT_CFG["vm_runtime"] = False
     if cp.has_section("storage"):
         for k, v in cp["storage"].items():
             v = v.strip().lower()
@@ -7257,6 +8029,56 @@ def load_config(path):
             if key in t:
                 target.clear()
                 target.update(x.lower() for x in _list(t[key]))
+    if cp.has_section("tags") and "order" in cp["tags"]:
+        order = [x.lower() for x in _list(cp["tags"]["order"])]
+        if len(order) == len(TAG_CATEGORIES) and set(order) == set(TAG_CATEGORIES):
+            TAG_ORDER[:] = order
+        else:
+            warn("[tags] order must include each category once: " + ", ".join(TAG_CATEGORIES))
+    if cp.has_section("tags") and "vlan" in cp["tags"]:
+        try:
+            TAG_VLAN = cp["tags"].getboolean("vlan")
+        except ValueError:
+            warn("[tags] vlan must be yes/no")
+    if cp.has_section("tags") and "sorting" in cp["tags"]:
+        value = cp["tags"]["sorting"].strip().lower()
+        if value in ("prompt", "on", "off"):
+            TAG_SORT_MODE = value
+        else:
+            warn("[tags] sorting must be prompt/on/off")
+            TAG_SORT_MODE = "off"
+    if cp.has_section("tag_colors"):
+        block = cp["tag_colors"]
+        try:
+            if "mode" in block:
+                mode = block["mode"].strip().lower()
+                if mode == "never":
+                    mode = "off"
+                if mode not in ("off", "prompt", "auto"):
+                    raise ValueError("invalid mode")
+                TAG_COLOR_MODE = mode
+            elif "enabled" in block:
+                TAG_COLOR_MODE = "prompt" if block.getboolean("enabled") else "off"
+            TAG_COLORS_ENABLED = TAG_COLOR_MODE in ("prompt", "auto")
+            TAG_COLORS_PRUNE = block.getboolean("prune_unused", True)
+        except ValueError:
+            warn("[tag_colors] use mode=off/prompt/auto, enabled and prune_unused yes/no")
+            TAG_COLORS_ENABLED = False
+            TAG_COLOR_MODE = "off"
+        invalid = False
+        for pattern, value in block.items():
+            if pattern in ("enabled", "prune_unused", "mode"):
+                continue
+            value = value.strip().replace("#", "").upper()
+            if (not re.fullmatch(r"[A-Za-z0-9_.*?+-]+", pattern)
+                    or not re.fullmatch(r"[0-9A-F]{6}:[0-9A-F]{6}", value)):
+                warn("[tag_colors] invalid pattern or BG:FG color: %s" % pattern)
+                invalid = True
+                continue
+            TAG_COLOR_RULES[pattern.lower()] = value
+        if invalid:
+            TAG_COLORS_ENABLED = False
+            TAG_COLOR_MODE = "off"
     if cp.has_section("checks"):
         c = cp["checks"]
         for k in _list(c.get("ignore")):
@@ -7297,6 +8119,231 @@ def load_config(path):
 # --------------------------------------------------------------------------
 # Onboarding: qmlint --init
 # --------------------------------------------------------------------------
+
+def signed_config_template(data):
+    """Extract only the literal CONFIG_TEMPLATE from an already verified executable.
+    Do not execute or import the new code to obtain configuration metadata."""
+    tree = ast.parse(data, filename="qmlint")
+    definitions = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "CONFIG_TEMPLATE"
+                           for t in node.targets)]
+    if len(definitions) != 1 or not isinstance(definitions[0], ast.Constant):
+        raise ValueError("verified release has no unique literal config template")
+    template = definitions[0].value
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("verified release has an invalid config template")
+    return template
+
+
+def expand_config_text(existing, template):
+    """Insert only missing commented options and sections; preserve existing bytes.
+    A template's active keys are also rendered commented, so adding a new option
+    cannot opt an administrator into any new policy."""
+    old_parser, template_parser = _cfgparser(), _cfgparser()
+    # Validate both first. ConfigParser strict mode rejects duplicates/malformed INI.
+    old_parser.read_string(existing)
+    template_parser.read_string(template)
+    if not template_parser.sections():
+        raise ValueError("empty config template")
+    header = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+    # Canonical optional entries start with '#' immediately followed by the key.
+    # Prose comments use '# ' and form the guidance preceding each option.
+    template_key = re.compile(r"^#?([^#;\s][^=]*?)\s*=")
+    comment_key = re.compile(r"^\s*[#;]\s*([^=#;]+?)\s*=")
+    lines = existing.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in existing else "\n"
+
+    def sections(seq):
+        found = []
+        for pos, line in enumerate(seq):
+            m = header.fullmatch(line.rstrip("\r\n"))
+            if m:
+                found.append((m.group(1), pos))
+        return [(name, start, found[n+1][1] if n+1 < len(found) else len(seq))
+                for n, (name, start) in enumerate(found)]
+
+    by_section = {}
+    tlines = template.splitlines()
+    for name, start, end in sections(tlines):
+        if name.lower().startswith("node:") or name == "DEFAULT":
+            continue                       # node/storage examples are never activated
+        groups, guidance = [], []
+        for line in tlines[start+1:end]:
+            if re.match(r"^\s*[#;]\s*\[node:", line, re.I):
+                break  # trailing example belongs to a hypothetical node, not this section
+            match = template_key.match(line)
+            if match:
+                key = match.group(1).strip()
+                groups.append((key, guidance + [line if line.startswith("#") else "#" + line]))
+                guidance = []
+            elif not line.strip() or line.lstrip().startswith(("#", ";")):
+                guidance.append(line)
+            else:
+                raise ValueError("unsupported template option format in [%s]" % name)
+        by_section[name] = groups
+
+    def insert_text(at, content):
+        # No existing line is changed; adding newline at EOF is an insertion too.
+        prefix = "" if at == 0 or lines[at-1].endswith(("\n", "\r")) else newline
+        if at and lines[at-1].strip():
+            prefix += newline
+        return prefix + newline.join(content) + newline + (newline if at < len(lines) else "")
+
+    insertions, seen_sections = {}, set()
+    for name, start, end in sections(lines):
+        seen_sections.add(name)
+        groups = by_section.get(name)
+        if not groups:
+            continue
+        present = set(old_parser[name]) if name in old_parser else set()
+        for line in lines[start+1:end]:
+            m = comment_key.match(line)
+            if m:
+                present.add(m.group(1).strip())
+        missing = [line for key, group in groups if key not in present for line in group]
+        if missing:
+            insertions[end] = insertions.get(end, "") + insert_text(end, missing)
+    unseen = []
+    for name, groups in by_section.items():
+        if name not in seen_sections:
+            if unseen:
+                unseen.append("")
+            unseen.append("[" + name + "]")
+            unseen.extend(line for _, group in groups for line in group)
+    if unseen:
+        # A newly introduced empty section would inherit [DEFAULT] values and
+        # could silently enable a policy. Leave such configs untouched.
+        if old_parser.defaults():
+            raise ValueError("new sections would inherit active [DEFAULT] settings")
+        at = len(lines)
+        extra = newline if insertions.get(at) else ""
+        insertions[at] = insertions.get(at, "") + extra + insert_text(at, unseen)
+    expanded = "".join(insertions.get(i, "") + line for i, line in enumerate(lines)) + insertions.get(len(lines), "")
+    check = _cfgparser()
+    check.read_string(expanded)
+    # No existing active option may change, and no active option may be added.
+    # Empty new sections are allowed. Defaults are preserved separately.
+    if check.defaults() != old_parser.defaults():
+        raise ValueError("expansion would alter active defaults")
+    for section in check.sections():
+        if section in old_parser:
+            if dict(check[section]) != dict(old_parser[section]):
+                raise ValueError("expansion would alter active settings")
+        elif set(check[section]) != set(check.defaults()):
+            raise ValueError("expansion would add active settings")
+    return expanded
+
+
+def config_stat_identity(st):
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode, st.st_uid, st.st_gid)
+
+
+def read_config_snapshot(path):
+    """Read one regular config without following a symlink; detect observable races."""
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("config is not a regular file (symlinks are not replaced)")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        if config_stat_identity(os.fstat(f.fileno())) != config_stat_identity(before):
+            raise ValueError("config changed while reading")
+        content = f.read()
+        if config_stat_identity(os.fstat(f.fileno())) != config_stat_identity(before):
+            raise ValueError("config changed while reading")
+    return before, content
+
+
+def replace_config_snapshot(path, before, content, updated, new_mode=0o600):
+    """Guarded same-directory atomic replacement; keep restrictive ownership/mode.
+    pmxcfs has no atomic CAS; do not edit the config concurrently."""
+    if before is not None and updated == content:
+        return False
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            # mkstemp is private on normal filesystems. pmxcfs enforces fixed modes;
+            # never expose existing protected settings in a more permissive temp file.
+            current_tmp = os.fstat(f.fileno())
+            if before is not None:
+                if (current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid):
+                    os.chown(tmp, before.st_uid, before.st_gid)
+                if stat.S_IMODE(current_tmp.st_mode) & ~stat.S_IMODE(before.st_mode):
+                    os.chmod(tmp, stat.S_IMODE(before.st_mode) & 0o600)
+                if stat.S_IMODE(os.stat(tmp).st_mode) & ~stat.S_IMODE(before.st_mode):
+                    raise ValueError("cannot create a temporary config with sufficiently restrictive permissions")
+            f.write(updated)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
+                    raise
+        if before is not None:
+            current_tmp = os.stat(tmp)
+            if stat.S_IMODE(current_tmp.st_mode) != stat.S_IMODE(before.st_mode):
+                os.chmod(tmp, stat.S_IMODE(before.st_mode))
+            current_tmp = os.stat(tmp)
+            if ((current_tmp.st_uid, current_tmp.st_gid) != (before.st_uid, before.st_gid)
+                    or stat.S_IMODE(current_tmp.st_mode) != stat.S_IMODE(before.st_mode)):
+                raise ValueError("cannot preserve config ownership or permissions")
+            now, current = read_config_snapshot(path)
+            if (now is None or config_stat_identity(now) != config_stat_identity(before)
+                    or current != content):
+                raise ValueError("config changed while preparing replacement")
+        else:
+            try:
+                os.chmod(tmp, new_mode)
+            except OSError:
+                # pmxcfs uses fixed permissions; a new template contains no credentials.
+                pass
+            if os.path.lexists(path):
+                raise ValueError("config was created during replacement")
+        os.replace(tmp, path)
+        return True
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def expand_config_file(path, template):
+    """Add missing commented defaults using the same guarded writer as policy saves."""
+    expand_config_text("", template)
+    before, content = read_config_snapshot(path)
+    if content is not None:
+        expanded = expand_config_text(content.decode("utf-8"), template).encode("utf-8")
+    else:
+        cp = _cfgparser()
+        cp.read_string(template)
+        expanded = (template if not cp.defaults() and all(not cp[sec] for sec in cp.sections())
+                    else expand_config_text("", template)).encode("utf-8")
+    return replace_config_snapshot(path, before, content, expanded, new_mode=0o644)
+
+
+def expand_config_after_update(path, template):
+    if not path:
+        return
+    try:
+        if expand_config_file(path, template):
+            print(paint("✓ Expanded config %s (existing settings preserved)" % path, OK))
+    except (OSError, ValueError, UnicodeError, configparser.Error) as exc:
+        print(paint("Config expansion skipped for %s: %s. The upgraded executable is usable; "
+                    "review qmlint --print-config and merge missing commented options manually."
+                    % (path, exc), OPT), file=sys.stderr)
+
+
+def update_restart_config(path):
+    """Old updater versions restart the verified binary without the expansion marker."""
+    just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
+    expansion_attempted = os.environ.pop("QMLINT_CONFIG_EXPANDED", None)
+    if just_updated == __version__ and expansion_attempted != __version__:
+        expand_config_after_update(path, CONFIG_TEMPLATE)
+    return just_updated
+
 
 def set_keys(text, section, entries, drop=None):
     """Set keys in [section] of a config text, keeping comments and other lines. drop(key)
@@ -7677,7 +8724,7 @@ class Updater(object):
             return v
         return None
 
-    def install(self, target):
+    def install(self, target, config_path=None):
         data = self._fetch("qmlint", 60)
         sig = self._fetch("qmlint.sig", 30, 64 * 1024)
         m = re.search(rb'^__version__ = "(\d+\.\d+\.\d+)"', data, re.M)
@@ -7702,6 +8749,13 @@ class Updater(object):
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
+        if config_path:
+            try:
+                template = signed_config_template(data)  # signature already verified above
+                expand_config_after_update(config_path, template)
+            except (ValueError, SyntaxError) as exc:
+                print(paint("Config expansion skipped: %s. Run qmlint --print-config to review "
+                            "new options." % exc, OPT), file=sys.stderr)
         return newv
 
 
@@ -7712,7 +8766,7 @@ def self_path():
 def install_and_restart(upd):
     """Install the verified update and re-run qmlint with the same arguments."""
     try:
-        v = upd.install(self_path())
+        v = upd.install(self_path(), CONFIG_IN_USE[0])
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
         print(paint("✗ Update failed, nothing changed: %s - continuing with %s"
                     % (e, __version__), BAD))
@@ -7720,7 +8774,7 @@ def install_and_restart(upd):
     print(paint("✓ Updated to qmlint %s (signature verified) - restarting ..." % v, OK))
     sys.stdout.flush()
     sys.stderr.flush()
-    env = dict(os.environ, QMLINT_JUST_UPDATED=v)
+    env = dict(os.environ, QMLINT_JUST_UPDATED=v, QMLINT_CONFIG_EXPANDED=v)
     os.execve(sys.executable, [sys.executable, self_path()] + sys.argv[1:], env)
 
 
@@ -7744,7 +8798,7 @@ def offer_update(upd, args, explicit=False):
                                 % (__version__, new)) != "y":
         return
     try:
-        v = upd.install(self_path())
+        v = upd.install(self_path(), CONFIG_IN_USE[0])
         print(paint("✓ Updated to qmlint %s (signature verified). Active from the next run."
                     % v, OK))
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
@@ -8195,6 +9249,7 @@ def parse_args(command):
 
 
 def main():
+    global TAG_ORDER_SUPPORTED
     global USE_COLOR, WIDE
     if len(sys.argv) == 3 and sys.argv[1] == "--_collect":     # remote side of ssh_collect
         collect_node(json.loads(sys.argv[2]))
@@ -8229,7 +9284,14 @@ def main():
                                            and os.environ.get("NO_COLOR") is None)
     args.config = resolve_config(args, interactive=args.init or (
         sys.stdin.isatty() and sys.stdout.isatty()))
-    load_config(args.config)
+    just_updated = update_restart_config(args.config)
+    try:
+        load_config(args.config)
+    except (SystemExit, UnicodeError) as exc:
+        if not args.update:
+            raise
+        print(paint("%s; continuing the explicit update without changing invalid config." % exc, OPT),
+              file=sys.stderr)
     CONFIG_IN_USE[0] = args.config
     refresh_completion()
     refresh_units()
@@ -8259,7 +9321,6 @@ def main():
         sys.exit(run_housekeeping())
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
-    just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
     if just_updated:
         print(paint("✓ Now running qmlint %s" % __version__, OK))
 
@@ -8373,6 +9434,15 @@ def main():
         sys.stderr.write(line)
     ids = sel["ids"]
     shown = list(vms) + list(cts)
+    TAG_ORDER_SUPPORTED = TAG_SORT_MODE != "off" and local_tag_order_supported()
+    color_mode = TAG_COLOR_MODE or ("prompt" if interactive else "off")
+    only = set(_list(args.only)) if args.only and args.only != "?" else set()
+    skip = set(_list(args.skip))
+    full_tag_scope = (command is None and not targets and not args.vm
+                     and not args.ct and not args.os and not args.no_agent
+                     and len(shown) == probe.stats["guests_all"] and "tag" not in IGNORE
+                     and "tag" not in skip and args.only != "?" and (not only or "tag" in only))
+    color_allowed = color_mode != "off" and full_tag_scope
     for g in shown:
         if g.kind == "lxc":
             assess_ct(g, storages)
@@ -8395,8 +9465,22 @@ def main():
         print_report([g for g in shown if g.kind == "qemu"], args, probe,
                      [g for g in shown if g.kind == "lxc"])
 
+    # Report the guest state first, even if a subsequent cluster optimization
+    # requires interactive input or a slow, verified Datacenter API update.
+    sys.stdout.flush()
+    if full_tag_scope and not probe.stats.get("errors"):
+        check_cluster_sorting(shown, interactive, args.config, verbose=args.verbose)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
+    # One color proposal based on the final guest inventory. In --fix runs,
+    # this includes freshly normalized tags and avoids duplicate confirmations.
+    if color_allowed:
+        if probe.stats.get("errors"):
+            print(paint("Tag colors: skipped (node collection failed)", OPT))
+        else:
+            check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
+                                 auto=color_mode == "auto",
+                                 config_path=args.config, mode=color_mode, verbose=args.verbose)
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

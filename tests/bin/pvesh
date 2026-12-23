@@ -112,6 +112,8 @@ def main():
             res = state["resources"]
             if params.get("type") == "vm":
                 res = [r for r in res if r["type"] in ("qemu", "lxc")]
+            elif not params.get("type"):
+                res = res + [dict(n, type="node") for n in api.get("/nodes", [])]
             out(res)
         m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/pending$", path)
         if m:
@@ -158,6 +160,22 @@ def main():
         fail("no such path: %s" % path, 404)
 
     log(method, path, params)
+    if method == "set" and path == "/cluster/options":
+        opts = api[path]
+        if params.get("delete") == "tag-style":
+            opts.pop("tag-style", None)
+        elif "tag-style" in params:
+            opts["tag-style"] = dict(item.split("=", 1) for item in params["tag-style"].split(","))
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        dc = os.path.join(PVE, "datacenter.cfg")
+        previous = open(dc).read().splitlines() if os.path.exists(dc) else []
+        previous = [line for line in previous if not line.startswith("tag-style:")]
+        if "tag-style" in opts:
+            previous.append("tag-style: " + params["tag-style"])
+        with open(dc, "w") as f:
+            f.write("\n".join(previous) + "\n")
+        out(None)
 
     if method == "create" and path.endswith("/agent/ping"):
         osinfo = path.replace("/ping", "/get-osinfo")

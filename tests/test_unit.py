@@ -63,13 +63,43 @@ class TestDetectOS(unittest.TestCase):
 
     def test_linux_short_names_and_tags(self):
         self.check({"id": "rhel", "name": "Red Hat Enterprise Linux", "version-id": "9.4"},
-                   "RHEL 9.4", "l26", "rhel9")
+                   "RHEL 9.4", "l26", "rhel9.4")
         self.check({"id": "ubuntu", "name": "Ubuntu", "version-id": "24.04"},
                    "Ubuntu 24.04", "l26", "ubuntu24")
         self.check({"id": "almalinux", "name": "AlmaLinux", "version-id": "9.5"},
-                   "Alma 9.5", "l26", "alma9")
+                   "Alma 9.5", "l26", "alma9.5")
         self.check({"id": "debian", "name": "Debian GNU/Linux", "version-id": "13"},
                    "Debian 13", "l26", "debian13")
+
+    def test_rhel_minor_version(self):
+        self.check({"id": "rhel", "name": "Red Hat Enterprise Linux", "version-id": "10.1"},
+                   "RHEL 10.1", "l26", "rhel10.1")
+        self.assertEqual(Q.detect_os({"id": "rhel", "name": "RHEL", "version-id": "9"})["tag"],
+                         "rhel9")                              # no minor reported: no 'rhel9.'
+        self.assertEqual(Q.os_tags(["rhel9.4", "sles15.6"]), ["rhel9.4", "sles15.6"])
+
+    def test_minor_version_per_os(self):
+        for oid, ver, tag in (("rocky", "9.6", "rocky9.6"), ("ol", "9.6", "oracle9.6"),
+                              ("sles", "15.6", "sles15.6"), ("sles", "15", "sles15"),
+                              ("opensuse-leap", "15.6", "opensuse15.6"),
+                              ("freebsd", "14.3", "freebsd14.3"), ("openbsd", "7.8", "openbsd7.8"),
+                              ("netbsd", "10.1", "netbsd10.1"), ("centos", "9", "centos9"),
+                              ("fedora", "43", "fedora43"), ("ubuntu", "24.04", "ubuntu24")):
+            self.assertEqual(Q.detect_os({"id": oid, "name": oid, "version-id": ver})["tag"], tag)
+            self.assertEqual(Q.os_tags([tag]), [tag])
+
+    def test_oracle_tags(self):
+        self.assertEqual(Q.tag_mismatch(["ol9"], "oracle9.6", "OL 9.6")[0], Q.OPT)
+        self.assertEqual(Q.tag_mismatch(["ol8.10"], "oracle9.6", "OL 9.6")[0], Q.BAD)
+        self.assertEqual(Q.tag_os(["oracle9.6"]), ("ol", "9"))
+        self.assertTrue(Q.is_rhel10(None, ["oracle10.1"]))
+
+    def test_minor_mismatch_is_optional(self):
+        for tags in (["rhel9"], ["rhel9.3"], ["rhel"], ["rhel9", "rhel9.3"]):
+            self.assertEqual(Q.tag_mismatch(tags, "rhel9.4", "RHEL 9.4")[0], Q.OPT, tags)
+        for tags in (["rhel8.10"], ["rocky9.4"], ["rhel9.4", "debian12"]):
+            self.assertEqual(Q.tag_mismatch(tags, "rhel9.4", "RHEL 9.4")[0], Q.BAD, tags)
+        self.assertEqual(Q.tag_mismatch(["debian12"], "debian13", "Debian 13")[0], Q.BAD)
 
     def test_eol(self):
         d = Q.detect_os({"id": "debian", "name": "Debian GNU/Linux", "version-id": "10"})

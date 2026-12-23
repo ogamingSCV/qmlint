@@ -140,7 +140,7 @@ are skipped. `--no-ssh` or `[collect] ssh = no` uses the API only.
 | Column | Check |
 |---|---|
 | Guest OS / agent | agent enabled + reachable, OS detected via agent, end of life, `Q!` = VM runs an outdated QEMU binary |
-| OSType / OS tag | match the OS reported by the guest agent (tags like `debian12`, `win2k22`, `rhel9`) |
+| OSType / OS tag | match the OS reported by the guest agent (tags like `debian12`, `win2k22`, `rhel9.4`; the minor version is included for RHEL, Rocky, Alma, Oracle (`oracle9.6`), SLES, openSUSE, the BSDs and Alpine - change it per OS in `[tag_format]`) |
 | Machine / CPU / FW | q35, pinned version for Windows, CPU type (see below), UEFI + EFI disk (+ TPM for Windows 11) |
 | SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
 | CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
@@ -274,6 +274,148 @@ goes where): local storages into its `[node:<name>]` section, shared ones into `
 settings that differ from the cluster value become node settings - nothing is lost, and
 existing cluster values are never overwritten. Without a terminal (cron) nothing is written.
 
+## Guest tag normalization
+
+The existing `tag` check / guided fix now normalizes tags into this order:
+environment (the configured prod/nonprod tag sets), OS, runtime, manual tags,
+then numerically sorted VLANs. Existing manual tags keep their relative order.
+For example: `prod;debian13;docker;ansible;paperless;vlan20;vlan40`.
+
+OS tags use the existing configured OS format; legacy Ubuntu release-number
+tags such as `22.04` are recognized only if Ubuntu is independently detected.
+An existing `docker` tag is preserved if detection is unavailable or
+the known executable paths do not confirm Docker; a positive CT detection
+adds it. Only the fixed, bounded VM binary-presence probe described below is executed.
+
+VLAN tags derive from explicitly configured NIC access VLANs (`tag=N`).
+Trunks, untagged NICs and invalid VLAN values are not guessed; existing VLAN
+tags are retained if any NIC is ambiguous, and confirmed access VLANs are
+added. When every configured NIC has a valid explicit access VLAN, stale VLAN
+tags are replaced. Tags do not change actual virtual networking.
+`[tags] vlan = no` turns this off; existing VLAN tags are then left as they are.
+
+Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
+for a confirm-first proposal. The existing `tag` ignore/accept category applies
+to the whole normalization.
+
+### Tag ordering, runtime and cluster colors
+
+Configure category order in qmlint.conf. Use every category exactly once:
+
+```ini
+[tags]
+order = environment, os, runtime, manual, vlan
+vlan = yes
+sorting = prompt
+
+[tag_colors]
+mode = prompt
+prune_unused = yes
+prod = 003366:FFFFFF
+test = FACC15:111827
+dev = 64748B:FFFFFF
+stage = 7C3AED:FFFFFF
+ubuntu* = E95420:111827
+debian* = A80030:FFFFFF
+rhel* = EE0000:000000
+docker = 2496ED:111827
+podman = 892CA0:FFFFFF
+vlan* = D1D5DB:1F2937
+```
+
+Environment tags use navy for production, yellow for test, and muted slate
+blue for development and purple for staging (aliases retain their default
+grouping). `qmlint --print-config` lists every built-in rule. The
+distro and engine palette uses recognizable brand-inspired hues. Official
+references: [Ubuntu](https://design.ubuntu.com/brand/colour-palette),
+[Debian](https://wiki.debian.org/DebianLogo),
+[Red Hat](https://www.redhat.com/en/about/brand/standards/color), and
+[AlmaLinux](https://almalinux.org/branding/brand-book). Other hues are
+chosen defaults rather than asserted official color specifications; exact
+overrides can customize each tag.
+
+Sorting and colors are independent. Proxmox's API sorts tags alphabetically
+unless Datacenter → Options → Tag Style Override has ordering set to
+configuration ([upstream implementation](https://github.com/proxmox/pve-guest-common/blob/master/src/PVE/GuestHelpers.pm)).
+A full interactive qmlint run offers to enable that setting (and remember
+`sorting = on`) or disable sorting checks (`sorting = off`). Until ordering
+is configuration-based, and whenever sorting is off, qmlint preserves
+retained tag order and fixes missing or stale tags without proposing
+order-only updates. `sorting = prompt` is the default.
+
+Color policy defaults to a first-run prompt on full interactive scans;
+implicit noninteractive runs are off. Set `mode = prompt` to always report
+mismatches and ask before writes on interactive runs, `mode = auto` to
+explicitly authorize safe cluster-wide color synchronization without
+prompts, or `mode = off` (alias `never`) to disable color checks and writes.
+Legacy `enabled = yes/no` maps to prompt/off unless mode is specified.
+The interactive color prompt appears after the guest table and offers
+`y` apply once, `a` apply and remember auto, `o` disable, or Enter/
+`n` skip. Only explicit permanent choices update qmlint.conf; auto is
+saved after the first successful application. Policy writes use a private,
+guarded same-directory temporary file, preserve existing ownership and
+permissions, and refuse symlinks or detected concurrent edits. Auto color
+sync never alters Datacenter ordering. Automatic color mode stays silent
+when already synchronized; actual changes show a terminal spinner and a
+short verified added/recolored/removed summary (no animation in pipes).
+Use `-v` for per-tag details and recovery information; failures remain visible.
+The built-in palette covers the common environment
+names, Ubuntu, Debian, Red Hat, Windows, Docker, Podman and VLANs. Rules use
+case-insensitive shell-style `*` and `?`; exact names win, then the
+longest literal prefix, then lexical order. RGB pairs contain no leading
+hash. Invalid color rules disable synchronization instead of partially
+applying it. VLANs share a light-gray default; numeric ordering is unchanged.
+
+A complete, unfiltered qmlint run reads the local pmxcfs Datacenter
+configuration and membership/guest inventory without starting pvesh, and reports
+additions and recolors for used managed tags, and removals of unused
+managed color overrides (disable removals with `prune_unused = no`).
+It reads every guest config, including stopped guests, templates and pending
+tag changes, and checks pmxcfs membership and inventory consistency. Only
+after an actual write has been authorized does it cross-check API node/guest
+inventory and the API tag-style against fresh pmxcfs snapshots. One combined
+cluster-resource GET is used for node and guest validation (with a separate
+node lookup only when the resource response omits nodes). PVE's parsed
+GET object and property-string PUT representation are both supported.
+It skips reconciliation on incomplete, offline or ambiguous inventory.
+No guest tags or registered tag definitions are removed, and unmatched
+custom color entries remain untouched. Prompt mode asks separately before
+changing the cluster-wide tag-style, even on a normal interactive run. It preserves
+unmanaged entries and other tag-style properties. It reads options again
+after confirmation (independent read-only API requests run concurrently),
+re-reads local guest inventory and options, aborts on detected concurrent
+edits, and verifies the result in both the API and pmxcfs. Proxmox versions lacking a digest do not offer compare-and-swap;
+do not run this while another administrator edits Datacenter options.
+Normal output shows only the changed ordering or colors. Use `qmlint -v`
+before applying changes to capture the previous full tag-style for
+recovery; cluster tag-style changes are not in the guest config undo log. Restore manually via Datacenter
+Options if needed, after checking for concurrent changes. Unknown formats
+are read-only and skipped. For `--fix` runs, color reconciliation happens
+once, after the guest fixes, so the final inventory includes newly added
+tags and no duplicate prompt is needed. The guest table is rendered and
+flushed before cluster optimization prompts; authorized mutations still
+wait for verification before exiting.
+
+CT runtime inspection recognizes Podman from its standard binary locations
+without executing it, starting a daemon, or querying only root's workloads.
+The runtime display indicates installed engines, not active workloads.
+Docker's keyctl rule is unchanged; Podman installation without nesting
+produces only an advisory to review actual nesting needs.
+VM runtime detection is off by default (`[collect] vm_runtime = yes` enables it).
+It runs a fixed read-only QEMU guest-agent command in
+running Linux VMs where the agent is reachable on the local node (including
+SSH collectors on other nodes). It tests executable presence using shell
+built-ins and returns a bit mask, without starting either runtime, accessing
+files beyond binary existence, or reading container workload data. It shares
+the existing parallel VM collection and has a 0.8-second total budget per
+probe. The QGA transport also enforces a monotonic request deadline, a
+256 KiB combined synchronization/reply limit, and rejects malformed JSON,
+unexpected response types and invalid OS-information fields.
+Unsupported guest-exec, stopped VMs, disabled agents, API-only remote
+fallback, timeouts and invalid results leave runtime unknown. A manually
+assigned runtime tag is preserved rather than deleted on negative evidence.
+`--no-agent` skips it as well.
+
 ## Updates
 
 Every run starts the update check and the data collection at the same time. The check reads
@@ -297,7 +439,29 @@ An update is only installed if
 - its version is higher than the installed one (no downgrades),
 - it is valid Python.
 
-The file is replaced atomically.
+The executable is replaced atomically. After successful signature verification
+and installation, qmlint extracts the new release's literal config template
+without executing downloaded code for metadata, then expands the active
+`qmlint.conf` (including an explicit `--config` path). Existing options,
+comments, unknown/custom keys, whitespace and section order are retained.
+Missing sections and options are inserted as commented defaults; an older
+`enabled = no` policy is not overridden by a new `mode` option. If the file
+does not exist, the new commented template is created. Re-running expansion
+is a no-op.
+
+The config replacement uses a guarded same-directory temporary file and an
+atomic rename, preserving file ownership and mode where applicable. It
+checks for concurrent edits before replacement; avoid editing the file
+during an update because pmxcfs has no atomic compare-and-swap for this
+operation. Malformed files, symlinks, permission errors, unrecognized
+templates, and inherited defaults that could activate a newly added section
+are skipped with an actionable warning; the newly installed executable
+remains in place. A failed signature never triggers config expansion.
+A normal auto-update restart from an older updater performs the expansion
+once on the new binary; an older updater's explicit `--update` does not
+restart, so that one-time upgrade may require reviewing
+`qmlint --print-config` and merging missing options manually. Subsequent
+updates using this updater expand automatically.
 
 ## Releasing (maintainer)
 

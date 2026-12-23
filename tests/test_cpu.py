@@ -42,7 +42,9 @@ class TestLevels(unittest.TestCase):
         self.assertFalse(Q.is_rhel10({"id": "rocky", "major": "9"}, []))
         self.assertFalse(Q.is_rhel10({"id": "debian", "major": "13"}, []))
         self.assertTrue(Q.is_rhel10(None, ["prod", "rocky10"]))
+        self.assertTrue(Q.is_rhel10(None, ["rhel10.1"]))
         self.assertFalse(Q.is_rhel10(None, ["rhel9"]))
+        self.assertFalse(Q.is_rhel10(None, ["rhel9.10"]))
 
 
 class TestRulesWithoutNested(unittest.TestCase):
