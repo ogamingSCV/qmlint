@@ -499,20 +499,39 @@ differences, Enter = not now).
 ## End-of-life dates
 
 qmlint compares the version the guest reports (guest agent, `/etc/os-release` for containers)
-with dates built into the script: `✗` when security updates have ended, `~` from 180 days
-before. For systems without a known date `qmlint show` says so.
+with dates built into the script. For systems without a known date `qmlint show` says so.
 
-- **Systems:** Debian, Ubuntu, RHEL, Rocky, Alma, Oracle, CentOS (Stream), Fedora, SLES, openSUSE
-  Leap, Alpine, Amazon Linux, Linux Mint, Devuan, NixOS, FreeBSD, OpenBSD, NetBSD, Windows 7 to
-  10, Windows Server 2008 to 2025.
-- **Date:** end of the free or standard security updates - Debian LTS, Ubuntu standard support,
+**Whole versions (check `eol`):** `✗` when security updates have ended, `~` from 180 days before.
+
+- Debian, Ubuntu, RHEL, Rocky, Alma, Oracle, CentOS (Stream), Fedora, SLES, openSUSE Leap, Alpine,
+  Amazon Linux, Linux Mint, Devuan, NixOS, FreeBSD, OpenBSD, NetBSD, Windows 7 to 10, Windows
+  Server 2008 to 2025.
+- What counts is the end of the free or standard updates: Debian LTS, Ubuntu standard support,
   RHEL maintenance support, SLES general support of the service pack, Windows Server extended
-  support. With a paid extension set your own date: `[eol] ubuntu:20.04 = 2030-04-23`.
-- **Not covered:** Windows 11 (depends on version and edition), Windows 10 LTSC, old minor
-  releases of RHEL and its clones. FreeBSD is checked by major version only, because OPNsense and
-  pfSense report the FreeBSD they are built on.
-- **Source:** [endoflife.date](https://endoflife.date) (MIT licence). The dates are part of the
-  signed release, hosts never download them. `qmlint explain eol` shows how old they are.
+  support.
+- Not covered: Windows 11 (depends on version and edition) and Windows 10 LTSC. FreeBSD only by
+  major version, because OPNsense and pfSense report the FreeBSD they are built on.
+
+**Minor releases (check `minor`):** RHEL, Rocky, Alma and Oracle Linux only make updates for the
+current minor release. `~` for 60 days after a new one, then `✗`. Versions 8 and newer.
+
+**Paid support or other dates:** in `[eol]` of the config.
+
+```ini
+[eol]
+rhel = eus                  # eus, enhanced-eus, e4s, els; several: rhel = eus, els
+ubuntu = pro                # also: sles = ltss, windows = esu, debian = elts, ol = extended
+windows:Server 2016 = 2030-01-08      # any date, overwrites the built-in one
+```
+
+This applies to all guests; use `qmlint accept <guest> eol` (or `minor`) for a single one. Red
+Hat's new Extended Life Cycle (ELC) has no published dates per release yet: use `rhel:9.6 = date`.
+
+**Source:** [endoflife.date](https://endoflife.date) (MIT licence), for RHEL minor releases Red
+Hat's [release dates](https://access.redhat.com/articles/3078) and
+[extended support](https://access.redhat.com/support/policy/updates/errata_legacy). The dates are
+part of the signed release, hosts never download them. `qmlint explain eol` and `[eol]` in the
+config show when they were last updated.
 
 ## Releasing (maintainer)
 
@@ -533,6 +552,8 @@ fails before the commit, the version bump is reverted.
 
 Before that it compares the built-in end-of-life dates with endoflife.date and lists changes.
 To include them, answer `N` and run `python3 tools/update-eol.py`, then test, commit, release.
+New RHEL minor releases are found by themselves; their EUS dates have to be added by hand in that
+script, it says so when one is missing.
 
 If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qmlint` and
 `setup.sh` and release once while the old key is still trusted.

@@ -141,11 +141,13 @@ OS_TAG_RE = re.compile(
     r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
     r"opnsense[\w.-]*|pfsense[\w.-]*|alpine[\d.]*|arch(linux)?|gentoo|nixos[\d.]*)$")
 
-# End of the free or standard security updates (Debian: LTS, Ubuntu: standard support, RHEL:
-# maintenance support, SLES: general support, Windows Server: extended support). Paid extensions
-# (ELS, ESM, LTSS, ESU) are not included. [eol] in the config overrides single dates.
+# EOL_DATA: end of the free or standard security updates (Debian: LTS, Ubuntu: standard support,
+# RHEL: maintenance support, SLES: general support, Windows Server: extended support).
+# EOL_MINORS: release dates of minor versions that end when the next one comes out.
+# EOL_CONTRACTS: end of paid support, used if the config names the contract ([eol] rhel = eus).
 # --- end-of-life data: written by tools/update-eol.py, do not edit ---
 # Source: endoflife.date (MIT licence, github.com/endoflife-date/endoflife.date)
+# RHEL minor releases: access.redhat.com
 EOL_DATA_DATE = "2026-12-28"
 EOL_DATA = """\
 almalinux: 8=2029-05-31, 9=2032-05-31, 10=2035-05-31
@@ -210,6 +212,46 @@ windows: Server 2008=2020-01-14, Server 2008 R2=2020-01-14, Server 2012=2023-10-
     Server 2022=2031-10-14, Server 2025=2034-11-14, Windows 7=2020-01-14, Windows 8.1=2023-01-10,
     Windows 10=2025-10-14
 """
+EOL_MINORS = """\
+almalinux: 8.3=2021-03-30, 8.4=2021-05-26, 8.5=2021-11-12, 8.6=2022-05-12, 8.7=2022-11-10,
+    8.8=2023-05-18, 8.9=2023-11-21, 8.10=2024-05-28, 9.0=2022-05-26, 9.1=2022-11-16,
+    9.2=2023-05-10, 9.3=2023-11-13, 9.4=2024-05-06, 9.5=2024-11-18, 9.6=2025-05-20,
+    9.7=2025-11-17, 9.8=2026-05-26, 9.9=2026-11-16, 10.0=2025-05-27, 10.1=2025-11-24,
+    10.2=2026-05-26, 10.3=2026-11-16
+ol: 8.0=2019-07-19, 8.1=2019-11-17, 8.2=2020-06-21, 8.3=2020-11-13, 8.4=2021-05-27,
+    8.6=2022-05-20, 8.7=2022-11-21, 8.10=2024-05-28, 9.0=2022-07-06, 9.1=2022-11-30,
+    9.2=2023-05-26, 9.3=2023-11-17, 9.4=2024-05-15, 9.5=2024-11-20, 9.6=2025-06-03,
+    9.8=2026-06-23, 10.0=2025-06-26, 10.1=2025-12-06
+rhel: 8.0=2019-05-07, 8.1=2019-11-05, 8.2=2020-04-28, 8.3=2020-11-03, 8.4=2021-05-18,
+    8.5=2021-11-09, 8.6=2022-05-10, 8.7=2022-11-09, 8.8=2023-05-16, 8.9=2023-11-14,
+    8.10=2024-05-22, 9.0=2022-05-17, 9.1=2022-11-15, 9.2=2023-05-10, 9.3=2023-11-07,
+    9.4=2024-04-30, 9.5=2024-11-12, 9.6=2025-05-20, 9.7=2025-11-11, 9.8=2026-05-19,
+    9.9=2026-11-10, 10.0=2025-05-20, 10.1=2025-11-11, 10.2=2026-05-19, 10.3=2026-11-10
+rocky: 8.3=2021-05-01, 8.4=2021-06-21, 8.5=2021-11-15, 8.6=2022-05-16, 8.7=2022-11-14,
+    8.8=2023-05-19, 8.9=2023-11-22, 8.10=2024-05-31, 9.0=2022-07-14, 9.1=2022-11-26,
+    9.2=2023-05-16, 9.3=2023-11-20, 9.4=2024-05-09, 9.5=2024-11-19, 9.6=2025-06-04,
+    9.7=2025-12-01, 9.8=2026-05-28, 9.9=2026-11-16, 10.0=2025-06-11, 10.1=2025-11-25,
+    10.2=2026-05-29, 10.3=2026-11-16
+"""
+EOL_CONTRACTS = """\
+debian elts: 7=2020-06-30, 8=2025-06-30, 9=2027-06-30, 10=2029-06-30, 11=2031-06-30,
+    12=2033-06-30, 13=2035-06-30
+ol extended: 6=2024-12-31, 7=2029-07-31, 8=2032-07-31, 9=2035-06-30, 10=2038-06-30
+rhel e4s: 8.6=2026-05-31, 8.8=2027-05-31, 9.0=2026-05-31, 9.2=2027-05-31, 9.4=2028-04-30,
+    9.6=2029-05-31, 9.8=2030-05-31, 10.0=2029-05-31, 10.2=2030-05-31
+rhel els: 5=2020-11-30, 6=2024-06-30, 7=2029-05-31, 8=2033-05-31, 9=2036-05-31, 10=2039-05-31
+rhel enhanced-eus: 9.0=2026-05-31, 9.2=2027-05-31, 9.4=2028-04-30, 9.6=2029-05-31, 9.8=2030-05-31,
+    10.0=2029-05-31, 10.2=2030-05-31
+rhel eus: 8.8=2025-05-31, 9.2=2025-05-31, 9.4=2026-04-30, 9.6=2027-05-31, 9.8=2028-05-31
+sles ltss: 11.2=2017-01-30, 11.3=2019-01-30, 11.4=2022-03-31, 12.0=2019-07-01, 12.1=2020-05-31,
+    12.2=2021-03-31, 12.3=2022-06-30, 12.4=2023-06-30, 12.5=2027-10-31, 15.0=2022-12-31,
+    15.1=2024-01-31, 15.2=2024-12-31, 15.3=2025-12-31, 15.4=2026-12-31, 15.5=2027-12-31,
+    15.6=2028-12-31, 15.7=2034-07-31, 16.0=2030-11-30, 16.1=2031-11-30
+ubuntu pro: 12.04=2019-04-26, 14.04=2024-04-02, 16.04=2026-04-02, 18.04=2028-04-26,
+    20.04=2030-04-23, 22.04=2032-04-21, 24.04=2034-04-25, 26.04=2036-04-23
+windows esu: Server 2008=2023-01-10, Server 2008 R2=2023-01-10, Server 2012=2026-10-13,
+    Server 2012 R2=2026-10-13, Server 2016=2030-01-08, Windows 10=2028-10-10
+"""
 # --- end of generated data ---
 
 
@@ -227,6 +269,14 @@ def _eol_dates(data):
 
 
 EOL_DATES = _eol_dates(EOL_DATA)
+EOL_MINOR_DATES = _eol_dates(EOL_MINORS)
+EOL_CONTRACT_DATES = _eol_dates(EOL_CONTRACTS)               # {("rhel eus", "9.4"): date}
+EOL_OWN = set()                                              # dates from the config
+SUPPORT = {}                                                 # {"rhel": ["eus"]} from the config
+CONTRACT_NAMES = {"rhel eus": "EUS", "rhel enhanced-eus": "Enhanced EUS", "rhel e4s": "E4S",
+                  "rhel els": "ELS", "ubuntu pro": "Ubuntu Pro", "debian elts": "ELTS",
+                  "sles ltss": "LTSS", "ol extended": "Extended Support", "windows esu": "ESU"}
+MINOR_GRACE_DAYS = 60                                        # time to install a new minor release
 EOL_WARN_DAYS = 180
 
 CAT_DESC = {
@@ -243,13 +293,13 @@ CAT_DESC = {
 }
 
 # Check names usable in [checks] ignore = ... (config file)
-VM_CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
+VM_CHECK_KEYS = ["agent", "eol", "minor", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
                  "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
                  "vnet", "boot", "onboot", "snap", "backup", "ha", "lock"]
-CT_CHECK_KEYS = ["eol", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
+CT_CHECK_KEYS = ["eol", "minor", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
                  "unused", "vnet", "onboot", "snap", "backup", "ha", "lock", "convbackup"]
 CHECK_KEYS = VM_CHECK_KEYS + [k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS]
-CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
+CT_CELL_OF_CHECK = {"eol": "os", "minor": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
                     "nesting": "feat", "docker": "docker", "mpbackup": "mps", "bind": "mps",
                     "unused": "mps", "raw": "raw", "onboot": "onboot", "backup": "backup", "snap": "snap",
                     "ha": "ha"}
@@ -277,10 +327,20 @@ CHECK_INFO = {
             "The guest OS (guest agent for VMs, /etc/os-release for CTs) is still supported by "
             "its vendor.",
             "End-of-life systems get no security updates any more.",
-            "Plan an OS upgrade. With a paid extension (RHEL ELS, Ubuntu Pro, SLES LTSS, Windows "
-            "ESU) set its end in the config: [eol] ubuntu:20.04 = 2030-04-23. The dates are built "
-            "in (source: endoflife.date, as of " + EOL_DATA_DATE + ") and renewed with qmlint "
-            "updates. No dates for Windows 11 and Windows 10 LTSC.", None),
+            "Plan an OS upgrade. With paid support name the contract in the config: [eol] "
+            "ubuntu = pro, rhel = els, sles = ltss, windows = esu; or set a date: ubuntu:20.04 = "
+            "2030-04-23. The dates are built into qmlint (source: endoflife.date, last updated " +
+            EOL_DATA_DATE + ") and renewed with qmlint updates. No dates for Windows 11 and "
+            "Windows 10 LTSC.", None),
+    "minor": ("OS minor release", "Guest OS / agent",
+              "RHEL, Rocky, Alma and Oracle Linux run the current minor release (~ for 60 days "
+              "after a new one, then ✗), or a paid contract covers this one.",
+              "Security updates are only made for the current minor release: RHEL 9.4 got none "
+              "after 9.5 came out, although RHEL 9 as a whole is supported until 2032.",
+              "Update inside the guest ('dnf update'), then reboot. If 'subscription-manager "
+              "release' pins a version, remove that first. With extended support for RHEL: [eol] "
+              "rhel = eus, enhanced-eus or e4s in the config. Release dates: Red Hat, Rocky, Alma, "
+              "Oracle; last updated " + EOL_DATA_DATE + ".", None),
     "qemu": ("Outdated QEMU", "Guest OS / agent (Q!)",
              "The VM runs the QEMU version that is currently installed on the node.",
              "After a pve-qemu-kvm update, running VMs keep the old binary until they are "
@@ -390,7 +450,7 @@ CHECK_INFO = {
             "Paravirtualised: much faster and less CPU than emulated e1000/rtl8139.",
             "Change the model to VirtIO. Windows sees a new adapter (needs the netkvm driver), "
             "so re-enter static IPs.", "nic"),
-    "vnet": ("SDN VNet available", "NIC",
+    "vnet": ("VLAN through SDN", "NIC",
              "No NIC has a VLAN tag set by hand if the SDN has a VNet for exactly this VLAN on "
              "the same bridge (and on the guest's node).",
              "With VNets the VLAN number is kept in one place, guests use a name, and "
@@ -1555,14 +1615,103 @@ def _date(s):
 def eol_date(oid, major, minor=""):
     """End of support of an OS version, None if not known. With only a major version (OS tag
     'ubuntu22') the latest date of its releases counts."""
-    if minor and (oid, "%s.%s" % (major, minor)) in EOL_DATES:
-        return _date(EOL_DATES[(oid, "%s.%s" % (major, minor))])
-    if (oid, major) in EOL_DATES:
-        return _date(EOL_DATES[(oid, major)])
+    return _version_date(EOL_DATES, oid, major, minor)
+
+
+def _version_date(table, oid, major, minor):
+    if minor and (oid, "%s.%s" % (major, minor)) in table:
+        return _date(table[(oid, "%s.%s" % (major, minor))])
+    if (oid, major) in table:
+        return _date(table[(oid, major)])
     if minor or not major:
         return None
-    return _date(max((d for (o, v), d in EOL_DATES.items()
+    return _date(max((d for (o, v), d in table.items()
                       if o == oid and v.startswith(major + ".")), default=None))
+
+
+def support_end(oid, major, minor=""):
+    """(end of security updates, name of the contract that extends it or None)"""
+    end, by = eol_date(oid, major, minor), None
+    if (oid, major) in EOL_OWN or (oid, "%s.%s" % (major, minor)) in EOL_OWN:
+        return end, None
+    for contract in SUPPORT.get(oid, []):
+        name = "%s %s" % (oid, contract)
+        date = _version_date(EOL_CONTRACT_DATES, name, major, minor)
+        if date and end and date > end:
+            end, by = date, CONTRACT_NAMES[name]
+    return end, by
+
+
+def minor_support(det, today):
+    """Support of a minor release that is replaced by the next one (RHEL and clones):
+    {"severity", "text", "until", "by"}; None if the OS has no such releases or it is the
+    current one. A contract from the config extends it."""
+    oid, major, minor = det.get("id"), det.get("major") or "", det.get("minor") or ""
+    version = "%s.%s" % (major, minor)
+    if not (major.isdigit() and minor.isdigit()) or (oid, version) in EOL_OWN:
+        return None
+    newer = sorted((int(v.split(".")[1]), d) for (o, v), d in EOL_MINOR_DATES.items()
+                   if o == oid and v.split(".")[0] == major and int(v.split(".")[1]) > int(minor)
+                   and _date(d) <= today)
+    if not newer:
+        return None
+    end, by, current = _date(newer[0][1]), None, "%s.%d" % (major, newer[-1][0])
+    paid = {}
+    for (name, v), d in EOL_CONTRACT_DATES.items():
+        if v == version and name.split()[0] == oid:
+            paid[name.split()[1]] = _date(d)
+    for contract in SUPPORT.get(oid, []):
+        if contract in paid and paid[contract] > end:
+            end, by = paid[contract], CONTRACT_NAMES["%s %s" % (oid, contract)]
+    out = {"until": end, "by": by, "severity": None, "text": ""}
+    label = det["label"]
+    if by and end >= today:
+        if (end - today).days <= EOL_WARN_DAYS:
+            out.update(severity=OPT, text="%s: %s ends on %s (current: %s)" % (
+                label, by, end, current))
+        return out
+    if not by and (today - end).days < MINOR_GRACE_DAYS:
+        out.update(severity=OPT, text="%s gets no more updates, %s is out since %s - update to it"
+                   % (label, current, end))
+        return out
+    help_by = [c for c in sorted(paid, key=lambda c: list(CONTRACT_NAMES).index(oid + " " + c))
+               if paid[c] >= today and c not in SUPPORT.get(oid, [])]
+    out.update(severity=BAD, text="%s gets no updates since %s%s (current: %s) - update to it%s" % (
+        label, end, ", the end of %s" % by if by else "", current,
+        ", or with a contract: [eol] %s = %s" % (oid, help_by[0]) if help_by else ""))
+    return out
+
+
+def os_support(det, today):
+    """(cell, [(check, severity, text)]) for the end of support of a detected OS."""
+    label, end, by = det["label"], det.get("eol"), det.get("eol_by")
+    if end and end < today:
+        return C(label + " EOL", BAD), [("eol", BAD, "%s is end of life since %s%s - plan an OS "
+                                         "upgrade" % (label, end, " (end of %s)" % by if by else ""))]
+    sev, found = OK, []
+    minor = minor_support(det, today)
+    if minor and minor["severity"]:
+        found.append(("minor", minor["severity"], minor["text"]))
+        sev = OK if "minor" in IGNORE else minor["severity"]
+    if end and (end - today).days <= EOL_WARN_DAYS:
+        found.append(("eol", OPT, "%s reaches end of life on %s%s" % (
+            label, end, " (end of %s)" % by if by else "")))
+        return C(label + " eol " + end.strftime("%m/%y"), BAD if sev == BAD else OPT), found
+    return C(label, sev), found
+
+
+def support_text(k, det):
+    """'eol' and 'minor' in 'qmlint show' when there is nothing to complain about."""
+    if k == "minor":
+        minor = minor_support(det, datetime.date.today())
+        if minor and minor["by"]:
+            return "%s, %s until %s" % (det["label"], minor["by"], minor["until"])
+        has = any(o == det.get("id") for o, _ in EOL_MINOR_DATES)
+        return "current" if has else "no separate end for this OS"
+    if not det.get("eol"):
+        return "%s, end of support not known" % det["label"]
+    return "%s, supported until %s%s" % (det["label"], det["eol"], " (%s)" % det["eol_by"]
+                                         if det.get("eol_by") else "")
 
 
 # --------------------------------------------------------------------------
@@ -1604,8 +1753,8 @@ def detect_os(info):
         ostype = ("win11" if build >= 20348 else "win10" if build >= 10240 else
                   "win8" if build >= 9200 else "win7" if build >= 7600 else
                   "w2k8" if build >= 6000 else None)
-        return {"family": "windows", "label": label, "ostype": ostype,
-                "eol": None if longer else _date(EOL_DATES.get(("windows", label))),
+        end, by = (None, None) if longer else support_end("windows", label)
+        return {"family": "windows", "label": label, "ostype": ostype, "eol": end, "eol_by": by,
                 "tag": WIN_TAGS.get(label)}
     nm = (info.get("name") or "").replace(" GNU/Linux", "").strip()
     for long_name, short_name in SHORT_OS_NAMES:
@@ -1622,10 +1771,11 @@ def detect_os(info):
     major, minor = (nums + ["", ""])[:2]
     fam = "bsd" if oid in BSD_IDS else "linux"
     rule = TAG_RULES.get(oid)
+    end, by = support_end(oid, major, minor or "0")        # SLES 15 without SP is 15.0
     return {"family": fam, "label": ("%s %s" % (nm or oid, ver)).strip(),
-            "id": oid, "major": major,
+            "id": oid, "major": major, "minor": minor,
             "ostype": "l26" if fam == "linux" else "other",
-            "eol": eol_date(oid, major, minor or "0"),     # SLES 15 without SP is 15.0
+            "eol": end, "eol_by": by,
             "tag": tag_name(rule, major, minor) if rule and major else None}
 
 
@@ -3772,18 +3922,9 @@ def evaluate(vm, conf, storages, live_agent):
         add(BAD, "agent enabled, but no connection -> install/start the agent in the guest "
                  "(shutdowns wait for the timeout!)")
     elif vm.agent_state == "up" and det:
-        lbl, eol = det["label"], det.get("eol")
-        today = datetime.date.today()
-        if eol and eol < today:
-            cells["os"] = C(lbl + " EOL", BAD)
-            ck[0] = "eol"
-            add(BAD, "%s is end of life since %s - plan an OS upgrade" % (lbl, eol))
-        elif eol and (eol - today).days <= EOL_WARN_DAYS:
-            cells["os"] = C(lbl + " eol " + eol.strftime("%m/%y"), OPT)
-            ck[0] = "eol"
-            add(OPT, "%s reaches end of life on %s" % (lbl, eol))
-        else:
-            cells["os"] = C(lbl, OK)
+        cells["os"], found = os_support(det, datetime.date.today())
+        for ck[0], sev, text in found:
+            add(sev, text)
     elif vm.agent_state == "up":
         cells["os"] = C("agent ok, no info", OK)
     else:
@@ -4198,23 +4339,17 @@ def evaluate_ct(ct, conf, storages):
     if unmanaged:
         cells["os"] = C("unmanaged", PLAIN)
     elif det:
-        lbl, eol = det["label"], det.get("eol")
-        ck[0] = "eol"
-        if eol and eol < today:
-            cells["os"] = C(lbl + " EOL", BAD)
-            add(BAD, "%s is end of life since %s - plan an OS upgrade" % (lbl, eol))
-        elif eol and (eol - today).days <= EOL_WARN_DAYS:
-            cells["os"] = C(lbl + " eol " + eol.strftime("%m/%y"), OPT)
-            add(OPT, "%s reaches end of life on %s" % (lbl, eol))
-        else:
-            cells["os"] = C(lbl, OK)
+        cells["os"], found = os_support(det, today)
+        for ck[0], sev, text in found:
+            add(sev, text)
     else:
         why = ("node offline" if ct.source == "offline" else
                "stopped" if ct.status != "running" else
                "no SSH" if ct.source == "api" else "not readable")
         cells["os"] = C("? " + why, NA)
         oid, major = tag_os(ct.tags)
-        eol = eol_date(oid, *(re.findall(r"\d+", major or "") + ["", ""])[:2]) if oid else None
+        eol = (support_end(oid, *(re.findall(r"\d+", major or "") + ["", ""])[:2])[0] if oid
+               else None)
         if eol and eol < today:
             ck[0] = "eol"
             add(OPT, "OS unknown (%s) - the OS tag says %s %s, end of life since %s" % (
@@ -7649,7 +7784,7 @@ def explain(keys):
         print(paint("Checks", "bold") + "  (qmlint explain <check> for details)")
         for head, ks in (("VMs", VM_CHECK_KEYS), ("Containers", [
                 k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS])):
-            print("\n" + paint(head + (" (plus eol ostype tag unused onboot backup ha lock)"
+            print("\n" + paint(head + (" (plus eol minor ostype tag unused onboot backup ha lock)"
                                        if head == "Containers" else ""), "hdr"))
             for k in ks:
                 title, col, what = CHECK_INFO[k][:3]
@@ -7680,11 +7815,10 @@ def _ok_text(k, vm):
     if k == "agent":
         return {"up": "enabled, answering", "off": "–"}.get(
             vm.agent_state, "enabled" + (" (VM stopped)" if vm.status != "running" else ""))
-    if k == "eol":
-        if not det:
-            return "unknown (needs the guest agent)"
-        return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
-            else "%s, end of support not known" % det["label"]
+    if k in ("eol", "minor"):
+        return support_text(k, det) if det else "unknown (needs the guest agent)"
+    if k == "vnet":
+        return "no VLAN set by hand that a VNet could replace"
     if k == "qemu":
         return {True: "outdated", False: "current"}.get(vm.qemu_outdated, "unknown")
     if k == "unused":
@@ -7831,12 +7965,12 @@ def show_vm(vm, storages, probe):
 def _ct_ok_text(k, ct):
     c = ct.nxt
     mounts = ct_mounts(c)
-    if k == "eol":
-        det = ct.detected
-        if not det:
+    if k == "vnet":
+        return "no VLAN set by hand that a VNet could replace"
+    if k in ("eol", "minor"):
+        if not ct.detected:
             return "unknown (OS not readable)" if not ct.unmanaged else "unmanaged OS"
-        return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
-            else "%s, end of support not known" % det["label"]
+        return support_text(k, ct.detected)
     if k == "priv":
         return "unprivileged"
     if k == "nesting":
@@ -8267,9 +8401,9 @@ CONFIG_TEMPLATE = """\
 
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
-#   VMs: agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
+#   VMs: agent eol minor qemu ostype tag machine cpu fw scsihw bus unused cache discard
 #        iothread ssd balloon ksm cd nic vnet boot onboot snap backup ha lock
-#   CTs: priv nesting docker mpbackup bind raw (plus eol ostype tag unused vnet onboot
+#   CTs: priv nesting docker mpbackup bind raw (plus eol minor ostype tag unused vnet onboot
 #        snap backup ha lock)
 #ignore = ssd, ksm
 # Hint (~) if a NIC has a VLAN set by hand although an SDN VNet exists for this VLAN.
@@ -8290,13 +8424,22 @@ CONFIG_TEMPLATE = """\
 #Windows 11 = win11
 
 [eol]
-# Your own end-of-life dates, e.g. with a paid extension:  <os id>:<version> = YYYY-MM-DD
-# qmlint has the dates of all common systems built in ('qmlint explain eol').
-# <os id> as in /etc/os-release: debian ubuntu rhel rocky almalinux ol centos fedora sles
-#   opensuse-leap alpine amzn; also freebsd openbsd netbsd nixos linuxmint devuan
-# Windows: windows:Server 2016 = 2030-01-08
+# How long an OS gets security updates is stored in the qmlint script itself, not in this file.
+# Last updated: 2026-12-28
+# Source: endoflife.date; minor releases of RHEL: Red Hat (access.redhat.com).
+# The list is renewed with every qmlint update. More: 'qmlint explain eol', 'qmlint explain minor'
+# To deviate from it:
+#   Paid support - name the contract, qmlint knows its dates (several: rhel = eus, els):
+#     rhel = eus | enhanced-eus | e4s | els    ubuntu = pro      sles = ltss
+#     windows = esu                            debian = elts     ol = extended
+#   Any other date - overwrites the list:  <os id>:<version> = YYYY-MM-DD
+#     <os id> as in /etc/os-release (debian ubuntu rhel rocky almalinux ol centos fedora sles
+#     opensuse-leap alpine amzn ...) or windows
+#   Only one guest - 'qmlint accept <guest> eol' or 'qmlint accept <guest> minor'
+#rhel = eus
+#ubuntu = pro
 #ubuntu:20.04 = 2030-04-23
-#rhel:7 = 2029-05-31
+#windows:Server 2016 = 2030-01-08
 
 [display]
 # Columns that are always hidden on this host:
@@ -8512,7 +8655,19 @@ def load_config(path):
         own = {}
         for k, v in cp["eol"].items():
             fam, _, ver = k.partition(":")
-            if not re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()) or not ver:
+            if not ver:                        # rhel = eus
+                oid, valid = fam.strip().lower(), {}
+                for name in CONTRACT_NAMES:
+                    valid.setdefault(name.split()[0], []).append(name.split()[1])
+                names = [x for x in _list(v.lower()) if x != "none"]
+                if oid not in valid or set(names) - set(valid[oid]):
+                    warn("[eol] %s = %s: %s" % (k, v, "%s = %s" % (oid, " | ".join(
+                        ["none"] + valid[oid])) if oid in valid else "use <os>:<version> = "
+                        "YYYY-MM-DD, or a contract for " + ", ".join(sorted(valid))))
+                    continue
+                SUPPORT[oid] = names
+                continue
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()):
                 warn("[eol] %s = %s: use <os>:<version> = YYYY-MM-DD" % (k, v))
                 continue
             own[(fam.strip().lower(), ver.strip())] = v.strip()
@@ -8520,6 +8675,7 @@ def load_config(path):
             for key in [k for k in EOL_DATES if k[0] == oid and k[1].startswith(ver + ".")]:
                 del EOL_DATES[key]
         EOL_DATES.update(own)
+        EOL_OWN.update(own)
     if cp.has_section("display"):
         d = cp["display"]
         valid = set(k for k, _ in COLUMNS)
@@ -8744,6 +8900,19 @@ def stamp_config(text):
     return "\n".join(lines[:at] + (CONFIG_STAMP % __version__).split("\n") + lines[at:]) + "\n"
 
 
+EOL_NOTE_RE = re.compile(r"(?m)^(# Last updated: )(\d{4}-\d\d-\d\d)$")
+
+
+def renew_eol_note(path):
+    """Keep the date of the built-in end-of-life list in the config correct, without a prompt."""
+    before, content = read_config_snapshot(path)
+    text = (content or b"").decode("utf-8")
+    m = EOL_NOTE_RE.search(text)
+    if m and m.group(2) < EOL_DATA_DATE:
+        replace_config_snapshot(path, before, content, EOL_NOTE_RE.sub(
+            lambda x: x.group(1) + EOL_DATA_DATE, text).encode("utf-8"))
+
+
 def config_too_new(text):
     """The version that wrote the explanations if it is newer than this one: a node that is not
     updated yet must not put the old texts back into the cluster-wide file."""
@@ -8815,6 +8984,7 @@ def config_status(existing, template):
     changed built-in colors, "unknown": [(section, key, suggestion)]}"""
     cp = _cfgparser()
     cp.read_string(existing)
+    existing, template = (EOL_NOTE_RE.sub(r"\1-", x) for x in (existing, template))
     lines, sec = {}, None
     for line in existing.splitlines():
         head = SECTION_RE.match(line)
@@ -8961,6 +9131,7 @@ def config_after_update(path, interactive):
     if not path:
         return
     try:
+        renew_eol_note(path)
         before, content = read_config_snapshot(path)
         text = (content or b"").decode("utf-8")
         if config_too_new(text):
