@@ -106,9 +106,23 @@ class TestModes(VnetCase):
         for name in ("docker", "debian12", "vlan30", "appliance", "nested", "Test"):
             self.assertIsNone(Q.vnet_name_tag(name), name)
 
-    def test_vlan_off(self):
+    def test_documented_table(self):
+        """The combinations in the config template and the README."""
+        rows = re.findall(r"(?m)^#   (yes|no) +(vlan|name|both|no) +(\S+) +(\S+) ", Q.CONFIG_TEMPLATE)
+        self.assertEqual(len(rows), 6)
+        for vlan, vnet, nic, sdn in rows:
+            with patch.object(Q, "TAG_VLAN", vlan == "yes"):
+                for net, want in (("bridge=vmbr0,tag=20", nic), ("bridge=servers", sdn)):
+                    want = "" if want == "-" else ";" + want
+                    self.assertEqual(self.tags(vnet, "web", net), "web" + want, (vlan, vnet))
+                    if not want:                           # '-': left alone
+                        self.assertEqual(self.tags(vnet, "web;vlan9", net), "web;vlan9")
+
+    def test_only_vnets(self):
         with patch.object(Q, "TAG_VLAN", False):
-            self.assertEqual(self.tags("both", "servers;web", "bridge=iot"), "servers;web")
+            self.assertEqual(self.tags("name", "web;vlan20", "bridge=servers"), "web;servers")
+            self.assertEqual(self.tags("name", "web", "bridge=servers", "bridge=vmbr0,tag=30"),
+                             "web;servers")
 
     def test_own_vxlan_tag_without_vxlan_zone(self):
         self.sdn(config(servers=("unifi", 20)))
@@ -202,6 +216,13 @@ class TestRun(unittest.TestCase):
                       self.qmlint("", "show", "web01"))
         self.assertIn("net0 eth0 servers · VNet, VLAN 20 in zone unifi\n",
                       self.qmlint("", "show", "dns01"))
+
+    def test_vlan_no_alone_turns_everything_off(self):
+        for text, want in (("vlan = no\n", ""), ("vlan = no\nvnet = name\n", "servers"),
+                           ("vlan = no\nvnet = vlan\n", "vlan20")):
+            out = self.qmlint("[tags]\n" + text, "--fix", "--only", "tag", "web01", "dns01",
+                              input="no\n")
+            self.assertEqual("".join(re.findall(r"debian12;(vlan20|servers)$", out, re.M)), want)
 
     def test_wrong_values_warn(self):
         with open(self.conf, "w") as f:

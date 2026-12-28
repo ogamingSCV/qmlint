@@ -1,20 +1,28 @@
 """Additive configuration expansion from a verified qmlint release."""
+import ast
 import configparser
 import io
 import os
 import stat
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from helpers import load_qmlint, have, keypair, sign
+from helpers import QMLINT, load_qmlint
 
 Q = load_qmlint()
 
 
 class TestConfigExpansion(unittest.TestCase):
+    def test_template_is_a_plain_literal(self):
+        """Versions up to 1.20 read it from the downloaded file without running it."""
+        with open(QMLINT, encoding="utf-8") as f:
+            node = next(n for n in ast.parse(f.read()).body if isinstance(n, ast.Assign)
+                        and getattr(n.targets[0], "id", "") == "CONFIG_TEMPLATE")
+        self.assertEqual(ast.literal_eval(node.value), Q.CONFIG_TEMPLATE)
+
     def test_exact_insertions_and_idempotence(self):
         old = "# keep header\r\n[collect]\r\nssh = no  # custom\r\n# vm_runtime = no\r\n\r\n[tags]\r\nprod = live\r\nunknown = myvalue\r\n[storage]\r\nspecial = hdd\r\n[node:pve01]\r\ncollect.ssh = yes"
         new = Q.expand_config_text(old, Q.CONFIG_TEMPLATE)
@@ -62,7 +70,7 @@ class TestConfigExpansion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "nested" / "qmlint.conf"
             self.assertTrue(Q.expand_config_file(str(path), Q.CONFIG_TEMPLATE))
-            self.assertEqual(path.read_text(), Q.CONFIG_TEMPLATE)
+            self.assertEqual(path.read_text(), Q.stamp_config(Q.CONFIG_TEMPLATE))
             self.assertFalse(Q.expand_config_file(str(path), Q.CONFIG_TEMPLATE))
             path.write_bytes(b"[collect]\nssh = no\n")
             path.chmod(0o640)
@@ -104,54 +112,6 @@ class TestConfigExpansion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Q.expand_config_file(str(alias), Q.CONFIG_TEMPLATE)
             self.assertTrue(alias.is_symlink())
-
-    def test_literal_only_extraction(self):
-        data = b'CONFIG_TEMPLATE = "[test]\\n#key=1\\n"\nraise Exception("do not execute")\n'
-        self.assertEqual(Q.signed_config_template(data), "[test]\n#key=1\n")
-        with self.assertRaises(ValueError):
-            Q.signed_config_template(b'CONFIG_TEMPLATE = build_template()')
-        with self.assertRaises(ValueError):
-            Q.signed_config_template(b'CONFIG_TEMPLATE = "x"\nCONFIG_TEMPLATE = "y"')
-
-    @unittest.skipUnless(have("ssh-keygen"), "needs ssh-keygen")
-    def test_verified_install_and_failed_signature(self):
-        with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "installed"
-            target.write_bytes(b"old executable")
-            conf = Path(d) / "custom.conf"
-            before = b"[tags]\nsorting=off\n"
-            conf.write_bytes(before)
-            release = Path(d) / "qmlint"
-            release.write_bytes(b'__version__ = "99.0.0"\nCONFIG_TEMPLATE = "[tags]\\n#sorting=prompt\\n[tag_colors]\\n#mode=prompt\\n"\n')
-            key, pub = keypair(d)
-            sign(key, str(release))
-            sig = Path(str(release) + ".sig").read_bytes()
-            updater = Q.Updater()
-            data = release.read_bytes()
-            with patch.object(Q, "RELEASE_KEYS", [pub]), patch.object(updater, "_fetch", side_effect=[data + b"# tampered", sig]):
-                with self.assertRaises(Q.UpdateError):
-                    updater.install(str(target), str(conf))
-            self.assertEqual(target.read_bytes(), b"old executable")
-            self.assertEqual(conf.read_bytes(), before)
-            with patch.object(Q, "RELEASE_KEYS", [pub]), patch.object(updater, "_fetch", side_effect=[data, sig]), redirect_stdout(io.StringIO()):
-                self.assertEqual(updater.install(str(target), str(conf)), "99.0.0")
-            self.assertEqual(target.read_bytes(), data)
-            self.assertIn(b"[tag_colors]\n#mode=prompt", conf.read_bytes())
-            self.assertTrue(conf.read_bytes().startswith(before))
-            self.assertFalse(Q.expand_config_file(str(conf), Q.signed_config_template(data)))
-
-    def test_restart_expands_only_once_and_only_matching_version(self):
-        with patch.dict(os.environ, {"QMLINT_JUST_UPDATED": Q.__version__}, clear=True),              patch.object(Q, "expand_config_after_update") as expand:
-            self.assertEqual(Q.update_restart_config("/config"), Q.__version__)
-            self.assertIsNone(Q.update_restart_config("/config"))
-            expand.assert_called_once_with("/config", Q.CONFIG_TEMPLATE)
-        with patch.dict(os.environ, {"QMLINT_JUST_UPDATED": Q.__version__,
-                                    "QMLINT_CONFIG_EXPANDED": Q.__version__}, clear=True),              patch.object(Q, "expand_config_after_update") as expand:
-            self.assertEqual(Q.update_restart_config("/config"), Q.__version__)
-            expand.assert_not_called()
-        with patch.dict(os.environ, {"QMLINT_JUST_UPDATED": "0.0.0"}, clear=True),              patch.object(Q, "expand_config_after_update") as expand:
-            Q.update_restart_config("/config")
-            expand.assert_not_called()
 
     def test_policy_save_preserves_private_permissions_and_rejects_race(self):
         with tempfile.TemporaryDirectory() as d:

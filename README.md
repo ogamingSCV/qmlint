@@ -52,6 +52,7 @@ qmlint accepted                 # list exceptions: active, expired, no longer ne
 qmlint log [dc1]                # every change qmlint made (who, when, old → new)
 qmlint undo last                # revert the newest qmlint run (again: one step further back)
 qmlint housekeeping             # planned / due deletions of conversion backups
+qmlint config                   # your settings, new options; 'config migrate' renews the file
 qmlint redo last                # re-apply what the last undo reverted
 qmlint <command> --help         # help for one command (show, accept, undo, ...)
 qmlint explain                  # list of all checks
@@ -245,8 +246,9 @@ again. Unlike `[checks] ignore` in the config, exceptions are per guest and stay
 ## Configuration
 
 `/etc/pve/qmlint/qmlint.conf` holds everything specific to a cluster or customer, is the same
-on every node and is never touched by updates (`/etc/qmlint.conf` on hosts without
-`/etc/pve`). Print the commented template with `qmlint --print-config`. Examples:
+on every node; updates never change its settings (`/etc/qmlint.conf` on hosts without
+`/etc/pve`). `qmlint config` shows your settings and what is new, `qmlint --print-config` the
+commented template. Examples:
 
 ```ini
 [storage]
@@ -293,19 +295,21 @@ Trunks, untagged NICs and invalid VLAN values are not guessed; existing VLAN
 tags are retained if any NIC is ambiguous, and confirmed access VLANs are
 added. When every configured NIC has a valid explicit access VLAN, stale VLAN
 tags are replaced. Tags do not change actual virtual networking.
-`[tags] vlan = no` turns this off; existing VLAN tags are then left as they are.
 
 NICs on an SDN VNet have no VLAN tag of their own. qmlint reads the applied SDN configuration
-(`/etc/pve/sdn/.running-config`, not pending changes); `[tags] vnet` says what they get, here
-for VNet `servers` with VLAN 20:
+(`/etc/pve/sdn/.running-config`, not pending changes). `[tags] vlan` is for VLANs set on the
+NIC, `[tags] vnet` for VNets - here VLAN 20 and VNet `servers` for it:
 
-| `vnet =` | Tags |
-|---|---|
-| `vlan` (default) | `vlan20`, the same as `bridge=vmbr0,tag=20` |
-| `name` | `servers` |
-| `both` | `vlan20;servers` |
-| `no` | none; network tags of these guests are left alone |
+| `vlan` | `vnet` | NIC on `vmbr0` with VLAN 20 | NIC on VNet `servers` | |
+|---|---|---|---|---|
+| `yes` | `vlan` | `vlan20` | `vlan20` | all the same (default) |
+| `yes` | `name` | `vlan20` | `servers` | separate |
+| `yes` | `both` | `vlan20` | `vlan20;servers` | combined |
+| `yes` | `no` | `vlan20` | – | only VLANs set on the NIC |
+| `no` | `name` | – | `servers` | only VNets |
+| `no` | `no` | – | – | none |
 
+- `–`: network tags of these guests are left as they are. `vlan = no` without `vnet` means none.
 - VXLAN and EVPN zones give `vxlanN`. QinQ (two VLANs) and simple zones (none) have no number:
   only the name can be used. A VLAN set on the NIC inside a VNet is not guessed either.
 - The name has the color of its VLAN (`vlan*`), unless `[tag_colors]` has a rule for it.
@@ -471,29 +475,26 @@ An update is only installed if
 - its version is higher than the installed one (no downgrades),
 - it is valid Python.
 
-The executable is replaced atomically. After successful signature verification
-and installation, qmlint extracts the new release's literal config template
-without executing downloaded code for metadata, then expands the active
-`qmlint.conf` (including an explicit `--config` path). Existing options,
-comments, unknown/custom keys, whitespace and section order are retained.
-Missing sections and options are inserted as commented defaults; an older
-`enabled = no` policy is not overridden by a new `mode` option. If the file
-does not exist, the new commented template is created. Re-running expansion
-is a no-op.
+The executable is replaced atomically. The new version then looks at the config, see below.
 
-The config replacement uses a guarded same-directory temporary file and an
-atomic rename, preserving file ownership and mode where applicable. It
-checks for concurrent edits before replacement; avoid editing the file
-during an update because pmxcfs has no atomic compare-and-swap for this
-operation. Malformed files, symlinks, permission errors, unrecognized
-templates, and inherited defaults that could activate a newly added section
-are skipped with an actionable warning; the newly installed executable
-remains in place. A failed signature never triggers config expansion.
-A normal auto-update restart from an older updater performs the expansion
-once on the new binary; an older updater's explicit `--update` does not
-restart, so that one-time upgrade may require reviewing
-`qmlint --print-config` and merging missing options manually. Subsequent
-updates using this updater expand automatically.
+### Config after an update
+
+`qmlint config` shows your settings, options this version adds (with their explanation),
+explanations that changed, and options qmlint does not know (typos). It changes nothing.
+
+`qmlint config migrate` writes `qmlint.conf` anew: the template of the installed version with
+your settings filled in. After an update qmlint offers the same (`y` yes, `d` show the
+differences, Enter = not now).
+
+- Settings never change: if a single one would differ, nothing is written.
+- **Comments you wrote yourself may be removed.** The old file is kept as `qmlint.conf.old`
+  (the one before the last migration).
+- Without a terminal nothing is rebuilt; an update then only adds missing options as comments.
+  `qmlint config migrate --yes` migrates without asking.
+- The file notes the version of its explanations. A node with an older qmlint leaves a newer
+  file alone.
+- The file is replaced atomically with the same owner and mode. Symlinks, invalid files, files
+  with `[DEFAULT]` settings and files edited at the same moment are refused.
 
 ## Releasing (maintainer)
 

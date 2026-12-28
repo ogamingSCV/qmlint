@@ -116,6 +116,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 def http_server(directory, delay=0.0):
     handler = functools.partial(type("H", (Quiet,), {"delay": delay}), directory=directory)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv.handle_error = lambda *a: None         # a client that hung up is not worth a traceback
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, "http://127.0.0.1:%d/" % srv.server_address[1]
 

@@ -45,9 +45,9 @@ Colors: green = compliant   yellow = optional   red = must change
 """
 
 import argparse
-import ast
 import configparser
 import datetime
+import difflib
 import errno
 import glob
 import fnmatch
@@ -643,7 +643,7 @@ TAG_COLOR_MODE = None  # implicit prompt on an interactive first run
 TAG_SORT_MODE = None  # implicit prompt on interactive full scans
 TAG_ORDER_SUPPORTED = True  # main detects actual Datacenter setting and policy
 TAG_COLORS_PRUNE = True
-TAG_VLAN = True  # vlanN tags from the NICs' access VLANs
+TAG_VLAN = True  # vlanN tags for VLANs set on the NIC
 VNET_MODES = ("vlan", "name", "both", "no")
 TAG_VNET = "vlan"  # NICs on an SDN VNet: tag its VLAN number, its name, both, or ignore it
 VNET_HINT = True  # hint: VLAN set by hand although a VNet exists for it
@@ -723,7 +723,7 @@ def vnet_name_tag(name):
 
 def vnet_of_tag(tag):
     """The VNet a tag names; only if [tags] vnet = name or both."""
-    if not TAG_VLAN or TAG_VNET not in ("name", "both"):
+    if TAG_VNET not in ("name", "both"):
         return None
     return next((v for n, v in sdn_vnets().items() if vnet_name_tag(n) == tag.lower()), None)
 
@@ -763,7 +763,7 @@ def network_tags(conf):
                 found.add(vnet_number_tag(vnet))
             found.discard(None)
             complete = complete and bool(found) and not own
-        elif opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
+        elif not TAG_VLAN or opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
             complete = False
         else:
             found.add("vlan%d" % int(value))
@@ -832,7 +832,7 @@ def normalized_tags(g, conf, exempt=False):
         runtime = [t for t in runtime if t.lower() != "podman"] + ["podman"]
     runtime.sort(key=lambda t: t.lower())
     # A missing binary, stopped or inaccessible guest is not proof of no runtime.
-    detected_vlan, complete = network_tags(conf) if TAG_VLAN else (set(), False)
+    detected_vlan, complete = network_tags(conf)
     new_vlan = detected_vlan if complete else old_vlan | detected_vlan
     groups = {"environment": env, "os": os_part, "runtime": runtime,
               "manual": manual, "vlan": sorted(new_vlan, key=network_key)}
@@ -1211,7 +1211,7 @@ def save_tag_policy(path, section, key, mode):
     # Only called after an explicit permanent policy choice.
     try:
         before, content = read_config_snapshot(path)
-        text = CONFIG_TEMPLATE if content is None else content.decode("utf-8")
+        text = stamp_config(CONFIG_TEMPLATE) if content is None else content.decode("utf-8")
         parser = _cfgparser()
         parser.read_string(text)
         updated = set_keys(text, section, {key: mode})
@@ -6779,7 +6779,7 @@ def choose_unpriv_storage(storages):
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
             except OSError:
-                text = CONFIG_TEMPLATE
+                text = stamp_config(CONFIG_TEMPLATE)
             write_config(path, set_keys(text, "unpriv", {"storage": ans}))
             print(paint("  saved: [unpriv] storage = %s  (%s)" % (ans, path), NA))
         except OSError as e:
@@ -8016,9 +8016,9 @@ def run_accepted(guests):
 
 CONFIG_TEMPLATE = """\
 # qmlint settings - cluster-wide in /etc/pve/qmlint/qmlint.conf (/etc/qmlint.conf on hosts
-# without /etc/pve). Signed updates only add missing commented options; existing settings
-# are never overwritten. Everything is optional; remove the '#'
-# to use a line. Node-specific values go into [node:<name>] sections (see the end).
+# without /etc/pve). Everything is optional; remove the '#' to use a line. Node-specific
+# values go into [node:<name>] sections (see the end). 'qmlint config' shows your settings and
+# what is new; updates never change your settings.
 
 [update]
 # Check GitHub for a new signed release on every run (installs only after you confirm).
@@ -8094,14 +8094,17 @@ CONFIG_TEMPLATE = """\
 #nested = nested
 # Category order: each category exactly once, VLANs always sorted numerically within theirs.
 #order = environment, os, runtime, manual, vlan
-# vlanN tags from the access VLANs of the guest's NICs; no = leave VLAN tags alone.
-#vlan = yes
-# Guests on an SDN VNet have no VLAN on the NIC. Which tag do they get (vlan = yes)?
-#   vlan  the VLAN of the VNet: vlan20, as if it were set on the NIC (VXLAN/EVPN: vxlan20)
-#   name  the name of the VNet: servers
-#   both  vlan20 and servers
-#   no    none, leave the network tags of these guests alone
+# Network tags. Example: VLAN 20, and an SDN VNet "servers" for it.
+#   vlan  vnet    NIC on vmbr0 with VLAN 20    NIC on VNet servers
+#   yes   vlan    vlan20                       vlan20              all the same (default)
+#   yes   name    vlan20                       servers             separate
+#   yes   both    vlan20                       vlan20;servers      combined
+#   yes   no      vlan20                       -                   only VLANs set on the NIC
+#   no    name    -                            servers             only VNets
+#   no    no      -                            -                   none
+# '-' = network tags of these guests are left alone. vlan = no without vnet: none.
 # With name/both, tags that equal a VNet name are managed by qmlint (also removed).
+#vlan = yes
 #vnet = vlan
 # Independent guest tag sorting: prompt (default), on, auto, or off.
 #   on    report a wrong order (~), 'qmlint --fix' corrects it
@@ -8334,6 +8337,8 @@ def load_config(path):
     if cp.has_section("tags") and "vlan" in cp["tags"]:
         try:
             TAG_VLAN = cp["tags"].getboolean("vlan")
+            if not TAG_VLAN and "vnet" not in cp["tags"]:
+                TAG_VNET = "no"                # as before there was a choice for VNets
         except ValueError:
             warn("[tags] vlan must be yes/no")
     if cp.has_section("tags") and "vnet" in cp["tags"]:
@@ -8425,21 +8430,6 @@ def load_config(path):
 # --------------------------------------------------------------------------
 # Onboarding: qmlint --init
 # --------------------------------------------------------------------------
-
-def signed_config_template(data):
-    """Extract only the literal CONFIG_TEMPLATE from an already verified executable.
-    Do not execute or import the new code to obtain configuration metadata."""
-    tree = ast.parse(data, filename="qmlint")
-    definitions = [node.value for node in tree.body if isinstance(node, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == "CONFIG_TEMPLATE"
-                           for t in node.targets)]
-    if len(definitions) != 1 or not isinstance(definitions[0], ast.Constant):
-        raise ValueError("verified release has no unique literal config template")
-    template = definitions[0].value
-    if not isinstance(template, str) or not template.strip():
-        raise ValueError("verified release has an invalid config template")
-    return template
-
 
 def expand_config_text(existing, template):
     """Insert only missing commented options and sections; preserve existing bytes.
@@ -8625,9 +8615,262 @@ def expand_config_file(path, template):
     else:
         cp = _cfgparser()
         cp.read_string(template)
-        expanded = (template if not cp.defaults() and all(not cp[sec] for sec in cp.sections())
-                    else expand_config_text("", template)).encode("utf-8")
+        expanded = stamp_config(template if not cp.defaults() and
+                                all(not cp[sec] for sec in cp.sections())
+                                else expand_config_text("", template)).encode("utf-8")
     return replace_config_snapshot(path, before, content, expanded, new_mode=0o644)
+
+
+CONFIG_STAMP = ("# Explanations of qmlint %s. 'qmlint config migrate' renews them and keeps all\n"
+                "# settings, but not your own comments.")
+CONFIG_STAMP_RE = re.compile(r"^# Explanations of qmlint (\d+\.\d+\.\d+)\b", re.M)
+NODE_EXAMPLE_RE = re.compile(r"^\s*[#;]\s*\[node:", re.I)
+TEMPLATE_KEY_RE = re.compile(r"^#?([^#;\s][^=]*?)\s*=")          # '#key = value', not '# prose'
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+# Sections whose keys are free (storage IDs, tags, OS names): the template only has examples
+FREE_SECTIONS = ("storage", "tag_colors", "tag_format", "tag_windows", "eol")
+
+
+def stamp_config(text):
+    """Note the qmlint version of the explanations at the end of the first comment block."""
+    lines = text.splitlines()
+    at = next((i for i, l in enumerate(lines) if not l.startswith("#")), len(lines))
+    return "\n".join(lines[:at] + (CONFIG_STAMP % __version__).split("\n") + lines[at:]) + "\n"
+
+
+def config_too_new(text):
+    """The version that wrote the explanations if it is newer than this one: a node that is not
+    updated yet must not put the old texts back into the cluster-wide file."""
+    m = CONFIG_STAMP_RE.search(text)
+    return m.group(1) if m and _vtuple(m.group(1)) > _vtuple(__version__) else None
+
+
+def rebuild_config(existing, template):
+    """The template with the active settings of an existing config filled in. Only the
+    settings survive, not the comments. Refuses unless every setting is exactly the same."""
+    old, new = _cfgparser(), _cfgparser()
+    old.read_string(existing)
+    if old.defaults():
+        raise ValueError("[DEFAULT] settings cannot be migrated - move them into their sections")
+    left = dict((sec, dict(old[sec])) for sec in old.sections())
+    entry = lambda k, v: "%s = %s" % (k, v.replace("\n", "\n\t"))
+    out, sec, last, example = [], None, 0, False
+
+    def own_keys():                  # storage IDs, colors ...: after the examples
+        out[last:last] = [entry(k, v) for k, v in left.pop(sec, {}).items()]
+    for line in template.splitlines():
+        head = SECTION_RE.match(line)
+        if head:
+            own_keys()
+            sec, example = head.group(1), False
+        example = example or bool(NODE_EXAMPLE_RE.match(line))
+        key = TEMPLATE_KEY_RE.match(line) if sec and not head and not example else None
+        if key:
+            name = key.group(1)
+            line = (entry(name, left[sec].pop(name)) if name in left.get(sec, {})
+                    else line if line.startswith("#") else "#" + line)
+        out.append(line)
+        if head or key:
+            last = len(out)
+    own_keys()
+    for sec, keys in left.items():             # [node:...] and sections qmlint does not know
+        out += ["", "[%s]" % sec] + [entry(k, v) for k, v in keys.items()]
+    text = stamp_config("\n".join(out))
+    new.read_string(text)
+    for sec in set(old.sections()) | set(new.sections()):
+        if (dict(old[sec]) if sec in old else {}) != (dict(new[sec]) if sec in new else {}):
+            raise ValueError("the settings in [%s] would not stay the same" % sec)
+    return text
+
+
+def template_options(template):
+    """[(section, key, explanation lines, template line)] in template order."""
+    out, sec, text, example = [], None, [], False
+    for line in template.splitlines():
+        head = SECTION_RE.match(line)
+        if head:
+            sec, text, example = head.group(1), [], False
+            continue
+        example = example or bool(NODE_EXAMPLE_RE.match(line))
+        key = TEMPLATE_KEY_RE.match(line)
+        if not sec or example:
+            continue
+        if key:
+            out.append((sec, key.group(1), text, line))
+            text = []
+        elif line.strip():
+            text.append(line)
+    return out
+
+
+def config_status(existing, template):
+    """What a config lacks compared to the template: {"set": [(section, key, value)], "new":
+    [(section, key, explanation, line)], "changed": ["[section] key"], "colors": number of new or
+    changed built-in colors, "unknown": [(section, key, suggestion)]}"""
+    cp = _cfgparser()
+    cp.read_string(existing)
+    lines, sec = {}, None
+    for line in existing.splitlines():
+        head = SECTION_RE.match(line)
+        if head:
+            sec = head.group(1)
+            lines.setdefault(sec, set())
+        elif sec and line.strip():
+            lines[sec].add(line.strip())
+    options = template_options(template)
+    st = {"set": [(s, k, v) for s in cp.sections() for k, v in cp[s].items()],
+          "new": [], "changed": [], "colors": 0, "unknown": []}
+    block, shown = [], []                       # options in a row can share one explanation
+    for sec, key, text, line in options:
+        block = text or block
+        have = lines.get(sec, set())
+        active = sec in cp and key in cp[sec]
+        commented = any(re.match(r"[#;]\s*%s\s*=" % re.escape(key), l) for l in have)
+        stale = any(l not in have for l in text) or not active and line not in have
+        if sec in FREE_SECTIONS and key not in ("mode", "prune_unused"):
+            if sec == "tag_colors":
+                st["colors"] += bool(sec in lines and stale)
+            elif text and any(l not in have for l in text):
+                st["changed"].append("[%s]" % sec)
+        elif not active and not commented:
+            st["new"].append((sec, key, [] if block is shown else block, line))
+            shown = block
+        elif stale:
+            st["changed"].append("[%s] %s" % (sec, key))
+    known = {}
+    for sec, key, _, _ in options:
+        known.setdefault(sec, []).append(key)
+    for sec, key, _ in st["set"]:
+        where = sec
+        if sec.lower().startswith("node:"):
+            if "." not in key:
+                continue                       # storage media
+            where, _, key = key.partition(".")
+        if where in FREE_SECTIONS or key in known.get(where, []):
+            continue
+        near = difflib.get_close_matches(key, known.get(where, []), 1)
+        if not near and where not in known:
+            near = ["[%s]" % s for s in difflib.get_close_matches(where, list(known), 1)]
+        st["unknown"].append((sec, key if where == sec else "%s.%s" % (where, key),
+                              near[0] if near else None))
+    return st
+
+
+def print_config_news(st):
+    if st["new"]:
+        print(paint("New options", "bold"))
+        for sec, key, text, line in st["new"]:
+            print("  [%s] %s" % (sec, paint(line.lstrip("#"), OK)))
+            for l in text:
+                print(paint("      " + l[1:].rstrip(), NA))
+    if st["changed"]:
+        print(paint("Changed explanations", "bold"))
+        print(_wrap("", ", ".join(dict.fromkeys(st["changed"])), 98, indent=2).rstrip())
+    if st["colors"]:
+        print("%d built-in color(s) new or changed in [tag_colors]" % st["colors"])
+
+
+def migrate_config_texts(path, before, content, ask):
+    """Write the rebuilt config. ask: show a prompt first. True if written."""
+    old = content.decode("utf-8")
+    new = rebuild_config(old, CONFIG_TEMPLATE)
+    print("Your settings stay exactly the same. Comments you wrote yourself may be removed "
+          "(old file: %s.old)." % path)
+    while ask:
+        ch = read_key("Update the config? [y]es / [d]iff / [N]ot now: ", "ydn", "n")
+        if ch == "y":
+            break
+        if ch == "n":
+            print("Not changed - later with 'qmlint config migrate'.")
+            return False
+        for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "now", "new", "",
+                                         n=1):
+            print(paint(line, {"+": OK, "-": BAD, "@": NA}[line[0]]) if line[:1] in "+-@"
+                  else line)
+    kept = read_config_snapshot(path + ".old")
+    replace_config_snapshot(path + ".old", kept[0], kept[1], content,
+                            new_mode=stat.S_IMODE(before.st_mode))
+    replace_config_snapshot(path, before, content, new.encode("utf-8"))
+    print(paint("✓ Config updated: %s" % path, OK))
+    return True
+
+
+CONFIG_ERRORS = (OSError, ValueError, UnicodeError, configparser.Error)
+
+
+def run_config(args):
+    """qmlint config [migrate]"""
+    path, tty = args.config, sys.stdin.isatty() and sys.stdout.isatty()
+    if args.targets not in ([], ["migrate"]):
+        sys.exit("Usage: qmlint config [migrate]")
+    if args._updated:
+        config_after_update(path, tty and not args.yes)
+        return 0
+    try:
+        before, content = read_config_snapshot(path)
+        if content is None:
+            if not args.targets:
+                print("No config yet (%s): everything is at its default.\n'qmlint --init' or "
+                      "'qmlint config migrate' creates it." % path)
+                return 0
+            expand_config_file(path, CONFIG_TEMPLATE)
+            print(paint("✓ Created %s (all options as comments)" % path, OK))
+            return 0
+        text = content.decode("utf-8")
+        st = config_status(text, CONFIG_TEMPLATE)
+        newer = config_too_new(text)
+        if not args.targets:
+            print(paint(path, "bold"))
+            print(paint("Your settings", "bold") + ("" if st["set"] else ": none, all defaults"))
+            for sec, key, value in st["set"]:
+                print("  [%s] %s = %s" % (sec, key, value.replace("\n", " ")))
+        for sec, key, near in st["unknown"]:
+            print(paint("~ [%s] %s: qmlint does not know this option, it has no effect%s" % (
+                sec, key, " - did you mean %s?" % near if near else ""), OPT))
+        if newer:
+            print(paint("The config was written for qmlint %s, this node has %s - update qmlint "
+                        "here first ('qmlint --update')." % (newer, __version__), OPT))
+            return 1 if args.targets else 0
+        if not (st["new"] or st["changed"] or st["colors"]):
+            print(paint("✓ The config has all options and explanations of qmlint %s"
+                        % __version__, OK))
+            return 0
+        print_config_news(st)
+        if not args.targets:
+            print("\nPut them into the file, keeping your settings: qmlint config migrate")
+            return 0
+        if not tty and not args.yes:
+            sys.stderr.write("No terminal: 'qmlint config migrate --yes' writes without asking.\n")
+            return 1
+        migrate_config_texts(path, before, content, ask=not args.yes)
+        return 0
+    except CONFIG_ERRORS as exc:
+        print(paint("✗ Config not changed: %s" % exc, BAD), file=sys.stderr)
+        return 1
+
+
+def config_after_update(path, interactive):
+    """First start of a new version: offer what it brings for the config. Without a terminal
+    only missing options are added, as comments."""
+    if not path:
+        return
+    try:
+        before, content = read_config_snapshot(path)
+        text = (content or b"").decode("utf-8")
+        if config_too_new(text):
+            return
+        if not interactive or content is None:
+            expand_config_after_update(path, CONFIG_TEMPLATE)
+            return
+        st = config_status(text, CONFIG_TEMPLATE)
+        if st["new"] or st["changed"] or st["colors"]:
+            print(paint("\nqmlint %s has something new for %s" % (__version__, path), "bold"))
+            print_config_news(st)
+            migrate_config_texts(path, before, content, ask=True)
+            print()
+    except CONFIG_ERRORS as exc:
+        print(paint("Config not changed: %s. 'qmlint config' shows what is new." % exc, OPT),
+              file=sys.stderr)
 
 
 def expand_config_after_update(path, template):
@@ -8643,11 +8886,11 @@ def expand_config_after_update(path, template):
 
 
 def update_restart_config(path):
-    """Old updater versions restart the verified binary without the expansion marker."""
+    """Restarted by the updater: offer the config news of this version."""
     just_updated = os.environ.pop("QMLINT_JUST_UPDATED", None)
-    expansion_attempted = os.environ.pop("QMLINT_CONFIG_EXPANDED", None)
-    if just_updated == __version__ and expansion_attempted != __version__:
-        expand_config_after_update(path, CONFIG_TEMPLATE)
+    os.environ.pop("QMLINT_CONFIG_EXPANDED", None)       # set by versions up to 1.20
+    if just_updated == __version__:
+        config_after_update(path, sys.stdin.isatty() and sys.stdout.isatty())
     return just_updated
 
 
@@ -8735,7 +8978,7 @@ def apply_plan(cluster_path, plan):
         with open(cluster_path, encoding="utf-8") as f:
             text = f.read()
     except OSError:
-        text = CONFIG_TEMPLATE
+        text = stamp_config(CONFIG_TEMPLATE)
     by_sec = {}
     for sec, k, v, _ in plan:
         by_sec.setdefault(sec, {})[k] = v
@@ -8890,7 +9133,7 @@ def run_init(path, missing=False):
     Shared storages go to [storage], local ones to [node:<name>]. missing: only ask what
     is neither detected nor configured (a new node)."""
     existed = os.path.exists(path)
-    text = open(path, encoding="utf-8").read() if existed else CONFIG_TEMPLATE
+    text = open(path, encoding="utf-8").read() if existed else stamp_config(CONFIG_TEMPLATE)
     print(paint("qmlint setup - storage media", "bold") + paint("   %s" % path, NA))
     if not missing:
         print("qmlint sets ssd=1 on disks whose storage is SSD-backed (and removes it on HDDs).\n"
@@ -9030,7 +9273,7 @@ class Updater(object):
             return v
         return None
 
-    def install(self, target, config_path=None):
+    def install(self, target):
         data = self._fetch("qmlint", 60)
         sig = self._fetch("qmlint.sig", 30, 64 * 1024)
         m = re.search(rb'^__version__ = "(\d+\.\d+\.\d+)"', data, re.M)
@@ -9055,13 +9298,6 @@ class Updater(object):
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
-        if config_path:
-            try:
-                template = signed_config_template(data)  # signature already verified above
-                expand_config_after_update(config_path, template)
-            except (ValueError, SyntaxError) as exc:
-                print(paint("Config expansion skipped: %s. Run qmlint --print-config to review "
-                            "new options." % exc, OPT), file=sys.stderr)
         return newv
 
 
@@ -9072,7 +9308,7 @@ def self_path():
 def install_and_restart(upd):
     """Install the verified update and re-run qmlint with the same arguments."""
     try:
-        v = upd.install(self_path(), CONFIG_IN_USE[0])
+        v = upd.install(self_path())
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
         print(paint("✗ Update failed, nothing changed: %s - continuing with %s"
                     % (e, __version__), BAD))
@@ -9080,7 +9316,7 @@ def install_and_restart(upd):
     print(paint("✓ Updated to qmlint %s (signature verified) - restarting ..." % v, OK))
     sys.stdout.flush()
     sys.stderr.flush()
-    env = dict(os.environ, QMLINT_JUST_UPDATED=v, QMLINT_CONFIG_EXPANDED=v)
+    env = dict(os.environ, QMLINT_JUST_UPDATED=v)
     os.execve(sys.executable, [sys.executable, self_path()] + sys.argv[1:], env)
 
 
@@ -9104,9 +9340,14 @@ def offer_update(upd, args, explicit=False):
                                 % (__version__, new)) != "y":
         return
     try:
-        v = upd.install(self_path(), CONFIG_IN_USE[0])
+        v = upd.install(self_path())
         print(paint("✓ Updated to qmlint %s (signature verified). Active from the next run."
                     % v, OK))
+        sys.stdout.flush()
+        if CONFIG_IN_USE[0]:                   # the new version knows its own options
+            subprocess.run([sys.executable, self_path(), "--config", CONFIG_IN_USE[0],
+                            "--no-update-check", "config", "--_updated"]
+                           + (["--yes"] if args.yes else []))
     except (UpdateError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
         print(paint("✗ Update failed, nothing changed: %s" % e, BAD))
 
@@ -9133,7 +9374,7 @@ _qmlint() {
       --fix) fix=1 ;;
       --only) [[ "${COMP_WORDS[i+1]}" != -* ]] && ((i++)) ;;
       -*) [[ "$vopts" == *" $w "* ]] && ((i++)) ;;
-      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo housekeeping " == *" $w "* ]]; then
+      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo housekeeping config " == *" $w "* ]]; then
            cmd="$w"
          else
            ((npos++))
@@ -9171,6 +9412,7 @@ _qmlint() {
       fi
       [[ $npos -gt 1 ]] && return ;;
     accepted|housekeeping) return ;;
+    config) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "migrate" -- "$cur") ); return ;;
     undo|redo) [[ $npos -eq 0 ]] && words="last $(qmlint --_complete runs 2>/dev/null)" ;;
     "")
       # first word: Tab alone lists the commands; with a prefix, commands and guests
@@ -9307,6 +9549,7 @@ COMMANDS = [
     ("undo", "revert qmlint changes: the last run, a run, a guest, one key"),
     ("redo", "re-apply what undo reverted"),
     ("housekeeping", "scheduled deletions of conversion backups: what is planned, run what is due"),
+    ("config", "your settings and what is new; 'config migrate' renews the file, keeps settings"),
 ]
 COMMAND_NAMES = [c for c, _ in COMMANDS]
 GUESTS_HELP = ("VMID, name, short hostname (dc1 -> dc1.example.com) or unique name prefix; "
@@ -9518,6 +9761,19 @@ def build_parser(command):
                             "a deletion has been scheduled, never before.",
                 epilog="Examples:\n  qmlint housekeeping\n"
                        "  journalctl -t qmlint                 what the timer did")
+    elif command == "config":
+        ap = mk(prog="qmlint config", usage="qmlint config [migrate] [options]",
+                description="Without argument: your settings, options this version adds, "
+                            "explanations that changed, and options qmlint does not know. Changes "
+                            "nothing.\nmigrate: writes the config anew from the template of this "
+                            "version with your settings filled in, after showing what changes. "
+                            "The old file is kept as qmlint.conf.old. Comments you wrote yourself "
+                            "may be removed.\nqmlint offers the same after an update.",
+                epilog="Examples:\n  qmlint config\n  qmlint config migrate")
+        g = ap.add_argument_group("Arguments")
+        g.add_argument("targets", nargs="*", metavar="migrate", help="renew the config file")
+        g.add_argument("--yes", action="store_true", help="migrate without asking")
+        g.add_argument("--_updated", action="store_true", help=argparse.SUPPRESS)
     else:                                                       # undo / redo
         undo = command == "undo"
         ap = mk(prog="qmlint " + command,
@@ -9625,6 +9881,8 @@ def main():
         return
     if command == "housekeeping":
         sys.exit(run_housekeeping())
+    if command == "config":
+        sys.exit(run_config(args))
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
     if just_updated:
