@@ -1094,6 +1094,9 @@ def color_rule(tag):
     return None
 
 
+TAG_STYLE_PLACE = "Datacenter -> Options -> Tag Style Override"
+
+
 def color_plan(options, tags, prune=False):
     """Preserve unrelated tag-style properties and all unmanaged color entries.
     Unknown or malformed formats fail closed."""
@@ -1116,9 +1119,12 @@ def color_plan(options, tags, prune=False):
             for entry in val.split(";") if val else []:
                 parts = entry.split(":")
                 if (len(parts) not in (2, 3) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", parts[0])
-                        or any(not re.fullmatch(r"[0-9A-Fa-f]{6}", p) for p in parts[1:])
-                        or parts[0] in colors):
-                    raise ValueError("unsupported color-map entry")
+                        or any(not re.fullmatch(r"[0-9A-Fa-f]{6}", p) for p in parts[1:])):
+                    raise ValueError("entry '%s' is not <tag>:<RRGGBB>[:<RRGGBB>] - correct it in "
+                                     "%s" % (trunc(entry, 40), TAG_STYLE_PLACE))
+                if parts[0] in colors:
+                    raise ValueError("tag '%s' has two colors - remove one in %s" % (
+                        parts[0], TAG_STYLE_PLACE))
                 colors[parts[0]] = ":".join(parts[1:])
         fields.append(field)
     changes = []

@@ -72,6 +72,14 @@ class TestTagColors(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Q.color_plan({"tag-style": style}, ["prod"])
 
+    def test_message_names_the_wrong_entry(self):
+        for colors, text in (("a:000000;web:12345", "entry 'web:12345' is not <tag>:<RRGGBB>"),
+                             ("a:000000;", "entry '' is not"),
+                             ("web:000000;a:111111;web:222222", "tag 'web' has two colors")):
+            with self.assertRaisesRegex(ValueError, re.escape(text)) as e:
+                Q.color_plan({"tag-style": "color-map=" + colors}, ["prod"])
+            self.assertIn("Tag Style Override", str(e.exception))
+
     def test_read_only_decline_incomplete_and_race(self):
         g = self.guest("prod")
         before = {"tag-style": {"shape": "circle"}}
