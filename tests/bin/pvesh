@@ -302,6 +302,8 @@ def main():
     m = re.match(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/config$", path)
     if method == "set" and m:
         node, kind, vmid = m.groups()
+        if "tags" in params and str(state.get("fail_tags")) == vmid:
+            fail("cannot update tags", 500)
         p = conf_path(node, vmid, kind)
         secs, order = read_conf(p)
         running = any(str(r["vmid"]) == vmid and r["status"] == "running"

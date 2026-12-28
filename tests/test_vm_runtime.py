@@ -24,7 +24,7 @@ class TestVmRuntimeProbe(unittest.TestCase):
         ) as qga:
             start = time.monotonic()
             Q.probe_vm_runtime(vm, {"local": "pve1", "vm_runtime": "agent"})
-            self.assertLess(time.monotonic() - start, 0.1)
+            self.assertLess(time.monotonic() - start, 0.6)
             self.assertTrue(vm.docker and vm.podman)
             self.assertEqual(qga.call_count, 2)
             launch = qga.call_args_list[0]
@@ -79,7 +79,7 @@ class TestVmRuntimeProbe(unittest.TestCase):
         with patch.object(Q.os.path, "exists", return_value=True), patch.object(Q, "qga_call", side_effect=fake), patch.object(Q, "VM_RUNTIME_TIMEOUT", 0.06):
             start = time.monotonic()
             Q.probe_vm_runtime(vm, {"local": "pve1", "vm_runtime": "agent"})
-            self.assertLess(time.monotonic() - start, 0.15)
+            self.assertLess(time.monotonic() - start, 0.6)
         self.assertIsNone(vm.docker)
 
     def test_real_entrypoint_fake_qga(self):

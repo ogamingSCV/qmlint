@@ -738,6 +738,76 @@ def normalized_tags(g, conf, exempt=False):
 
 
 
+def ordered_tags(tags, detected=None):
+    """The same tags in category order: nothing added, renamed or removed."""
+    os_part = os_tags(tags, detected)
+    if detected and detected.get("tag"):
+        os_part.append(detected["tag"])
+
+    def key(tag):
+        match = VLAN_TAG_RE.fullmatch(tag)
+        if tag.lower() in PROD_TAGS | NONPROD_TAGS:
+            return TAG_ORDER.index("environment"), 0, ""
+        if tag in os_part:
+            return TAG_ORDER.index("os"), 0, ""
+        if tag.lower() in RUNTIME_TAGS:
+            return TAG_ORDER.index("runtime"), 0, tag.lower()
+        if match and int(match.group(1)) <= 4094:
+            return TAG_ORDER.index("vlan"), int(match.group(1)), ""
+        return TAG_ORDER.index("manual"), 0, ""
+    return sorted(tags, key=key)                # stable: equal keys keep their order
+
+
+def apply_tag_order(guests, verbose=False):
+    """[tags] sorting = auto: put the tags guests already have into category order, without
+    asking. Works on the configs as they are now (after --fix). Locked, offline and accepted
+    guests are left alone. Logged, but not a step for 'undo last'."""
+    now, work = _Guests(), []
+    for g in guests:
+        if g.error or g.source == "offline" or any(
+                k == "tag" for k, _, _, _ in getattr(g, "accepted", [])):
+            continue
+        cur = now.get(g.vmid)
+        if cur is None or cur.cur.get("lock"):
+            continue
+        tags = parse_tags(cur.nxt.get("tags"))
+        new = ordered_tags(tags, g.detected)
+        if new != tags:
+            work.append((cur, cur.nxt.get("tags"), ";".join(new)))
+    if not work:
+        return
+    rec, failed, done = ChangeLog("sort"), [], 0
+
+    def write(item):
+        fresh = _Guests().get(item[0].vmid)     # somebody may be editing right now
+        if fresh is None or fresh.cur.get("lock") or fresh.nxt.get("tags") != item[1]:
+            return "changed meanwhile, next run"
+        try:
+            pvesh("set", api_base(item[0]) + "/config", {"tags": item[2]})
+            return None
+        except PveshError as e:
+            return str(e)
+    print()
+    with ActionSpinner("Sorting tags of %d guest(s)…" % len(work)):
+        for g, _, _ in work:
+            rec.backup(g)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(write, work))
+    for (g, old, new), err in zip(work, results):
+        if err:
+            failed.append((g, err))
+            continue
+        done += 1
+        rec.record(g, [("tags", old, new, "")])
+        if verbose:
+            print("  %d %s: %s → %s" % (g.vmid, g.name, old, new))
+    rec.save()
+    if done:
+        print(paint("✓ Tag order synchronized (%d guest%s)" % (done, "" if done == 1 else "s"), OK))
+    for g, err in failed:
+        print(paint("  ✗ %d %s: tags not sorted: %s" % (g.vmid, g.name, err), BAD))
+
+
 def color_rule(tag):
     """Exact overrides precede wildcards; longest literal prefix then lexical tie-break."""
     t = tag.lower()
@@ -1024,7 +1094,8 @@ def save_color_mode(path, mode):
 
 
 def check_cluster_sorting(guests, interactive, path, verbose=False):
-    """Independent sort policy; never changes Datacenter ordering without confirmation."""
+    """Independent sort policy; changes Datacenter ordering only after confirmation or with
+    the explicit policy sorting = auto."""
     global TAG_ORDER_SUPPORTED, TAG_SORT_MODE
     if TAG_SORT_MODE == "off":
         TAG_ORDER_SUPPORTED = False
@@ -1034,7 +1105,8 @@ def check_cluster_sorting(guests, interactive, path, verbose=False):
     TAG_ORDER_SUPPORTED = local_tag_order_supported()
     if TAG_ORDER_SUPPORTED:
         return
-    if not interactive:
+    auto = TAG_SORT_MODE == "auto"
+    if not interactive and not auto:
         if TAG_SORT_MODE == "on":
             print()
             print(paint("Tag sorting: PVE ordering is alphabetical; order-only fixes skipped. "
@@ -1062,33 +1134,39 @@ def check_cluster_sorting(guests, interactive, path, verbose=False):
             fields.append("ordering=config")
         new_style = ",".join(fields)
         print()
-        print(paint("Tag sorting: PVE currently sorts tags alphabetically. "
-                    "Enable configuration ordering to preserve qmlint's category order.", OPT))
-        print("Cluster-wide: affects all users and nodes.")
-        choice = read_key("Enable sorting? y=enable and remember, o=disable checks, N=skip: ", "yon", "n")
+        if not auto:
+            print(paint("Tag sorting: PVE currently sorts tags alphabetically. Enable "
+                        "configuration ordering to preserve qmlint's category order.", OPT))
+            print("Cluster-wide: affects all users and nodes.")
+        choice = "a" if auto else read_key(
+            "Enable sorting? y=enable and remember, a=enable and auto-sort guest tags in future, "
+            "o=disable checks, N=skip: ", "yaon", "n")
         if choice == "o":
             if save_tag_policy(path, "tags", "sorting", "off"):
                 TAG_SORT_MODE = "off"
             return
-        if choice != "y":
+        if choice not in ("y", "a"):
             return
         options = verify_tag_style_write(inventory, local_snapshot)
         params = {"tag-style": new_style}
         if isinstance(options.get("digest"), str) and options["digest"]:
             params["digest"] = options["digest"]
-        else:
+        elif verbose or not auto:
             print("No API digest; avoid concurrent Datacenter edits.")
         previous_order = "alphabetical" if order_fields else "(default: alphabetical)"
-        print("Previous tag style: ordering=%s" % previous_order)
+        if verbose or not auto:
+            print("Previous tag style: ordering=%s" % previous_order)
         if verbose:
             print("Previous full tag-style (recovery): %s" % (style or "(unset)"))
         pvesh("set", "/cluster/options", params)
         observed = pvesh("get", "/cluster/options", timeout=15)
         verify_tag_style_persisted(observed, new_style)
         TAG_ORDER_SUPPORTED = True
-        if save_tag_policy(path, "tags", "sorting", "on"):
-            TAG_SORT_MODE = "on"
-        print(paint("Tag sorting: configuration ordering verified", OK))
+        mode = "auto" if choice == "a" else "on"
+        if not auto and save_tag_policy(path, "tags", "sorting", mode):
+            TAG_SORT_MODE = mode
+        print(paint("✓ Datacenter tag ordering set to configuration" if auto
+                    else "Tag sorting: configuration ordering verified", OK))
     except (ValueError, KeyError, TypeError, AttributeError, PveshError, OSError) as exc:
         print(paint("Tag sorting: skipped or failed (%s)" % exc, OPT))
 
@@ -7870,7 +7948,10 @@ CONFIG_TEMPLATE = """\
 #order = environment, os, runtime, manual, vlan
 # vlanN tags from the access VLANs of the guest's NICs; no = leave VLAN tags alone.
 #vlan = yes
-# Independent guest tag sorting: prompt (default), on, or off.
+# Independent guest tag sorting: prompt (default), on, auto, or off.
+#   on    report a wrong order (~), 'qmlint --fix' corrects it
+#   auto  also put existing tags into order at the end of every full run, without asking
+#         (order only: tags are never added, renamed or removed)
 #sorting = prompt
 
 [tag_colors]
@@ -8099,10 +8180,10 @@ def load_config(path):
             warn("[tags] vlan must be yes/no")
     if cp.has_section("tags") and "sorting" in cp["tags"]:
         value = cp["tags"]["sorting"].strip().lower()
-        if value in ("prompt", "on", "off"):
+        if value in ("prompt", "on", "auto", "off"):
             TAG_SORT_MODE = value
         else:
-            warn("[tags] sorting must be prompt/on/off")
+            warn("[tags] sorting must be prompt/on/auto/off")
             TAG_SORT_MODE = "off"
     if cp.has_section("tag_colors"):
         block = cp["tag_colors"]
@@ -9529,6 +9610,9 @@ def main():
         check_cluster_sorting(shown, interactive, args.config, verbose=args.verbose)
     if args.fix is not None:
         run_fix(shown, storages, args, set(ids))
+    if (full_tag_scope and TAG_SORT_MODE == "auto" and TAG_ORDER_SUPPORTED
+            and not probe.stats.get("errors")):
+        apply_tag_order(shown, verbose=args.verbose)
     # One color proposal based on the final guest inventory. In --fix runs,
     # this includes freshly normalized tags and avoids duplicate confirmations.
     if color_allowed:

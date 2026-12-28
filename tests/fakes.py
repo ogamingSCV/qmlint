@@ -5,8 +5,8 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 import threading
+import time
 
 
 class _Server(object):
@@ -16,16 +16,19 @@ class _Server(object):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
         self.sock.listen(16)
-        self.handler = handler
+        self.path, self.handler = path, handler
         self.closed = False
-        t = threading.Thread(target=self._loop, daemon=True)
-        t.start()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
 
     def _loop(self):
         while not self.closed:
             try:
                 conn, _ = self.sock.accept()
             except OSError:
+                return
+            if self.closed:
+                conn.close()
                 return
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
@@ -38,11 +41,16 @@ class _Server(object):
             conn.close()
 
     def close(self):
+        """End the thread before closing the socket: a thread still in accept() would go on
+        with the file number and take connections away from whatever gets that number next."""
         self.closed = True
         try:
-            self.sock.close()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(self.path)                    # wakes accept()
+            self.thread.join(5)
         except OSError:
             pass
+        self.sock.close()
 
 
 def _send(conn, obj):
@@ -50,11 +58,13 @@ def _send(conn, obj):
 
 
 def serve_qga(path, mode):
-    """mode: osinfo dict | 'nobsd' (agent without osinfo) | 'dead' (never answers)."""
+    """mode: osinfo dict | 'nobsd' (agent without osinfo) | 'dead' (no answer; hangs up after
+    a moment so that not every test waits for the real timeout, which has its own test)."""
     def handler(conn, f):
         for line in f:
             if mode == "dead":
-                continue
+                time.sleep(0.05)
+                return
             req = json.loads(line.decode().strip().lstrip("\xff"))
             cmd = req.get("execute")
             if cmd == "guest-sync":
@@ -94,34 +104,33 @@ def serve_qmp(path, balloon_active):
     return _Server(path, handler)
 
 
+# Like QEMU for qmlint: a process with '-id <vmid>' in its command line. A shell that stops
+# itself starts instantly and needs no CPU; SIGKILL ends it like any other process.
+SLEEPER = ["-c", "kill -STOP $$", "kvm", "-id"]
+
+
 def spawn_qemu_like(vmid):
     """A sleeping process whose command line contains '-id <vmid>' like a QEMU process."""
-    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)",
-                          "kvm", "-id", str(vmid)])
-    return p.pid
+    return _spawn(["/bin/sh"] + SLEEPER + [str(vmid)])
 
 
 def spawn_deleted_binary(tmpdir, vmid):
-    """A QEMU-like process whose executable was deleted afterwards (= QEMU after an update).
-
-    Uses a copy of the Python interpreter (coreutils like 'sleep' may refuse to run under
-    another name). Returns the pid, or None if such a process cannot be started here.
-    """
-    import sysconfig
-    import time
+    """The same, but the executable was deleted afterwards (= QEMU after an update).
+    Returns the pid, or None if such a process cannot be started here."""
     d = os.path.join(tmpdir, "qemu-bin")
     os.makedirs(d, exist_ok=True)
     exe = os.path.join(d, "qemu-system-x86_64")
-    shutil.copy2(os.path.realpath(sys.executable), exe)
-    env = dict(os.environ, PYTHONHOME=sys.base_prefix)
-    libdir = sysconfig.get_config_var("LIBDIR")
-    if libdir:
-        env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"]
-                                           if env.get("LD_LIBRARY_PATH") else "")
-    p = subprocess.Popen([exe, "-c", "import time; time.sleep(3600)", "kvm", "-id", str(vmid)],
-                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(0.5)          # let it start before the binary disappears
-    os.unlink(exe)
-    if p.poll() is not None:
+    shutil.copy2(os.path.realpath("/bin/sh"), exe)
+    try:
+        return _spawn([exe] + SLEEPER + [str(vmid)])     # returns once the binary is running
+    except OSError:
         return None
+    finally:
+        os.unlink(exe)
+
+
+def _spawn(cmd):
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    p.returncode = 0             # the fixture kills and reaps it: no ResourceWarning
     return p.pid

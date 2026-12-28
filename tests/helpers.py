@@ -23,13 +23,19 @@ KEY_RE = re.compile(r"ssh-ed25519 AAAA[0-9A-Za-z+/=]+")
 _counter = itertools.count()
 
 
+@functools.lru_cache(maxsize=None)
+def _qmlint_code():
+    with open(QMLINT, encoding="utf-8") as f:
+        return compile(f.read(), QMLINT, "exec")
+
+
 def load_qmlint():
     """Import the qmlint script as a fresh module (globals are not shared between tests)."""
     name = "qmlint_under_test_%d" % next(_counter)
     loader = importlib.machinery.SourceFileLoader(name, QMLINT)
     spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    exec(_qmlint_code(), mod.__dict__)         # compiled once, not once per test module
     return mod
 
 
@@ -113,6 +119,20 @@ def http_server(directory, delay=0.0):
     return srv, "http://127.0.0.1:%d/" % srv.server_address[1]
 
 
+def wait_raw(fd, limit=0.5):
+    """Until the program reads single keys. Prompts for a whole line never switch: after the
+    limit the answer is sent anyway."""
+    import termios
+    end = time.time() + limit
+    while time.time() < end:
+        try:
+            if not termios.tcgetattr(fd)[3] & termios.ICANON:
+                return
+        except termios.error:      # not readable from this side: just wait
+            pass
+        time.sleep(0.005)
+
+
 def run_pty(cmd, env, answers, timeout=60):
     """Run cmd in a pseudo terminal; answers = [(text to wait for, keys to send), ...].
     Each text is looked for after the previous match, so repeated prompts work."""
@@ -135,7 +155,7 @@ def run_pty(cmd, env, answers, timeout=60):
         hit = out.find(todo[0][0].encode(), pos) if todo else -1
         if hit >= 0:               # each answer waits for its own (next) prompt
             pos = hit + len(todo[0][0].encode())
-            time.sleep(0.5)        # let the program switch the terminal to raw mode first
+            wait_raw(fd)           # let the program switch the terminal to raw mode first
             os.write(fd, todo.pop(0)[1].encode())
         if os.waitpid(pid, os.WNOHANG)[0]:
             try:

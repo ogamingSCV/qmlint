@@ -343,6 +343,13 @@ is configuration-based, and whenever sorting is off, qmlint preserves
 retained tag order and fixes missing or stale tags without proposing
 order-only updates. `sorting = prompt` is the default.
 
+`sorting = auto` works like `mode = auto` for colors: at the end of every full run (no guest
+filter, also without a terminal) qmlint enables configuration ordering if needed and puts the
+tags guests already have into the category order, without asking. It changes the order only -
+adding, renaming and removing tags stays with `--fix`. Locked and offline guests and guests with
+an accepted tag finding are left alone. The changes are in `qmlint log` (kind `sort`); `undo
+last` skips them, because the next run would sort again.
+
 Color policy defaults to a first-run prompt on full interactive scans;
 implicit noninteractive runs are off. Set `mode = prompt` to always report
 mismatches and ask before writes on interactive runs, `mode = auto` to
@@ -485,8 +492,9 @@ If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qm
 ## Development
 
 ```bash
-python3 tests/run.py            # all tests (about a minute)
-python3 tests/run.py -v fix     # only tests/test_fix*.py, verbose
+python3 tests/run.py            # all tests, in parallel on all CPU cores
+python3 tests/run.py -v fix     # only tests/test_fix*.py, with the time of every test
+python3 tests/run.py -j 1       # one after another
 ```
 
 The tests run qmlint against a simulated two-node cluster (`tests/fixture.py`): a fake
