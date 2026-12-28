@@ -63,10 +63,16 @@ def serve_qga(path, mode):
                 _send(conn, {"return": {"version": "9.2.0"}})
             elif cmd == "guest-get-osinfo" and isinstance(mode, dict):
                 _send(conn, {"return": mode})
+            elif cmd == "guest-exec" and isinstance(mode, dict) and mode.get("exec_blocked"):
+                _send(conn, {"error": {"class": "CommandNotFound", "desc":
+                             "Command guest-exec has been disabled: the command is not allowed"}})
             elif cmd == "guest-exec" and isinstance(mode, dict):
                 _send(conn, {"return": {"pid": 42}})
             elif cmd == "guest-exec-status" and isinstance(mode, dict):
                 _send(conn, {"return": {"exited": True, "exitcode": mode.get("runtime_bits", 0)}})
+            elif cmd == "guest-network-get-interfaces" and isinstance(mode, dict):
+                _send(conn, {"return": [{"name": n} for n in ["lo", "ens18"] +
+                                        mode.get("interfaces", [])]})
             else:
                 _send(conn, {"error": {"class": "CommandNotFound", "desc": "not supported"}})
     return _Server(path, handler)

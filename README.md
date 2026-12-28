@@ -401,20 +401,19 @@ without executing it, starting a daemon, or querying only root's workloads.
 The runtime display indicates installed engines, not active workloads.
 Docker's keyctl rule is unchanged; Podman installation without nesting
 produces only an advisory to review actual nesting needs.
-VM runtime detection is off by default (`[collect] vm_runtime = yes` enables it).
-It runs a fixed read-only QEMU guest-agent command in
-running Linux VMs where the agent is reachable on the local node (including
-SSH collectors on other nodes). It tests executable presence using shell
-built-ins and returns a bit mask, without starting either runtime, accessing
-files beyond binary existence, or reading container workload data. It shares
-the existing parallel VM collection and has a 0.8-second total budget per
-probe. The QGA transport also enforces a monotonic request deadline, a
-256 KiB combined synchronization/reply limit, and rejects malformed JSON,
-unexpected response types and invalid OS-information fields.
-Unsupported guest-exec, stopped VMs, disabled agents, API-only remote
-fallback, timeouts and invalid results leave runtime unknown. A manually
-assigned runtime tag is preserved rather than deleted on negative evidence.
-`--no-agent` skips it as well.
+**Docker/Podman in VMs.** `[collect] vm_runtime` says how qmlint looks for them in running Linux
+VMs (containers are always checked):
+
+| Value | How | Limits |
+|---|---|---|
+| `interface` (default) | `docker0`, `podman0` or `cni-podman0` in the guest agent's list of network interfaces; runs nothing in the VM | proves presence only: rootless Podman, Podman without running containers and Docker without its default bridge stay "not known" |
+| `agent` | a fixed, read-only shell command through the agent (`guest-exec`, 0.8 s budget) that looks for the binaries; sure either way | RHEL and its clones block `guest-exec` by default |
+| `both` | `agent`, and `interface` where that gives no result | |
+| `no` | does not look | |
+
+`yes` from 1.16 means `both`. `qmlint show <vm>` says how a runtime was found or why it is not known.
+Runtime tags you set yourself are always kept - the way to go for rootless Podman on RHEL.
+`--no-agent` skips the check.
 
 ## Updates
 

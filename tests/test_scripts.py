@@ -84,7 +84,8 @@ class TestSetup(unittest.TestCase):
         p = self.setup_sh(path=path)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("not a Proxmox VE host", p.stdout)
-        self.assertEqual(self.setup_sh("--force", path=path).returncode, 0)
+        p = self.setup_sh("--force", path=path)
+        self.assertEqual(p.returncode, 0, p.stdout)
 
 
 @unittest.skipUnless(have("bash", "git", "perl", "ssh-keygen", "ssh-agent", "ssh-add"),

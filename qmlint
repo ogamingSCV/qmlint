@@ -1598,8 +1598,9 @@ class VM(object):
         self.agent_version = None
         self.agent_state = "n/a"  # up / down / off / n/a
         self.osinfo = None        # raw guest-get-osinfo answer
-        self.docker = None        # installed runtime, None if not checked
+        self.docker = None        # container runtime found, None if not known
         self.podman = None
+        self.runtime_note = None  # how it was found / why it is not known
         self.detected = None
         self.source = None        # how runtime data was collected: local / ssh / api / offline
         self.backup_jobs = []
@@ -2091,15 +2092,48 @@ VM_RUNTIME_SCRIPT = (
     "for f in /usr/bin/podman /usr/sbin/podman /usr/local/bin/podman; "
     'do [ -x "$f" ] && p=2; done; exit $((d+p))')
 VM_RUNTIME_TIMEOUT = 0.8
+RUNTIME_PODMAN_IF = re.compile(r"^(cni-)?podman\d+$")
 
 
 def probe_vm_runtime(vm, ctx):
-    """Bounded read-only QGA guest-exec on local/SSH collector; unknown on failure."""
-    if (not ctx.get("vm_runtime", False) or ctx.get("no_agent") or
+    """Docker/Podman in a running Linux VM, by [collect] vm_runtime:
+    interface  names of its network interfaces: runs nothing in the VM, proves presence only
+    agent      shell check through guest-exec: sure either way, often blocked in the VM
+    both       agent, and the interfaces if that gave no result"""
+    mode = ctx.get("vm_runtime", "no")
+    if (ctx.get("no_agent") or
             vm.error or vm.status != "running" or vm.agent_state != "up" or
             not vm.detected or vm.detected.get("family") != "linux" or
             vm.node != ctx["local"] or not os.path.exists(QGA_SOCK % vm.vmid)):
         return
+    if mode == "no":
+        vm.runtime_note = "vm_runtime = no"
+    if mode in ("agent", "both"):
+        _runtime_by_exec(vm)
+    if mode in ("interface", "both") and vm.docker is None:
+        _runtime_by_interface(vm)
+
+
+def _runtime_by_interface(vm):
+    """docker0 / podman0 exist: runtime in use. Their absence proves nothing."""
+    note = "no docker0/podman0 interface"
+    try:
+        ifaces = qga_call(vm.vmid, "guest-network-get-interfaces")
+    except (QgaError, OSError, ValueError, socket.timeout):
+        ifaces, note = [], "no interface list from the agent"
+    names = [i.get("name") for i in (ifaces if isinstance(ifaces, list) else [])
+             if isinstance(i, dict) and isinstance(i.get("name"), str)]
+    if "docker0" in names:
+        vm.docker = True
+    if any(RUNTIME_PODMAN_IF.match(n) for n in names):
+        vm.podman = True
+    vm.runtime_note = ("network interface found" if vm.docker or vm.podman else
+                       ", ".join(n for n in (vm.runtime_note, note) if n))
+
+
+def _runtime_by_exec(vm):
+    """Bounded read-only guest-exec; unknown on failure (vm.runtime_note says why)."""
+    vm.runtime_note = "no result from guest-exec"
     deadline = time.monotonic() + VM_RUNTIME_TIMEOUT
     try:
         launched = qga_call(vm.vmid, "guest-exec", arguments={
@@ -2117,11 +2151,14 @@ def probe_vm_runtime(vm, ctx):
                 exitcode = status.get("exitcode")
                 if type(exitcode) is int and 0 <= exitcode <= 3:
                     vm.docker, vm.podman = bool(exitcode & 1), bool(exitcode & 2)
+                    vm.runtime_note = "installed"
                 return
             time.sleep(min(0.02, max(0, deadline - time.monotonic())))
-    except (QgaError, OSError, ValueError, socket.timeout):
+    except QgaError as e:
+        if re.search(r"disabled|not allowed|not found|not supported", str(e), re.I):
+            vm.runtime_note = "guest-exec is blocked in the VM"
+    except (OSError, ValueError, socket.timeout):
         pass
-
 
 
 def query_agent(vm, ctx):
@@ -2737,7 +2774,8 @@ def backup_jobs_for(vm, jobs):
 # --------------------------------------------------------------------------
 
 COLLECT_MARK = "QMLINT-COLLECT "
-COLLECT_CFG = {"ssh": True, "vm_runtime": False}
+COLLECT_CFG = {"ssh": True, "vm_runtime": "interface"}
+VM_RUNTIME_MODES = ("no", "interface", "agent", "both")
 SSH_CONNECT_TIMEOUT = 3
 SSH_TIMEOUT = 90
 
@@ -2750,7 +2788,7 @@ def collect_node(spec):
     except (OSError, ValueError):
         storages = {}
     ctx = {"jobs": [], "no_agent": spec.get("no_agent"), "local": node,
-           "vm_runtime": spec.get("vm_runtime", False)}
+           "vm_runtime": spec.get("vm_runtime", "no")}
     out = {"version": __version__, "vms": {}, "cts": {}, "media": {}, "cpu": None}
 
     known = spec.get("status") or {}        # status the main side already has (API)
@@ -2767,7 +2805,7 @@ def collect_node(spec):
             "status": vm.status, "qemu_outdated": vm.qemu_outdated,
             "balloon_active": vm.balloon_active, "agent_state": vm.agent_state,
             "osinfo": vm.osinfo, "agent_version": vm.agent_version,
-            "docker": vm.docker, "podman": vm.podman}
+            "docker": vm.docker, "podman": vm.podman, "runtime_note": vm.runtime_note}
 
     def ct_task(vmid):
         ct = CT({"vmid": vmid, "node": node})
@@ -3009,6 +3047,7 @@ def gather(args, only_ids=None, progress=None, select=None):
                     g.agent_state = d.get("agent_state") or "n/a"
                     g.agent_version = d.get("agent_version")
                     g.docker, g.podman = d.get("docker"), d.get("podman")
+                    g.runtime_note = d.get("runtime_note")
                 else:
                     g.os_source, g.docker = d.get("os_source"), d.get("docker")
                     g.podman = d.get("podman")
@@ -7363,6 +7402,19 @@ def node_cpu_summary():
     return " · ".join(parts) + "  (" + tail + ")"
 
 
+def runtime_text(vm):
+    """'Docker (installed)' / 'none detected' / 'not known (why)' for qmlint show."""
+    found = [n for n, there in (("Docker", vm.docker), ("Podman", vm.podman)) if there]
+    if found:
+        return "%s (%s)" % (", ".join(found), vm.runtime_note or "found")
+    if vm.docker is not None and vm.podman is not None:
+        return "none detected"
+    why = vm.runtime_note or ("VM not running" if vm.status != "running" else
+                              "no guest agent" if vm.agent_state != "up" else
+                              "not a Linux VM" if vm.family != "linux" else None)
+    return "not known" + (" (%s)" % why if why else "")
+
+
 def show_vm(vm, storages, probe):
     """One VM as a card: facts, every check with status and fix hint."""
     width = min(shutil.get_terminal_size((100, 20)).columns, 110)
@@ -7381,11 +7433,7 @@ def show_vm(vm, storages, probe):
         osline += "  · agent %s" % vm.agent_version
     facts = [("Guest OS", osline + "  · ostype %s" % (c.get("ostype") or "other")),
              ("Tags", ", ".join(vm.tags) or "–"),
-             ("Runtime", ", ".join(label for present, label in
-                         ((vm.docker, "Docker (installed)"),
-                          (vm.podman, "Podman (installed)")) if present)
-                         or ("not checkable" if vm.docker is None or vm.podman is None
-                             else "none detected"))]
+             ("Runtime", runtime_text(vm))]
     base, ver, _ = parse_machine(c.get("machine"))
     facts.append(("Hardware", " · ".join(x for x in (
         "%s %s" % (base, ver or "(latest)"), "UEFI" if c.get("bios") == "ovmf" else "BIOS",
@@ -7792,9 +7840,14 @@ CONFIG_TEMPLATE = """\
 # Data of other cluster nodes: qmlint runs itself there over SSH (root keys between
 # cluster nodes, as PVE uses for migration). 'no' = use the API instead (slower).
 #ssh = yes
-# Look for Docker/Podman in running Linux VMs: runs a small read-only shell check through the
-# guest agent on every run (0.8s budget). Off by default; containers are always checked.
-#vm_runtime = no
+# How to find Docker/Podman in running Linux VMs (containers are always checked):
+#   interface  docker0/podman0 in the agent's interface list. Runs nothing in the VM, but does
+#              not see rootless Podman or unused runtimes
+#   agent      small read-only shell check through the agent (guest-exec): sure either way, but
+#              RHEL & co. block it by default
+#   both       agent, and interface where the VM blocks it
+#   no         do not look
+#vm_runtime = interface
 
 [storage]
 # Storage media for shared storages qmlint cannot detect (SAN/FC/iSCSI LUNs, NFS, CIFS),
@@ -8012,11 +8065,13 @@ def load_config(path):
             COLLECT_CFG["ssh"] = cp["collect"].getboolean("ssh", True)
         except ValueError:
             warn("[collect] ssh must be yes/no")
-        try:
-            COLLECT_CFG["vm_runtime"] = cp["collect"].getboolean("vm_runtime", False)
-        except ValueError:
-            warn("[collect] vm_runtime must be yes/no")
-            COLLECT_CFG["vm_runtime"] = False
+        mode = (cp["collect"].get("vm_runtime") or "interface").strip().lower()
+        mode = {"yes": "both", "true": "both", "on": "both", "1": "both",       # 1.16: yes/no
+                "false": "no", "off": "no", "0": "no"}.get(mode, mode)
+        if mode in VM_RUNTIME_MODES:
+            COLLECT_CFG["vm_runtime"] = mode
+        else:
+            warn("[collect] vm_runtime must be one of: " + ", ".join(VM_RUNTIME_MODES))
     if cp.has_section("storage"):
         for k, v in cp["storage"].items():
             v = v.strip().lower()
