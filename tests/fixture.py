@@ -804,6 +804,8 @@ class Cluster(object):
             "COLUMNS": "400",
         })
         env.pop("QMLINT_JUST_UPDATED", None)
+        for name in [n for n in env if n.lower().endswith("_proxy")]:
+            del env[name]                      # the same result on every machine
         env.update(extra)
         return env
 

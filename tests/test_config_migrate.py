@@ -187,8 +187,10 @@ class TestAfterUpdate(_UpdateCase):
     def setUp(self):
         super().setUp()
         self.conf = os.path.join(self.tmp, "q.conf")
+        self.old = OLD.replace("proxy = http://proxy:3128  # ask Bob", "enabled = yes  # ask Bob")
+        self.assertNotIn("proxy:3128", self.old)           # the update must reach the test server
         with open(self.conf, "w") as f:
-            f.write(OLD)
+            f.write(self.old)
 
     def read(self):
         with open(self.conf) as f:
@@ -203,7 +205,7 @@ class TestAfterUpdate(_UpdateCase):
         out = self.update(["--update"], ("Update now?", "y"), ("ot now:", "y"))
         self.assertIn("qmlint 9.9.0 has something new for", out)
         self.assertIn("[tags] vnet = vlan", out)
-        self.assertEqual(settings(self.read()), settings(OLD))
+        self.assertEqual(settings(self.read()), settings(self.old))
         self.assertIn("# Explanations of qmlint 9.9.0.", self.read())
 
     def test_restart_during_a_run_offers_the_config(self):
@@ -211,7 +213,7 @@ class TestAfterUpdate(_UpdateCase):
         out = screen(self.update(["dc1"], ("Update now (restarts", "y"), ("ot now:", "n")))
         self.assertIn("qmlint 9.9.0 has something new for", out)
         self.assertIn("101  dc1", out)
-        self.assertEqual(self.read(), OLD)
+        self.assertEqual(self.read(), self.old)
 
     def test_without_terminal_only_comments_are_added(self):
         self.release("9.9.0")
@@ -220,12 +222,12 @@ class TestAfterUpdate(_UpdateCase):
         self.assertIn("✓ Expanded config", p.stdout)
         self.assertIn("# ask Bob", self.read())
         self.assertIn("#vnet = vlan", self.read())
-        self.assertEqual(settings(self.read()), settings(OLD))
+        self.assertEqual(settings(self.read()), settings(self.old))
 
     def test_failed_signature_does_not_touch_the_config(self):
         self.release("9.9.0", tamper=True)
         self.q("--update", "--yes", "--config", self.conf)
-        self.assertEqual(self.read(), OLD)
+        self.assertEqual(self.read(), self.old)
 
 
 if __name__ == "__main__":
