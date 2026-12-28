@@ -141,6 +141,7 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(self.read(), OLD)
         out = self.pty(("ot now:", "d"), ("ot now:", "y"))
         self.assertIn("+#vnet = vlan", out)
+        self.assertRegex(out, r"--- now\n\+\+\+ new\n@@ [^\n]+ @@\n[^\n]")     # no blank lines
         self.assertIn("-# the big one", out)
         self.assertIn("Comments you wrote yourself may be removed", out)
         self.assertEqual(settings(self.read()), settings(OLD))

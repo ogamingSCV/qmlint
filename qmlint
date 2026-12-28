@@ -8783,8 +8783,8 @@ def migrate_config_texts(path, before, content, ask):
         if ch == "n":
             print("Not changed - later with 'qmlint config migrate'.")
             return False
-        for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "now", "new", "",
-                                         n=1):
+        for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "now", "new",
+                                         n=1, lineterm=""):
             print(paint(line, {"+": OK, "-": BAD, "@": NA}[line[0]]) if line[:1] in "+-@"
                   else line)
     kept = read_config_snapshot(path + ".old")
