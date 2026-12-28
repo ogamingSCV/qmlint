@@ -91,7 +91,10 @@ grep -qF "$PUB" setup.sh   || die "Your signing key is not in RELEASE_KEYS in se
 
 echo
 info "Releasing qmlint ${B}v$NEW${N} (current: $CUR)"
-read -r -p "Continue? [y/N] " a
+# One key is enough. Keys pressed while the tests ran must not answer the question.
+[[ ! -t 0 ]] || python3 -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)'
+read -r -n 1 -p "Continue? [y/N] " a
+[[ -z "$a" ]] || echo
 [[ "$a" == "y" || "$a" == "Y" ]] || die "Aborted."
 
 # A file changed while the tests ran or the prompt waited would end up in the release

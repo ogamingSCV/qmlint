@@ -9,8 +9,8 @@ import tempfile
 import unittest
 
 from fixture import BIN
-from helpers import (QMLINT, RELEASE, ROOT, SETUP, have, http_server, keypair, set_version,
-                     sign, with_key)
+from helpers import (QMLINT, RELEASE, ROOT, SETUP, have, http_server, keypair, run_pty,
+                     set_version, sign, with_key)
 
 
 @unittest.skipUnless(have("bash", "ssh-keygen") and (have("curl") or have("wget")),
@@ -90,6 +90,24 @@ class TestSetup(unittest.TestCase):
 
 @unittest.skipUnless(have("bash", "git", "perl", "ssh-keygen", "ssh-agent", "ssh-add"),
                      "needs bash, git, perl, ssh-keygen, ssh-agent")
+class TestReleasePrompt(unittest.TestCase):
+    """The question of release.sh in a real terminal, with the bash of this machine."""
+    def ask(self, key):
+        with open(os.path.join(ROOT, "release.sh")) as f:
+            text = f.read()
+        part = text[text.index("# One key is enough"):text.index("# A file changed while")]
+        script = 'set -euo pipefail\ndie() { echo "died: $*"; exit 1; }\n%s\necho "go on"' % part
+        return run_pty(["bash", "-c", script], dict(os.environ), [("[y/N]", key)], timeout=10)
+
+    def test_one_key(self):
+        for key in ("y", "Y"):
+            self.assertIn("go on", self.ask(key))
+        for key in ("n", "x", "\n"):
+            out = self.ask(key)
+            self.assertIn("died: Aborted.", out)
+            self.assertNotIn("go on", out)
+
+
 class TestRelease(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
