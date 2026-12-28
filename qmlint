@@ -1927,14 +1927,14 @@ def cluster_nodes():
 
 def local_vm_status(vmid):
     """'running'/'stopped' from the QEMU pid file, None if this cannot be checked here."""
-    if not os.path.isdir("/proc/self"):
+    if not os.path.isdir(os.path.join(PROC_DIR, "self")):
         return None
     try:
         with open(os.path.join(RUN_DIR, "%d.pid" % vmid)) as f:
             pid = int(f.read().strip())
-        with open("/proc/%d/cmdline" % pid, "rb") as f:
+        with open(os.path.join(PROC_DIR, str(pid), "cmdline"), "rb") as f:
             argv = f.read().split(b"\0")
-        exe = os.path.basename(os.readlink("/proc/%d/exe" % pid))
+        exe = os.path.basename(os.readlink(os.path.join(PROC_DIR, str(pid), "exe")))
     except (OSError, ValueError):
         return "stopped"
     vid = str(vmid).encode()
@@ -1947,7 +1947,7 @@ def local_vm_status(vmid):
 def local_resources(local, remote_ok=False):
     """Guest list with status without pvesh. Guests on other nodes get status 'unknown'
     (filled in over SSH later) - only allowed with remote_ok, otherwise None (-> API)."""
-    if not os.path.isdir("/proc/self"):
+    if not os.path.isdir(os.path.join(PROC_DIR, "self")):
         return None
     try:
         ids = json.loads(_pve_text(".vmlist")).get("ids", {})

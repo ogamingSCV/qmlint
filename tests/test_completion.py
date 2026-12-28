@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from fixture import Cluster
-from helpers import QMLINT, have, run
+from helpers import LAUNCH, QMLINT, have, run
 
 
 @unittest.skipUnless(have("bash"), "bash missing")
@@ -18,9 +18,9 @@ class TestCompletion(unittest.TestCase):
         cls.c = Cluster()
         cls.bin = tempfile.mkdtemp()
         with open(os.path.join(cls.bin, "qmlint"), "w") as f:
-            f.write("#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, QMLINT))
+            f.write("#!/bin/sh\nexec %s %s %s \"$@\"\n" % (sys.executable, LAUNCH, QMLINT))
         os.chmod(os.path.join(cls.bin, "qmlint"), 0o755)
-        cls.script = subprocess.run([sys.executable, QMLINT, "--print-completion"],
+        cls.script = subprocess.run([sys.executable, LAUNCH, QMLINT, "--print-completion"],
                                     stdout=subprocess.PIPE, universal_newlines=True).stdout
 
     @classmethod

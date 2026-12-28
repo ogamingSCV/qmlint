@@ -7,7 +7,7 @@ import re
 import sys
 import unittest
 from unittest.mock import patch
-from helpers import load_qmlint, run, run_pty, QMLINT
+from helpers import load_qmlint, run, run_pty, LAUNCH, QMLINT
 from fixture import Cluster
 
 Q = load_qmlint()
@@ -390,7 +390,7 @@ class TestTagColors(unittest.TestCase):
             c.write("datacenter.cfg", "tag-style: shape=full\n")
             c.write("qmlint.conf", "[tags]\n#sorting = prompt\n[tag_colors]\n#mode = prompt\n")
             config = c.pve + "/qmlint.conf"
-            cmd = [sys.executable, QMLINT, "--no-update-check", "--color", "never", "--config", config]
+            cmd = [sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never", "--config", config]
             text = run_pty(cmd, c.env(), [("Enable sorting?", "n"), ("Apply tag style?", "n")], timeout=15)
             self.assertIn("Enable sorting?", text)
             self.assertIn("Apply tag style?", text)
@@ -491,7 +491,7 @@ class TestTagColors(unittest.TestCase):
                 "/cluster/options": {"tag-style": {"shape": "full", "ordering": "config"}}
             }))
             c.write("qmlint.conf", "[tags]\nsorting=off\n[tag_colors]\nmode=auto\n")
-            cmd = [sys.executable, QMLINT, "--no-update-check", "--color", "never", "--config", c.pve + "/qmlint.conf"]
+            cmd = [sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never", "--config", c.pve + "/qmlint.conf"]
             text = run_pty(cmd, c.env(), [], timeout=15)
             self.assertIn("Applying tag color changes…", text)
             self.assertIn("✓ Tag colors synchronized", text)

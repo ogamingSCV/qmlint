@@ -14,7 +14,6 @@ import json
 import re
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -639,7 +638,6 @@ class Cluster(object):
                            "QMLINT_CPUINFO": self.cpuinfo + ("" if n == "pve1" else "-pve2"),
                            "QMLINT_CGROUP_DIR": self.cg(n), "QMLINT_PROC_DIR": self.proc(n)}
                        for n in ("pve1", "pve2")}, f)
-        self._procs = []
         self._servers = []
         os.makedirs(self.run)
         for vmid, (node, status, conf) in self.vms.items():
@@ -674,6 +672,7 @@ class Cluster(object):
         state = {"api": API, "resources": res, "local": LOCAL}
         with open(self.state, "w") as f:
             json.dump(state, f)
+        self._tool_answers(LOCAL)
         self._start_fakes()
 
     def cg(self, node):
@@ -686,7 +685,7 @@ class Cluster(object):
         """cgroup + /proc layout of running CTs, the ZFS subvol of stopped ones."""
         for n in ("pve1", "pve2"):
             os.makedirs(self.cg(n))
-            os.makedirs(self.proc(n))
+            os.makedirs(os.path.join(self.proc(n), "self"))        # "there is a /proc here"
         for vmid, (node, status, conf) in self.cts.items():
             files = CT_FILES.get(vmid)
             if status == "running":
@@ -730,23 +729,7 @@ class Cluster(object):
             self._servers.append(fakes.serve_qga(os.path.join(self.run, "%d.qga" % vmid), mode))
         for vmid, active in QMP_LOCAL.items():
             self._servers.append(fakes.serve_qmp(os.path.join(self.run, "%d.qmp" % vmid), active))
-        # pid files: a process looking like QEMU ('-id <vmid>' in its command line);
-        # an outdated QEMU is a deleted binary copy. Stopped VMs get a stale pid file.
-        for vmid, (node, status, _) in self.vms.items():
-            if node != "pve1":
-                continue
-            pid = None
-            if status != "running":
-                pid = 999999
-            elif vmid in OUTDATED_QEMU_LOCAL and sys.platform.startswith("linux"):
-                pid = fakes.spawn_deleted_binary(self.dir, vmid)
-            if pid is None:
-                pid = fakes.spawn_qemu_like(vmid)
-            if pid != 999999:
-                self._procs.append(pid)
-                self._proc_exe(node, pid, vmid in OUTDATED_QEMU_LOCAL)
-            with open(os.path.join(self.run, "%d.pid" % vmid), "w") as f:
-                f.write(str(pid))
+        self._qemu_procs("pve1", self.run, OUTDATED_QEMU_LOCAL)
         if self.single:
             return
         # pve2 as seen by the SSH collector running "there"
@@ -754,30 +737,47 @@ class Cluster(object):
             self._servers.append(fakes.serve_qga(os.path.join(self.run2, "%d.qga" % vmid), mode))
         for vmid, active in QMP_PVE2.items():
             self._servers.append(fakes.serve_qmp(os.path.join(self.run2, "%d.qmp" % vmid), active))
-        for vmid, (node, status, _) in self.vms.items():
-            if node != "pve2":
+        self._qemu_procs("pve2", self.run2, OUTDATED_QEMU_PVE2)
+
+    def _qemu_procs(self, node, run_dir, outdated):
+        """Pid files and the /proc entries of the QEMU processes (no real processes: starting
+        thousands of them is slow). Stopped VMs on pve1 get a stale pid file."""
+        for vmid, (n, status, _) in self.vms.items():
+            if n != node:
                 continue
-            pid = None
-            if vmid in OUTDATED_QEMU_PVE2 and sys.platform.startswith("linux"):
-                pid = fakes.spawn_deleted_binary(self.dir, vmid)
-            if pid is None:
-                pid = fakes.spawn_qemu_like(vmid)
-            self._procs.append(pid)
-            self._proc_exe(node, pid, vmid in OUTDATED_QEMU_PVE2)
-            with open(os.path.join(self.run2, "%d.pid" % vmid), "w") as f:
+            pid = 50000 + vmid
+            if status == "running" or node != "pve1":
+                d = os.path.join(self.proc(node), str(pid))
+                os.makedirs(d)
+                with open(os.path.join(d, "cmdline"), "w") as f:
+                    f.write("/usr/bin/kvm\0-id\0%d\0-name\0vm\0" % vmid)
+                os.symlink("/usr/bin/qemu-system-x86_64" + (" (deleted)" if vmid in outdated
+                                                            else ""), os.path.join(d, "exe"))
+            with open(os.path.join(run_dir, "%d.pid" % vmid), "w") as f:
                 f.write(str(pid))
 
-    def _proc_exe(self, node, pid, outdated):
-        """<proc>/<pid>/exe as qmlint reads it: the real link target where there is a /proc
-        (Linux: '... (deleted)' for a replaced binary), the same text made up elsewhere."""
-        try:
-            exe = os.readlink("/proc/%d/exe" % pid)
-        except OSError:
-            exe = "/usr/bin/qemu-system-x86_64"
-        if outdated and not exe.endswith(" (deleted)"):
-            exe = "/usr/bin/qemu-system-x86_64 (deleted)"
-        os.makedirs(os.path.join(self.proc(node), str(pid)), exist_ok=True)
-        os.symlink(exe, os.path.join(self.proc(node), str(pid), "exe"))
+    def _tool_answers(self, local):
+        """What the fake ceph/lsblk/pvs/zpool print: ready-made text files, so that these can
+        be tiny shell scripts instead of a Python start each."""
+        d = os.path.join(self.dir, "tools")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        nodes = [{"id": -1, "type": "root", "name": "default"}]
+        nodes += [{"id": i, "type": "osd", "device_class": c}
+                  for i, c in enumerate(local["ceph_classes"])]
+        files = {"ceph": json.dumps({"nodes": nodes, "stray": []}) + "\n",
+                 "pvs": "".join("  %s|%s\n" % tuple(x) for x in local["pvs"])}
+        for dev, rows in local["lsblk"].items():
+            files["lsblk." + dev.rsplit("/", 1)[-1]] = "".join("%s %s\n" % tuple(x) for x in rows)
+        for pool, devs in local["zpool"].items():
+            text = "%s\t1T\t100G\t900G\n" % pool + "".join("\t%s\t1T\t-\t-\n" % x for x in devs)
+            logs = local.get("zpool_logs", {}).get(pool)
+            if logs:
+                text += "logs\t-\t-\t-\n" + "".join("\t%s\t100G\t-\t-\n" % x for x in logs)
+            files["zpool." + pool] = text
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
 
     def env(self, **extra):
         env = dict(os.environ)
@@ -787,6 +787,7 @@ class Cluster(object):
             "QMLINT_TEST_CONF_DIR": self.pve,      # where the fake pvesh finds the configs
             "QMLINT_RUN_DIR": self.run,
             "QMLINT_TEST_STATE": self.state,
+            "QMLINT_TEST_PYTHON": sys.executable,
             "QMLINT_TEST_LOG": self.log,
             "QMLINT_TEST_READLOG": self.readlog,
             "QMLINT_CACHE_DIR": self.cache,
@@ -813,6 +814,7 @@ class Cluster(object):
         fn(st)
         with open(self.state, "w") as f:
             json.dump(st, f)
+        self._tool_answers(st["local"])
 
     def calls(self):
         if not os.path.exists(self.log):
@@ -844,12 +846,6 @@ class Cluster(object):
     def close(self):
         for s in self._servers:
             s.close()
-        for pid in self._procs:
-            try:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
-            except OSError:
-                pass
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def __enter__(self):

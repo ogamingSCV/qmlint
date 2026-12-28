@@ -5,7 +5,7 @@ import sys
 import unittest
 
 from fixture import Cluster
-from helpers import QMLINT, run, run_pty
+from helpers import LAUNCH, QMLINT, run, run_pty
 
 
 class UnprivCase(unittest.TestCase):
@@ -17,7 +17,7 @@ class UnprivCase(unittest.TestCase):
         self.c.close()
 
     def pty(self, args, answers, **env):
-        return run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never"] + args,
+        return run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never"] + args,
                        self.c.env(**env), answers, timeout=90)
 
     def set_storage(self, sid="nas"):

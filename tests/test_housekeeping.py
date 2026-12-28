@@ -8,7 +8,7 @@ import time
 import unittest
 
 from fixture import Cluster
-from helpers import QMLINT, details, run, run_pty
+from helpers import LAUNCH, QMLINT, details, run, run_pty
 
 
 class HkCase(unittest.TestCase):
@@ -24,7 +24,7 @@ class HkCase(unittest.TestCase):
         self.c.close()
 
     def pty(self, args, answers):
-        return run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never"] + args,
+        return run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never"] + args,
                        self.c.env(), answers, timeout=90)
 
     def convert(self, decision):
@@ -152,7 +152,7 @@ class TestTimerOnDemand(HkCase):
 
     def test_install_failure_is_said(self):
         env = self.c.env(QMLINT_TEST_SYSTEMCTL_FAIL="1")
-        out = run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never", "--fix",
+        out = run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never", "--fix",
                        "cirunner", "--only", "unpriv"], env,
                       [("Select?", "y"), ("action(s): ", "yes\n"), ("[d] delete now", "s")],
                       timeout=90)

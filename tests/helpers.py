@@ -17,6 +17,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 QMLINT = os.path.join(ROOT, "qmlint")
+LAUNCH = os.path.join(HERE, "launch.py")          # starts it from cached bytecode
 SETUP = os.path.join(ROOT, "setup.sh")
 RELEASE = os.path.join(ROOT, "release.sh")
 KEY_RE = re.compile(r"ssh-ed25519 AAAA[0-9A-Za-z+/=]+")
@@ -41,7 +42,7 @@ def load_qmlint():
 
 def run(cluster, *args, **kw):
     """Run qmlint against a fixture cluster. kw: input, env, timeout, update_check, exe."""
-    cmd = [sys.executable, kw.get("exe", QMLINT)]
+    cmd = [sys.executable, "-S", "-E", LAUNCH, kw.get("exe", QMLINT)]
     if not kw.get("update_check"):
         cmd.append("--no-update-check")
     cmd += ["--color", "never"] + list(args)

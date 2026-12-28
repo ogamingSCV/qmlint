@@ -6,7 +6,7 @@ import sys
 import unittest
 
 from fixture import Cluster
-from helpers import QMLINT, details, row, run, run_pty
+from helpers import LAUNCH, QMLINT, details, row, run, run_pty
 
 
 def deletes(cluster):
@@ -65,7 +65,7 @@ class SnapFixCase(unittest.TestCase):
         self.c.close()
 
     def pty(self, args, answers):
-        return run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never"] + args,
+        return run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never"] + args,
                        self.c.env(), answers)
 
 

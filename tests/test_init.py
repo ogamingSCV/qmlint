@@ -161,8 +161,8 @@ class TestMigration(InitCase):
 
     def test_interactive_run_prompts(self):
         import sys
-        from helpers import QMLINT
-        out = run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never",
+        from helpers import LAUNCH, QMLINT
+        out = run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never",
                        "web01"], self.c.env(**self.env), [("[Y/n]", "y")])
         self.assertIn("Move it now? [Y/n]", out)
         self.assertIn("Moved to %s (4 setting(s))" % self.cluster_conf, out)

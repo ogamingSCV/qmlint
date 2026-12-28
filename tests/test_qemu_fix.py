@@ -4,7 +4,7 @@ import sys
 import unittest
 
 from fixture import Cluster
-from helpers import QMLINT, run, run_pty
+from helpers import LAUNCH, QMLINT, run, run_pty
 
 
 class QemuCase(unittest.TestCase):
@@ -15,7 +15,7 @@ class QemuCase(unittest.TestCase):
         self.c.close()
 
     def pty(self, args, answers):
-        return run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never"] + args,
+        return run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never"] + args,
                        self.c.env(), answers, timeout=90)
 
     def actions(self):
@@ -53,7 +53,7 @@ class TestQemu(QemuCase):
     def test_single_node_restarts(self):
         c2 = Cluster(single=True)
         try:
-            out = run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never",
+            out = run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never",
                            "--fix", "app01", "--only", "qemu"], c2.env(), [("Select?", "q")])
             self.assertIn("RESTART - single node", out)
         finally:

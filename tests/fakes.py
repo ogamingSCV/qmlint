@@ -104,33 +104,13 @@ def serve_qmp(path, balloon_active):
     return _Server(path, handler)
 
 
-# Like QEMU for qmlint: a process with '-id <vmid>' in its command line. A shell that stops
-# itself starts instantly and needs no CPU; SIGKILL ends it like any other process.
-SLEEPER = ["-c", "kill -STOP $$", "kvm", "-id"]
-
-
-def spawn_qemu_like(vmid):
-    """A sleeping process whose command line contains '-id <vmid>' like a QEMU process."""
-    return _spawn(["/bin/sh"] + SLEEPER + [str(vmid)])
-
-
-def spawn_deleted_binary(tmpdir, vmid):
-    """The same, but the executable was deleted afterwards (= QEMU after an update).
-    Returns the pid, or None if such a process cannot be started here."""
-    d = os.path.join(tmpdir, "qemu-bin")
-    os.makedirs(d, exist_ok=True)
-    exe = os.path.join(d, "qemu-system-x86_64")
+def spawn_deleted_binary(directory, vmid):
+    """A real process like QEMU after an update: '-id <vmid>' in its command line and its
+    executable deleted. A shell that stops itself: starts instantly, needs no CPU."""
+    exe = os.path.join(directory, "qemu-system-x86_64")
     shutil.copy2(os.path.realpath("/bin/sh"), exe)
-    try:
-        return _spawn([exe] + SLEEPER + [str(vmid)])     # returns once the binary is running
-    except OSError:
-        return None
-    finally:
-        os.unlink(exe)
-
-
-def _spawn(cmd):
-    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-    p.returncode = 0             # the fixture kills and reaps it: no ResourceWarning
-    return p.pid
+    p = subprocess.Popen([exe, "-c", "kill -STOP $$", "kvm", "-id", str(vmid)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)      # returns once the binary is running
+    os.unlink(exe)
+    return p

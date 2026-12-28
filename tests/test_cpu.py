@@ -182,7 +182,6 @@ class TestReportCpu(unittest.TestCase):
         with Cluster(single=True) as c:
             r = run(c)
             self.assertNotIn("Node CPUs", r.stdout)
-            # no CPU query (on macOS the VM list still needs /cluster/resources: no /proc)
             self.assertFalse([x for x in c.api_calls() if x.endswith("/status")])
 
     def test_nested_tag(self):

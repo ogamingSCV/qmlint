@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from fixture import Cluster
-from helpers import load_qmlint, run, run_pty, QMLINT
+from helpers import load_qmlint, run, run_pty, LAUNCH, QMLINT
 
 Q = load_qmlint()
 
@@ -129,7 +129,7 @@ class TestSortAuto(SortCase):
         self.c.patch_state(lambda st: st["api"].update({
             "/cluster/options": {"tag-style": {"shape": "full"}},
             "/nodes": [{"node": n, "status": "online"} for n in ("pve1", "pve2")]}))
-        text = run_pty([sys.executable, QMLINT, "--no-update-check", "--color", "never",
+        text = run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never",
                         "--config", self.conf], self.c.env(),
                        [("Enable sorting?", "a"), ("Apply tag style?", "n")], timeout=20)
         self.assertIn("Tag order synchronized", text)

@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 
+import fakes
 from fixture import Cluster
 from helpers import details, load_qmlint, row, run
 
@@ -60,14 +61,14 @@ class TestPveFiles(unittest.TestCase):
 
 class TestApiCalls(unittest.TestCase):
     def test_multi_node_over_ssh(self):
-        """Other nodes over SSH: no API call at all (without /proc only the guest list)."""
+        """Other nodes over SSH: no API call at all."""
         with Cluster() as c:
             p = run(c)
             self.assertEqual(p.returncode, 0, p.stderr)
             reads = api_reads(c)
-            self.assertEqual(reads, [] if LINUX else ["get /cluster/resources"])
+            self.assertEqual(reads, [])
             self.assertEqual(len(c.ssh_calls()), 1)                         # one per node
-            self.assertRegex(p.stderr, r"pve2 [\d.]+s ssh, no API call" if LINUX else r"pve2 [\d.]+s ssh")
+            self.assertRegex(p.stderr, r"pve2 [\d.]+s ssh, no API call")
 
     def test_multi_node_api_fallback(self):
         with Cluster() as c:
@@ -82,7 +83,27 @@ class TestApiCalls(unittest.TestCase):
             self.assertNotIn("get /cluster/backup", reads)
             self.assertFalse([r for r in reads if "/nodes/pve1/" in r], reads)   # local: no API
 
-    @unittest.skipUnless(LINUX, "needs /proc")
+    @unittest.skipUnless(LINUX, "needs the real /proc")
+    def test_real_process_with_deleted_binary(self):
+        q, tmp = load_qmlint(), tempfile.mkdtemp()
+        q.RUN_DIR = tmp
+        p = fakes.spawn_deleted_binary(tmp, 77)
+        try:
+            with open(os.path.join(tmp, "77.pid"), "w") as f:
+                f.write(str(p.pid))
+            self.assertEqual(q.local_vm_status(77), "running")
+            self.assertTrue(q.local_qemu_outdated(77))
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(q.local_vm_status(77), "stopped")
+
+    def test_without_proc_the_api_is_asked(self):
+        with Cluster() as c:
+            p = run(c, env={"QMLINT_PROC_DIR": os.path.join(c.dir, "none")})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(api_reads(c)[0], "get /cluster/resources")
+
     def test_single_node_without_any_api_call(self):
         with Cluster(single=True) as c:
             p = run(c, "-v")
@@ -124,7 +145,7 @@ class TestSelectionLimitsCollection(unittest.TestCase):
             self.assertIn("Collected 11 CTs (of 21 guests) on 2 nodes", p.stderr)
             self.assertNotIn("Storage media:", p.stdout)        # no VM disks to probe
             self.assertNotIn("Node CPUs", p.stdout)
-            self.assertEqual(api_reads(c), [] if LINUX else ["get /cluster/resources"])
+            self.assertEqual(api_reads(c), [])
 
     def test_cpu_flags_still_complete_for_vm_selection(self):
         with Cluster() as c:
