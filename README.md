@@ -144,7 +144,7 @@ are skipped. `--no-ssh` or `[collect] ssh = no` uses the API only.
 | Machine / CPU / FW | q35, pinned version for Windows, CPU type (see below), UEFI + EFI disk (+ TPM for Windows 11) |
 | SCSI / Disks | `virtio-scsi-single`, disks on SCSI/VirtIO instead of SATA/IDE, unused disks (`+Nu`) |
 | CDISBK | **C**ache, **D**iscard, **I**othread, **S**SD flag (by storage media), **B**alloon driver, **K**SM |
-| CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC, boot order = boot disk only |
+| CD / NIC / Boot dev | no ISO left inserted, VirtIO NIC (~ also: VLAN set by hand although an SDN VNet exists for it), boot order = boot disk only |
 | Startup / OnB / Bkp | start order, start at boot (by `prod` / `test` tags; not required for HA VMs), included in a backup job: required for `prod` (✗), optional for all others (~) - accept guests that deliberately have no backup |
 | HA | HA state (error, fence, ignored, migrating), HA VMs whose disks are on local storage without replication, `prod` VMs that could be HA (shared storage, 2+ nodes). Hidden when HA is not used |
 | S | `L` = lock left in the config (backup, migrate, snapshot ...), VMs and CTs |
@@ -164,6 +164,7 @@ LVM-thin/Ceph show `?` (the OS tag is used for the end-of-life hint).
 | Docker | shown if `dockerd` exists; ✗ if `nesting=1` (and `keyctl=1` on unprivileged CTs) is missing |
 | Mounts | volume mount point without `backup=1` ✗ (silently not backed up); bind mount: ~ single node, ✗ in a cluster without `shared=1`, ~ with it; unused volumes `+Nu` |
 | Raw | `lxc.apparmor.profile: unconfined` / empty `lxc.cap.drop` ~; device lines and UID maps as information (with the `devN:` replacement) |
+| Network | VLAN set by hand although an SDN VNet exists for it ~ |
 | OnB / Bkp / HA | as for VMs |
 
 ### CPU type rules
@@ -294,6 +295,30 @@ added. When every configured NIC has a valid explicit access VLAN, stale VLAN
 tags are replaced. Tags do not change actual virtual networking.
 `[tags] vlan = no` turns this off; existing VLAN tags are then left as they are.
 
+NICs on an SDN VNet have no VLAN tag of their own. qmlint reads the applied SDN configuration
+(`/etc/pve/sdn/.running-config`, not pending changes); `[tags] vnet` says what they get, here
+for VNet `servers` with VLAN 20:
+
+| `vnet =` | Tags |
+|---|---|
+| `vlan` (default) | `vlan20`, the same as `bridge=vmbr0,tag=20` |
+| `name` | `servers` |
+| `both` | `vlan20;servers` |
+| `no` | none; network tags of these guests are left alone |
+
+- VXLAN and EVPN zones give `vxlanN`. QinQ (two VLANs) and simple zones (none) have no number:
+  only the name can be used. A VLAN set on the NIC inside a VNet is not guessed either.
+- The name has the color of its VLAN (`vlan*`), unless `[tag_colors]` has a rule for it.
+- With `name` or `both`, a tag that equals the name of a VNet belongs to qmlint: `--fix` also
+  removes it when the guest leaves that VNet. After going back to `vlan`, such tags count as
+  manual tags and stay.
+- A name that already has a meaning as a tag (`prod`, `docker`, `debian12`, `vlan30`) is not
+  used; the guest gets the number instead.
+
+If a NIC has a VLAN set by hand although a VNet for this VLAN exists on the same bridge, qmlint
+shows a hint (`~`, check `vnet`). `[checks] vnet_hint = no` turns it off, `qmlint accept <guest>
+vnet` does so for one guest. qmlint never moves a NIC to a VNet itself.
+
 Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
 for a confirm-first proposal. The existing `tag` ignore/accept category applies
 to the whole normalization.
@@ -306,6 +331,7 @@ Configure category order in qmlint.conf. Use every category exactly once:
 [tags]
 order = environment, os, runtime, manual, vlan
 vlan = yes
+vnet = vlan
 sorting = prompt
 
 [tag_colors]

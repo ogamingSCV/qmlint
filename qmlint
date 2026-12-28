@@ -171,9 +171,9 @@ CAT_DESC = {
 # Check names usable in [checks] ignore = ... (config file)
 VM_CHECK_KEYS = ["agent", "eol", "qemu", "ostype", "tag", "machine", "cpu", "fw", "scsihw", "bus",
                  "unused", "cache", "discard", "iothread", "ssd", "balloon", "ksm", "cd", "nic",
-                 "boot", "onboot", "snap", "backup", "ha", "lock"]
+                 "vnet", "boot", "onboot", "snap", "backup", "ha", "lock"]
 CT_CHECK_KEYS = ["eol", "ostype", "tag", "priv", "nesting", "docker", "mpbackup", "bind", "raw",
-                 "unused", "onboot", "snap", "backup", "ha", "lock", "convbackup"]
+                 "unused", "vnet", "onboot", "snap", "backup", "ha", "lock", "convbackup"]
 CHECK_KEYS = VM_CHECK_KEYS + [k for k in CT_CHECK_KEYS if k not in VM_CHECK_KEYS]
 CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv",
                     "nesting": "feat", "docker": "docker", "mpbackup": "mps", "bind": "mps",
@@ -181,7 +181,7 @@ CT_CELL_OF_CHECK = {"eol": "os", "ostype": "ostype", "tag": "tag", "priv": "priv
                     "ha": "ha"}
 CELL_OF_CHECK = {"ha": "ha", "ostype": "ostype", "tag": "tag", "machine": "machine", "cpu": "cpu",
                  "fw": "fw", "scsihw": "scsihw", "bus": "disks", "cd": "cd", "nic": "nic",
-                 "boot": "boot", "onboot": "onboot", "backup": "backup", "snap": "snap"}
+                 "vnet": "nic", "boot": "boot", "onboot": "onboot", "backup": "backup", "snap": "snap"}
 FLAG_OF_CHECK = {"cache": "C", "discard": "D", "iothread": "I", "ssd": "S", "balloon": "B",
                  "ksm": "K"}
 FIX_OF_CHECK = {"cache": "cache", "discard": "discard", "iothread": "iothread", "ssd": "ssd",
@@ -313,6 +313,14 @@ CHECK_INFO = {
             "Paravirtualised: much faster and less CPU than emulated e1000/rtl8139.",
             "Change the model to VirtIO. Windows sees a new adapter (needs the netkvm driver), "
             "so re-enter static IPs.", "nic"),
+    "vnet": ("SDN VNet available", "NIC",
+             "No NIC has a VLAN tag set by hand if the SDN has a VNet for exactly this VLAN on "
+             "the same bridge (and on the guest's node).",
+             "With VNets the VLAN number is kept in one place, guests use a name, and "
+             "permissions can be given per VNet. Only a hint: the network is the same.",
+             "Network device -> Bridge: the VNet, VLAN Tag: empty. Keep the MAC address. On a "
+             "running guest expect a short interruption. Turn the hint off: [checks] vnet_hint = "
+             "no.", None),
     "boot": ("Boot order", "Boot dev",
              "The boot order contains only the boot disk.",
              "No PXE or CD timeouts on boot; after a disk bus change a missing boot disk is "
@@ -636,6 +644,9 @@ TAG_SORT_MODE = None  # implicit prompt on interactive full scans
 TAG_ORDER_SUPPORTED = True  # main detects actual Datacenter setting and policy
 TAG_COLORS_PRUNE = True
 TAG_VLAN = True  # vlanN tags from the NICs' access VLANs
+VNET_MODES = ("vlan", "name", "both", "no")
+TAG_VNET = "vlan"  # NICs on an SDN VNet: tag its VLAN number, its name, both, or ignore it
+VNET_HINT = True  # hint: VLAN set by hand although a VNet exists for it
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
     "prod": "003366:FFFFFF", "production": "003366:FFFFFF",
@@ -661,20 +672,138 @@ TAG_COLOR_RULES = {
 }
 
 VLAN_TAG_RE = re.compile(r"^vlan([1-9][0-9]{0,3})$", re.I)
+VXLAN_TAG_RE = re.compile(r"^vxlan([1-9][0-9]{0,7})$", re.I)
+SDN = {}  # pve dir -> VNets (read once per run)
 
 
-def vlan_tags(conf):
-    """Explicit NIC access VLANs and whether all NICs can be classified safely."""
-    vlans, complete = set(), True
+def sdn_vnets():
+    """The VNets as applied (not pending changes): {name: {"zone", "type", "bridge", "nodes",
+    "number"}}. Empty without SDN or if its state cannot be read: a NIC on an unknown bridge
+    is never guessed."""
+    if PVE_DIR in SDN:
+        return SDN[PVE_DIR]
+    out = {}
+    try:
+        cfg = json.loads(_pve_text("sdn/.running-config"))
+        zones = cfg["zones"]["ids"]
+        for name, vnet in cfg["vnets"]["ids"].items():
+            zone = zones.get(vnet.get("zone")) or {}
+            nodes = zone.get("nodes") or []         # none: all nodes
+            number = str(vnet.get("tag") or "")
+            out[name] = {"zone": vnet.get("zone"), "type": zone.get("type"),
+                         "bridge": zone.get("bridge"),
+                         "nodes": set(_list(nodes) if isinstance(nodes, str) else nodes),
+                         "number": int(number) if number.isdigit() else None}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        out = {}
+    SDN[PVE_DIR] = out
+    return out
+
+
+def vnet_number_tag(vnet):
+    """vlanN or vxlanN. None where no single number names the network: QinQ (two VLANs),
+    simple zones (none)."""
+    n = vnet["number"]
+    if vnet["type"] == "vlan" and n and n <= 4094:
+        return "vlan%d" % n
+    if vnet["type"] in ("vxlan", "evpn") and n and n < 1 << 24:
+        return "vxlan%d" % n
+    return None
+
+
+def vnet_name_tag(name):
+    """The VNet name as a tag; None if that tag already means something else (prod, docker,
+    debian12, vlan30 ...)."""
+    tag = name.lower()
+    if (tag in PROD_TAGS | NONPROD_TAGS | RUNTIME_TAGS | AGENT_EXEMPT_TAGS | NESTED_TAGS
+            or os_tags([tag]) or VLAN_TAG_RE.match(tag) or VXLAN_TAG_RE.match(tag)):
+        return None
+    return tag
+
+
+def vnet_of_tag(tag):
+    """The VNet a tag names; only if [tags] vnet = name or both."""
+    if not TAG_VLAN or TAG_VNET not in ("name", "both"):
+        return None
+    return next((v for n, v in sdn_vnets().items() if vnet_name_tag(n) == tag.lower()), None)
+
+
+def network_key(tag):
+    """Sort key of a network tag, None for any other tag. By number, a VNet name right after
+    the number of its VNet: vlan20, servers, vlan40."""
+    vnet = vnet_of_tag(tag)
+    number = vnet_number_tag(vnet) if vnet else tag
+    if not vnet and VXLAN_TAG_RE.match(tag) and (TAG_VNET == "no" or not any(
+            v["type"] in ("vxlan", "evpn") for v in sdn_vnets().values())):
+        return None                            # no VXLAN here: somebody's own tag
+    for i, rx in enumerate((VLAN_TAG_RE, VXLAN_TAG_RE)):
+        match = rx.fullmatch(number or "")
+        if match and int(match.group(1)) <= (4094, (1 << 24) - 1)[i]:
+            return i, int(match.group(1)), 1 if vnet else 0, tag.lower()
+    return (2, 0, 1, tag.lower()) if vnet else None
+
+
+def network_tags(conf):
+    """Tags for the networks of the NICs, and whether every NIC could be classified safely."""
+    tags, complete = set(), True
     nets = [v for k, v in conf.items() if NET_RE.match(k)]
     for net in nets:
         _, opts = parse_opts(net)
-        value = opts.get("tag", "")
-        if opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
+        value, bridge = opts.get("tag", ""), opts.get("bridge")
+        vnet = sdn_vnets().get(bridge)
+        found = set()
+        if vnet and TAG_VNET == "no":
             complete = False
+        elif vnet:
+            own = bool(value or opts.get("trunks"))       # a VLAN inside the VNet: no number
+            name = vnet_name_tag(bridge) if TAG_VNET in ("name", "both") else None
+            if name:
+                found.add(name)
+            if not own and (TAG_VNET in ("vlan", "both") or not name):
+                found.add(vnet_number_tag(vnet))
+            found.discard(None)
+            complete = complete and bool(found) and not own
+        elif opts.get("trunks") or not value.isdigit() or not 1 <= int(value) <= 4094:
+            complete = False
+        else:
+            found.add("vlan%d" % int(value))
+        tags |= found
+    return tags, bool(nets) and complete
+
+
+def vnet_hints(g, conf):
+    """[(NIC, VLAN, bridge, [VNet, ...])]: a VLAN set by hand although VNets for exactly this
+    VLAN on this bridge exist on the guest's node."""
+    out = []
+    for key in sorted((k for k in conf if NET_RE.match(k)), key=lambda k: int(k[3:])):
+        _, opts = parse_opts(conf[key])
+        value, bridge = opts.get("tag", ""), opts.get("bridge")
+        if not VNET_HINT or opts.get("trunks") or not value.isdigit():
             continue
-        vlans.add(int(value))
-    return vlans, bool(nets) and complete
+        names = sorted(n for n, v in sdn_vnets().items()
+                       if v["type"] == "vlan" and v["number"] == int(value)
+                       and v["bridge"] == bridge and (not v["nodes"] or g.node in v["nodes"]))
+        if names:
+            out.append((key, int(value), bridge, names))
+    return out
+
+
+def nic_network(value):
+    """'vmbr0 · VLAN 20' or 'servers · VNet, VLAN 20 in zone unifi' for 'qmlint show'."""
+    _, opts = parse_opts(value)
+    bridge = opts.get("bridge", "?")
+    vnet, own = sdn_vnets().get(bridge), "VLAN %s" % opts["tag"] if opts.get("tag") else ""
+    if not vnet:
+        return " · ".join(x for x in (bridge, own) if x)
+    number = vnet_number_tag(vnet)
+    return "%s · VNet%s in zone %s%s" % (
+        bridge, ", " + re.sub(r"(?i)^(v(?:x)?lan)", lambda m: m.group(1).upper() + " ", number)
+        if number else "", vnet["zone"], " · %s on the NIC" % own if own else "")
+
+
+def vnet_hint_text(hint):
+    return "%s: VLAN %d on %s is set by hand -> use VNet %s (no VLAN tag on the NIC)" % (
+        hint[:3] + (" or ".join("'%s'" % n for n in hint[3]),))
 
 
 def normalized_tags(g, conf, exempt=False):
@@ -685,15 +814,14 @@ def normalized_tags(g, conf, exempt=False):
     old_os = [t for t in tags if t == expected or t in os_tags(tags, det)]
     env, manual, runtime, old_vlan = [], [], [], set()
     for tag in tags:
-        match = VLAN_TAG_RE.fullmatch(tag)
         if tag.lower() in PROD_TAGS | NONPROD_TAGS:
             env.append(tag)
         elif tag in old_os:
             continue
         elif tag.lower() in RUNTIME_TAGS:
             runtime.append(tag)
-        elif match and int(match.group(1)) <= 4094:
-            old_vlan.add(int(match.group(1)))
+        elif network_key(tag):
+            old_vlan.add(tag.lower())
         else:
             manual.append(tag)
     os_part = [expected] if expected else old_os
@@ -704,10 +832,10 @@ def normalized_tags(g, conf, exempt=False):
         runtime = [t for t in runtime if t.lower() != "podman"] + ["podman"]
     runtime.sort(key=lambda t: t.lower())
     # A missing binary, stopped or inaccessible guest is not proof of no runtime.
-    detected_vlan, complete = vlan_tags(conf) if TAG_VLAN else (set(), False)
+    detected_vlan, complete = network_tags(conf) if TAG_VLAN else (set(), False)
     new_vlan = detected_vlan if complete else old_vlan | detected_vlan
     groups = {"environment": env, "os": os_part, "runtime": runtime,
-              "manual": manual, "vlan": ["vlan%d" % v for v in sorted(new_vlan)]}
+              "manual": manual, "vlan": sorted(new_vlan, key=network_key)}
     new = [tag for category in TAG_ORDER for tag in groups[category]]
     if not TAG_ORDER_SUPPORTED:
         # Keep retained tags in their existing relative order; append new
@@ -730,10 +858,13 @@ def normalized_tags(g, conf, exempt=False):
             msg = "Docker runtime tag missing or noncanonical -> docker"
         if getattr(g, "podman", None) is True and "podman" not in tags:
             msg = "Podman runtime tag missing or noncanonical -> podman"
+        plain = all(VLAN_TAG_RE.match(t) for t in detected_vlan | old_vlan)
         if detected_vlan - old_vlan:
-            msg = "VLAN tag(s) missing -> %s" % ",".join("vlan%d" % v for v in sorted(detected_vlan - old_vlan))
+            msg = "%s tag(s) missing -> %s" % ("VLAN" if plain else "network", ",".join(
+                sorted(detected_vlan - old_vlan, key=network_key)))
         elif complete and old_vlan - detected_vlan:
-            msg = "VLAN tags do not match configured access VLANs"
+            msg = ("VLAN tags do not match configured access VLANs" if plain else
+                   "network tags do not match the guest's NICs")
     return new, (sev, msg)
 
 
@@ -745,15 +876,15 @@ def ordered_tags(tags, detected=None):
         os_part.append(detected["tag"])
 
     def key(tag):
-        match = VLAN_TAG_RE.fullmatch(tag)
+        network = network_key(tag)
         if tag.lower() in PROD_TAGS | NONPROD_TAGS:
             return TAG_ORDER.index("environment"), 0, ""
         if tag in os_part:
             return TAG_ORDER.index("os"), 0, ""
         if tag.lower() in RUNTIME_TAGS:
             return TAG_ORDER.index("runtime"), 0, tag.lower()
-        if match and int(match.group(1)) <= 4094:
-            return TAG_ORDER.index("vlan"), int(match.group(1)), ""
+        if network:
+            return TAG_ORDER.index("vlan"), network
         return TAG_ORDER.index("manual"), 0, ""
     return sorted(tags, key=key)                # stable: equal keys keep their order
 
@@ -818,6 +949,11 @@ def color_rule(tag):
     if patterns:
         patterns.sort(key=lambda p: (-len(re.split(r"[*?]", p, maxsplit=1)[0]), p))
         return TAG_COLOR_RULES[patterns[0]]
+    vnet = vnet_of_tag(t)                      # like the VLAN it stands for
+    if vnet:
+        return color_rule(vnet_number_tag(vnet) or "vlan0")
+    if VXLAN_TAG_RE.match(t):
+        return TAG_COLOR_RULES.get("vlan*")
     return None
 
 
@@ -3769,13 +3905,18 @@ def evaluate(vm, conf, storages, live_agent):
             add(BAD, "%s: model %s -> virtio (--only nic%s)" % (
                 k, model, "; Windows sees a new adapter, re-set IP" if win else ""))
     models = [m for _, m in nl]
+    hints = vnet_hints(vm, conf)
+    ck[0] = "vnet"
+    for hint in hints:
+        add(OPT, vnet_hint_text(hint))
+    good = OPT if hints and "vnet" not in IGNORE else OK
     if not models:
         cells["nic"] = C("–", NA)
     elif len(set(models)) == 1:
         cells["nic"] = C(models[0] + ("×%d" % len(models) if len(models) > 1 else ""),
-                         OK if models[0] == "virtio" else BAD)
+                         good if models[0] == "virtio" else BAD)
     else:
-        cells["nic"] = joined([(m, OK if m == "virtio" else BAD) for m in models])
+        cells["nic"] = joined([(m, good if m == "virtio" else BAD) for m in models])
 
     # Boot order
     order = parse_boot(conf.get("boot"))
@@ -4001,6 +4142,11 @@ def evaluate_ct(ct, conf, storages):
     if finding:
         ck[0] = "tag"
         add(*finding)
+
+    # Network
+    ck[0] = "vnet"
+    for hint in vnet_hints(ct, conf):
+        add(OPT, vnet_hint_text(hint))
 
     # Unprivileged
     unpriv = conf.get("unprivileged") == "1"
@@ -7531,8 +7677,7 @@ def show_vm(vm, storages, probe):
     for k in sorted(k for k in c if re.match(r"^unused\d+$", k)):
         facts.append(("", "%-7s %s (not attached)" % (k, c[k])))
     for i, (k, model) in enumerate(nics(c)):
-        bridge = parse_opts(c[k])[1].get("bridge", "?")
-        facts.append(("NICs" if i == 0 else "", "%s %s %s" % (k, model, bridge)))
+        facts.append(("NICs" if i == 0 else "", "%s %s %s" % (k, model, nic_network(c[k]))))
     for d in cds:
         facts.append(("CD", "%s %s" % (d.key, d.vol or "none")))
     facts.append(("Boot", "%s · start at boot: %s · startup: %s" % (
@@ -7673,6 +7818,9 @@ def show_ct(ct, storages):
                 " %s=%s" % (k, opts[k]) for k in ("backup", "shared", "size") if k in opts))))
     for k in sorted(k for k in c if re.match(r"^unused\d+$", k)):
         facts.append(("", "%s %s (not attached)" % (k, c[k])))
+    for i, k in enumerate(k for k, _ in nics(c)):
+        facts.append(("NICs" if i == 0 else "", "%s %s %s" % (
+            k, parse_opts(c[k])[1].get("name", "?"), nic_network(c[k]))))
     for i, k in enumerate(sorted(k for k in c if re.match(r"^dev\d+$", k))):
         facts.append(("Devices" if i == 0 else "", "%s %s" % (k, c[k])))
     for i, (k, v) in enumerate(ct.raw):
@@ -7948,6 +8096,13 @@ CONFIG_TEMPLATE = """\
 #order = environment, os, runtime, manual, vlan
 # vlanN tags from the access VLANs of the guest's NICs; no = leave VLAN tags alone.
 #vlan = yes
+# Guests on an SDN VNet have no VLAN on the NIC. Which tag do they get (vlan = yes)?
+#   vlan  the VLAN of the VNet: vlan20, as if it were set on the NIC (VXLAN/EVPN: vxlan20)
+#   name  the name of the VNet: servers
+#   both  vlan20 and servers
+#   no    none, leave the network tags of these guests alone
+# With name/both, tags that equal a VNet name are managed by qmlint (also removed).
+#vnet = vlan
 # Independent guest tag sorting: prompt (default), on, auto, or off.
 #   on    report a wrong order (~), 'qmlint --fix' corrects it
 #   auto  also put existing tags into order at the end of every full run, without asking
@@ -8013,10 +8168,12 @@ CONFIG_TEMPLATE = """\
 [checks]
 # Checks to ignore on this host (shown neutral, not counted, never fixed):
 #   VMs: agent eol qemu ostype tag machine cpu fw scsihw bus unused cache discard
-#        iothread ssd balloon ksm cd nic boot onboot snap backup ha lock
-#   CTs: priv nesting docker mpbackup bind raw (plus eol ostype tag unused onboot
+#        iothread ssd balloon ksm cd nic vnet boot onboot snap backup ha lock
+#   CTs: priv nesting docker mpbackup bind raw (plus eol ostype tag unused vnet onboot
 #        snap backup ha lock)
 #ignore = ssd, ksm
+# Hint (~) if a NIC has a VLAN set by hand although an SDN VNet exists for this VLAN.
+#vnet_hint = yes
 # Storage types on which cache=writeback is accepted besides cache=none
 #cache_writeback = rbd
 
@@ -8079,6 +8236,7 @@ def load_config(path):
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
     global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE, TAG_COLOR_MODE, TAG_SORT_MODE, TAG_VLAN
+    global TAG_VNET, VNET_HINT
     if not path or not os.path.exists(path):
         return False
     cp = _cfgparser()
@@ -8178,6 +8336,12 @@ def load_config(path):
             TAG_VLAN = cp["tags"].getboolean("vlan")
         except ValueError:
             warn("[tags] vlan must be yes/no")
+    if cp.has_section("tags") and "vnet" in cp["tags"]:
+        value = cp["tags"]["vnet"].strip().lower()
+        if value in VNET_MODES:
+            TAG_VNET = value
+        else:
+            warn("[tags] vnet must be one of: " + ", ".join(VNET_MODES))
     if cp.has_section("tags") and "sorting" in cp["tags"]:
         value = cp["tags"]["sorting"].strip().lower()
         if value in ("prompt", "on", "auto", "off"):
@@ -8224,6 +8388,10 @@ def load_config(path):
                 IGNORE.add(k.lower())
             else:
                 warn("[checks] unknown check '%s' (valid: %s)" % (k, " ".join(CHECK_KEYS)))
+        try:
+            VNET_HINT = c.getboolean("vnet_hint", True)
+        except ValueError:
+            warn("[checks] vnet_hint must be yes/no")
         if "cache_writeback" in c:
             CACHE_ALLOWED_BY_STORAGE_TYPE.clear()
             for t in _list(c["cache_writeback"]):
