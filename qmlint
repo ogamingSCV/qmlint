@@ -141,18 +141,92 @@ OS_TAG_RE = re.compile(
     r"opensuse[\w.-]*|fedora\d*|freebsd[\d.]*|openbsd[\d.]*|netbsd[\d.]*|"
     r"opnsense[\w.-]*|pfsense[\w.-]*|alpine[\d.]*|arch(linux)?|gentoo|nixos[\d.]*)$")
 
-# End of vendor support (Debian: end of LTS; Windows Server: end of extended
-# support). Verify dates before relying on them.
-EOL_DATES = {
-    ("debian", "9"): "2022-06-30", ("debian", "10"): "2024-06-30",
-    ("debian", "11"): "2026-08-31", ("debian", "12"): "2028-06-30",
-    ("debian", "13"): "2030-06-30",
-    ("centos", "7"): "2024-06-30", ("centos", "8"): "2021-12-31",
-    ("windows", "Windows 10"): "2025-10-14",
-    ("windows", "Server 2012"): "2023-10-10", ("windows", "Server 2012 R2"): "2023-10-10",
-    ("windows", "Server 2016"): "2027-01-12", ("windows", "Server 2019"): "2029-01-09",
-    ("windows", "Server 2022"): "2031-10-14", ("windows", "Server 2025"): "2034-10-10",
-}
+# End of the free or standard security updates (Debian: LTS, Ubuntu: standard support, RHEL:
+# maintenance support, SLES: general support, Windows Server: extended support). Paid extensions
+# (ELS, ESM, LTSS, ESU) are not included. [eol] in the config overrides single dates.
+# --- end-of-life data: written by tools/update-eol.py, do not edit ---
+# Source: endoflife.date (MIT licence, github.com/endoflife-date/endoflife.date)
+EOL_DATA_DATE = "2026-12-28"
+EOL_DATA = """\
+almalinux: 8=2029-05-31, 9=2032-05-31, 10=2035-05-31
+alpine: 2.4=2014-05-01, 2.5=2014-11-01, 2.6=2015-05-01, 2.7=2015-11-01, 3.0=2016-05-01,
+    3.1=2016-11-01, 3.2=2017-05-01, 3.3=2017-11-01, 3.4=2018-05-01, 3.5=2018-11-01,
+    3.6=2019-05-01, 3.7=2019-11-01, 3.8=2020-05-01, 3.9=2020-11-01, 3.10=2021-05-01,
+    3.11=2021-11-01, 3.12=2022-05-01, 3.13=2022-11-01, 3.14=2023-05-01, 3.15=2023-11-01,
+    3.16=2024-05-23, 3.17=2024-11-22, 3.18=2025-05-09, 3.19=2025-11-01, 3.20=2026-04-01,
+    3.21=2026-11-01, 3.22=2027-05-01, 3.23=2027-11-01, 3.24=2028-06-01, 3.25=2028-11-01
+amzn: 2=2026-06-30, 2010.11=2023-12-31, 2011.09=2023-12-31, 2012.03=2023-12-31,
+    2012.09=2023-12-31, 2013.03=2023-12-31, 2013.09=2023-12-31, 2014.03=2023-12-31,
+    2014.09=2023-12-31, 2015.03=2023-12-31, 2015.09=2023-12-31, 2016.03=2023-12-31,
+    2016.09=2023-12-31, 2017.03=2023-12-31, 2017.09=2023-12-31, 2018.03=2023-12-31,
+    2023=2029-06-30
+centos: 5=2017-03-31, 6=2020-11-30, 7=2024-06-30, 8=2021-12-31, 9=2027-05-31, 10=2030-05-31
+debian: 6=2016-02-29, 7=2018-05-31, 8=2020-06-30, 9=2022-07-01, 10=2024-06-30, 11=2026-08-31,
+    12=2028-06-30, 13=2030-06-30
+devuan: 1=2020-06-30, 2=2022-06-30, 3=2024-06-30, 4=2026-08-31, 5=2028-06-30, 6=2030-06-30
+fedora: 18=2014-01-14, 19=2015-01-06, 20=2015-06-23, 21=2015-12-01, 22=2016-07-19, 23=2016-12-20,
+    24=2017-08-08, 25=2017-12-12, 26=2018-05-29, 27=2018-11-30, 28=2019-05-28, 29=2019-11-26,
+    30=2020-05-26, 31=2020-11-24, 32=2021-05-25, 33=2021-11-30, 34=2022-06-07, 35=2022-12-13,
+    36=2023-05-16, 37=2023-12-05, 38=2024-05-21, 39=2024-11-26, 40=2025-05-13, 41=2025-12-15,
+    42=2026-05-27, 43=2026-12-02, 44=2027-06-02, 45=2027-12-08
+freebsd: 8=2015-08-01, 9=2016-12-31, 10=2018-10-31, 11=2021-09-30, 12=2023-12-31, 13=2026-04-30,
+    14=2028-11-30, 15=2029-12-31
+linuxmint: 18.1=2021-04-01, 18.3=2021-05-03, 19=2023-04-01, 19.1=2023-04-01, 19.2=2023-04-01,
+    19.3=2023-04-01, 20=2025-04-30, 20.1=2025-04-30, 20.2=2025-04-30, 20.3=2025-04-30,
+    21=2027-04-30, 21.1=2027-04-30, 21.2=2027-04-30, 21.3=2027-04-30, 22=2029-04-30,
+    22.1=2029-04-30, 22.2=2029-04-30, 22.3=2029-04-30, 27=2031-04-30
+netbsd: 5=2015-11-11, 6=2018-08-23, 7=2020-06-30, 8=2024-05-04, 9=2026-08-31
+nixos: 13.10=2014-05-31, 14.04=2015-01-31, 14.12=2015-09-30, 15.09=2016-04-30, 16.03=2016-10-30,
+    16.09=2017-04-30, 17.03=2017-10-30, 17.09=2018-04-30, 18.03=2018-10-30, 18.09=2019-04-30,
+    19.03=2019-10-30, 19.09=2020-04-30, 20.03=2020-10-30, 20.09=2021-06-30, 21.05=2021-12-31,
+    21.11=2022-06-30, 22.05=2022-12-31, 22.11=2023-06-30, 23.05=2023-12-31, 23.11=2024-06-30,
+    24.05=2024-12-31, 24.11=2025-06-30, 25.05=2025-12-31, 25.11=2026-06-30, 26.05=2026-12-31,
+    26.11=2027-06-30
+ol: 6=2021-03-31, 7=2024-12-31, 8=2029-07-31, 9=2032-06-30, 10=2035-06-30
+openbsd: 5.3=2014-05-01, 5.4=2014-11-01, 5.5=2015-05-01, 5.6=2015-10-18, 5.7=2016-03-29,
+    5.8=2016-09-01, 5.9=2017-04-11, 6.0=2017-10-09, 6.1=2018-04-15, 6.2=2018-10-18,
+    6.3=2019-05-01, 6.4=2019-10-17, 6.5=2020-05-19, 6.6=2020-10-18, 6.7=2021-05-01,
+    6.8=2021-10-14, 6.9=2022-04-21, 7.0=2022-10-20, 7.1=2023-04-10, 7.2=2023-10-16,
+    7.3=2024-04-05, 7.4=2024-10-08, 7.5=2025-04-28, 7.6=2025-10-22, 7.7=2026-05-19,
+    7.8=2026-10-20, 7.9=2027-06-01, 8.0=2027-11-01
+opensuse-leap: 12.2=2014-01-15, 12.3=2015-01-29, 13.1=2016-02-03, 13.2=2017-01-17,
+    15.0=2019-12-03, 15.1=2021-02-02, 15.2=2022-01-04, 15.3=2022-12-31, 15.4=2023-12-07,
+    15.5=2024-12-31, 15.6=2026-04-30, 16.0=2027-10-31, 16.1=2028-11-30, 42.1=2017-05-17,
+    42.2=2018-01-26, 42.3=2019-07-01
+rhel: 5=2017-03-31, 6=2020-11-30, 7=2024-06-30, 8=2029-05-31, 9=2032-05-31, 10=2035-05-31
+rocky: 8=2029-05-31, 9=2032-05-31, 10=2035-05-31
+sles: 11.2=2014-01-31, 11.3=2016-01-31, 11.4=2019-03-31, 12.0=2016-06-30, 12.1=2017-05-31,
+    12.2=2018-03-31, 12.3=2019-06-30, 12.4=2020-06-30, 12.5=2024-10-31, 15.0=2019-12-31,
+    15.1=2021-01-31, 15.2=2021-12-31, 15.3=2022-12-31, 15.4=2023-12-31, 15.5=2024-12-31,
+    15.6=2025-12-31, 15.7=2031-07-31, 16.0=2027-11-30, 16.1=2028-11-30
+ubuntu: 12.04=2017-04-28, 12.10=2014-05-16, 13.04=2014-01-27, 13.10=2014-07-17, 14.04=2019-04-02,
+    14.10=2015-07-23, 15.04=2016-02-04, 15.10=2016-07-28, 16.04=2021-04-02, 16.10=2017-07-20,
+    17.04=2018-01-13, 17.10=2018-07-19, 18.04=2023-05-31, 18.10=2019-07-18, 19.04=2020-01-23,
+    19.10=2020-07-06, 20.04=2025-05-31, 20.10=2021-07-22, 21.04=2022-01-20, 21.10=2022-07-14,
+    22.04=2027-06-01, 22.10=2023-07-20, 23.04=2024-01-20, 23.10=2024-07-12, 24.04=2029-05-31,
+    24.10=2025-07-10, 25.04=2026-01-15, 25.10=2026-07-09, 26.04=2031-05-29, 26.10=2027-07-15
+windows: Server 2008=2020-01-14, Server 2008 R2=2020-01-14, Server 2012=2023-10-10,
+    Server 2012 R2=2023-10-10, Server 2016=2027-01-12, Server 2019=2029-01-09,
+    Server 2022=2031-10-14, Server 2025=2034-11-14, Windows 7=2020-01-14, Windows 8.1=2023-01-10,
+    Windows 10=2025-10-14
+"""
+# --- end of generated data ---
+
+
+def _eol_dates(data):
+    """{(os id, version): date}. A version is '24.04' where minor releases end separately, '9'
+    where the whole major version does."""
+    out, oid = {}, None
+    for line in data.splitlines():
+        if line[:1] != " ":
+            oid, _, line = line.partition(":")
+        for item in filter(None, (x.strip() for x in line.split(","))):
+            name, _, date = item.partition("=")
+            out[(oid, name)] = date
+    return out
+
+
+EOL_DATES = _eol_dates(EOL_DATA)
 EOL_WARN_DAYS = 180
 
 CAT_DESC = {
@@ -203,7 +277,10 @@ CHECK_INFO = {
             "The guest OS (guest agent for VMs, /etc/os-release for CTs) is still supported by "
             "its vendor.",
             "End-of-life systems get no security updates any more.",
-            "Plan an OS upgrade. Dates can be adjusted in [eol] of the config file.", None),
+            "Plan an OS upgrade. With a paid extension (RHEL ELS, Ubuntu Pro, SLES LTSS, Windows "
+            "ESU) set its end in the config: [eol] ubuntu:20.04 = 2030-04-23. The dates are built "
+            "in (source: endoflife.date, as of " + EOL_DATA_DATE + ") and renewed with qmlint "
+            "updates. No dates for Windows 11 and Windows 10 LTSC.", None),
     "qemu": ("Outdated QEMU", "Guest OS / agent (Q!)",
              "The VM runs the QEMU version that is currently installed on the node.",
              "After a pve-qemu-kvm update, running VMs keep the old binary until they are "
@@ -1475,6 +1552,19 @@ def _date(s):
     return datetime.date(*map(int, s.split("-"))) if s else None
 
 
+def eol_date(oid, major, minor=""):
+    """End of support of an OS version, None if not known. With only a major version (OS tag
+    'ubuntu22') the latest date of its releases counts."""
+    if minor and (oid, "%s.%s" % (major, minor)) in EOL_DATES:
+        return _date(EOL_DATES[(oid, "%s.%s" % (major, minor))])
+    if (oid, major) in EOL_DATES:
+        return _date(EOL_DATES[(oid, major)])
+    if minor or not major:
+        return None
+    return _date(max((d for (o, v), d in EOL_DATES.items()
+                      if o == oid and v.startswith(major + ".")), default=None))
+
+
 # --------------------------------------------------------------------------
 # Guest OS detection (QEMU guest agent)
 # --------------------------------------------------------------------------
@@ -1500,18 +1590,23 @@ def detect_os(info):
         variant = (str(info.get("variant-id") or info.get("variant") or "")).lower()
         server = "server" in variant or "server" in names.lower()
         pretty = info.get("pretty-name") or info.get("name") or "Windows"
+        longer = None
         if server:
             label = {14393: "Server 2016", 17763: "Server 2019", 20348: "Server 2022",
                      26100: "Server 2025", 9600: "Server 2012 R2",
-                     9200: "Server 2012"}.get(build, pretty)
+                     9200: "Server 2012", 7601: "Server 2008 R2", 7600: "Server 2008 R2",
+                     6003: "Server 2008", 6002: "Server 2008"}.get(build, pretty)
         else:
             label = ("Windows 11" if build >= 22000 else
-                     "Windows 10" if build >= 10240 else pretty)
+                     "Windows 10" if build >= 10240 else
+                     {9600: "Windows 8.1", 7601: "Windows 7", 7600: "Windows 7"}.get(build, pretty))
+        longer = not server and re.search(r"LTS[CB]", pretty, re.I)     # own, later dates
         ostype = ("win11" if build >= 20348 else "win10" if build >= 10240 else
                   "win8" if build >= 9200 else "win7" if build >= 7600 else
                   "w2k8" if build >= 6000 else None)
         return {"family": "windows", "label": label, "ostype": ostype,
-                "eol": _date(EOL_DATES.get(("windows", label))), "tag": WIN_TAGS.get(label)}
+                "eol": None if longer else _date(EOL_DATES.get(("windows", label))),
+                "tag": WIN_TAGS.get(label)}
     nm = (info.get("name") or "").replace(" GNU/Linux", "").strip()
     for long_name, short_name in SHORT_OS_NAMES:
         if nm.startswith(long_name):
@@ -1530,7 +1625,7 @@ def detect_os(info):
     return {"family": fam, "label": ("%s %s" % (nm or oid, ver)).strip(),
             "id": oid, "major": major,
             "ostype": "l26" if fam == "linux" else "other",
-            "eol": _date(EOL_DATES.get((oid, major))),
+            "eol": eol_date(oid, major, minor or "0"),     # SLES 15 without SP is 15.0
             "tag": tag_name(rule, major, minor) if rule and major else None}
 
 
@@ -1896,15 +1991,16 @@ CT_SYSTEMD = {"debian": 12, "ubuntu": 22, "fedora": 0, "arch": 0, "rhel": 9, "ro
 TAG_OS_ID = [("debian", "debian"), ("deb", "debian"), ("ubuntu", "ubuntu"), ("rhel", "rhel"),
              ("rocky", "rocky"), ("almalinux", "almalinux"), ("alma", "almalinux"),
              ("centos", "centos"), ("ol", "ol"), ("oracle", "ol"), ("fedora", "fedora"), ("alpine", "alpine"),
+             ("sles", "sles"), ("opensuse", "opensuse-leap"),
              ("archlinux", "arch"), ("arch", "arch")]
 MP_RE = re.compile(r"^mp(\d+)$")
 
 
 def tag_os(tags):
-    """(os id, major) from an OS tag like debian12 / rocky9, or (None, None)."""
+    """(os id, version) from an OS tag like debian12 / rocky9.4, or (None, None)."""
     for t in os_tags(tags):
         for prefix, oid in TAG_OS_ID:
-            m = re.match(r"^%s(\d*)" % prefix, t.lower())
+            m = re.match(r"^%s(\d*(?:\.\d+)?)" % prefix, t.lower())
             if m:
                 return oid, m.group(1)
     return None, None
@@ -1938,7 +2034,8 @@ class CT(VM):
     def os_id_major(self):
         if self.detected:
             return self.detected.get("id"), self.detected.get("major")
-        return tag_os(self.tags)
+        oid, version = tag_os(self.tags)
+        return oid, version.split(".")[0] if version else version
 
 
 def ct_mounts(conf):
@@ -4117,7 +4214,7 @@ def evaluate_ct(ct, conf, storages):
                "no SSH" if ct.source == "api" else "not readable")
         cells["os"] = C("? " + why, NA)
         oid, major = tag_os(ct.tags)
-        eol = _date(EOL_DATES.get((oid, major))) if oid else None
+        eol = eol_date(oid, *(re.findall(r"\d+", major or "") + ["", ""])[:2]) if oid else None
         if eol and eol < today:
             ck[0] = "eol"
             add(OPT, "OS unknown (%s) - the OS tag says %s %s, end of life since %s" % (
@@ -7587,7 +7684,7 @@ def _ok_text(k, vm):
         if not det:
             return "unknown (needs the guest agent)"
         return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
-            else det["label"]
+            else "%s, end of support not known" % det["label"]
     if k == "qemu":
         return {True: "outdated", False: "current"}.get(vm.qemu_outdated, "unknown")
     if k == "unused":
@@ -7739,7 +7836,7 @@ def _ct_ok_text(k, ct):
         if not det:
             return "unknown (OS not readable)" if not ct.unmanaged else "unmanaged OS"
         return "%s, supported until %s" % (det["label"], det["eol"]) if det.get("eol") \
-            else det["label"]
+            else "%s, end of support not known" % det["label"]
     if k == "priv":
         return "unprivileged"
     if k == "nesting":
@@ -8193,9 +8290,13 @@ CONFIG_TEMPLATE = """\
 #Windows 11 = win11
 
 [eol]
-# Additional / changed end-of-life dates:  <os id>:<major> = YYYY-MM-DD
-# Windows: windows:<label>, e.g. windows:Server 2016 = 2027-01-12
-#debian:12 = 2028-06-30
+# Your own end-of-life dates, e.g. with a paid extension:  <os id>:<version> = YYYY-MM-DD
+# qmlint has the dates of all common systems built in ('qmlint explain eol').
+# <os id> as in /etc/os-release: debian ubuntu rhel rocky almalinux ol centos fedora sles
+#   opensuse-leap alpine amzn; also freebsd openbsd netbsd nixos linuxmint devuan
+# Windows: windows:Server 2016 = 2030-01-08
+#ubuntu:20.04 = 2030-04-23
+#rhel:7 = 2029-05-31
 
 [display]
 # Columns that are always hidden on this host:
@@ -8408,12 +8509,17 @@ def load_config(path):
         for k, v in cp["tag_windows"].items():
             WIN_TAGS[k.strip()] = v.strip()
     if cp.has_section("eol"):
+        own = {}
         for k, v in cp["eol"].items():
             fam, _, ver = k.partition(":")
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()) or not ver:
                 warn("[eol] %s = %s: use <os>:<version> = YYYY-MM-DD" % (k, v))
                 continue
-            EOL_DATES[(fam.strip().lower(), ver.strip())] = v.strip()
+            own[(fam.strip().lower(), ver.strip())] = v.strip()
+        for oid, ver in own:                   # 'ubuntu:20' also replaces the date of 20.04
+            for key in [k for k in EOL_DATES if k[0] == oid and k[1].startswith(ver + ".")]:
+                del EOL_DATES[key]
+        EOL_DATES.update(own)
     if cp.has_section("display"):
         d = cp["display"]
         valid = set(k for k, _ in COLUMNS)

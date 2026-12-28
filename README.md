@@ -496,6 +496,24 @@ differences, Enter = not now).
 - The file is replaced atomically with the same owner and mode. Symlinks, invalid files, files
   with `[DEFAULT]` settings and files edited at the same moment are refused.
 
+## End-of-life dates
+
+qmlint compares the version the guest reports (guest agent, `/etc/os-release` for containers)
+with dates built into the script: `✗` when security updates have ended, `~` from 180 days
+before. For systems without a known date `qmlint show` says so.
+
+- **Systems:** Debian, Ubuntu, RHEL, Rocky, Alma, Oracle, CentOS (Stream), Fedora, SLES, openSUSE
+  Leap, Alpine, Amazon Linux, Linux Mint, Devuan, NixOS, FreeBSD, OpenBSD, NetBSD, Windows 7 to
+  10, Windows Server 2008 to 2025.
+- **Date:** end of the free or standard security updates - Debian LTS, Ubuntu standard support,
+  RHEL maintenance support, SLES general support of the service pack, Windows Server extended
+  support. With a paid extension set your own date: `[eol] ubuntu:20.04 = 2030-04-23`.
+- **Not covered:** Windows 11 (depends on version and edition), Windows 10 LTSC, old minor
+  releases of RHEL and its clones. FreeBSD is checked by major version only, because OPNsense and
+  pfSense report the FreeBSD they are built on.
+- **Source:** [endoflife.date](https://endoflife.date) (MIT licence). The dates are part of the
+  signed release, hosts never download them. `qmlint explain eol` shows how old they are.
+
 ## Releasing (maintainer)
 
 On the Mac, with SSH commit signing configured (e.g. 1Password) and the GitHub CLI
@@ -512,6 +530,9 @@ verifies the signature, commits and tags, publishes a GitHub release with `qmlin
 `qmlint.sig`, `VERSION` and `setup.sh`, and pushes `main` last - hosts read `VERSION` from
 `main`, so they only see a new version once its signed files can be downloaded. If anything
 fails before the commit, the version bump is reverted.
+
+Before that it compares the built-in end-of-life dates with endoflife.date and lists changes.
+To include them, answer `N` and run `python3 tools/update-eol.py`, then test, commit, release.
 
 If the signing key ever changes, add the new public key to `RELEASE_KEYS` in `qmlint` and
 `setup.sh` and release once while the old key is still trusted.

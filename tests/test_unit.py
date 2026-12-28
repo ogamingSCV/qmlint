@@ -91,7 +91,7 @@ class TestDetectOS(unittest.TestCase):
     def test_oracle_tags(self):
         self.assertEqual(Q.tag_mismatch(["ol9"], "oracle9.6", "OL 9.6")[0], Q.OPT)
         self.assertEqual(Q.tag_mismatch(["ol8.10"], "oracle9.6", "OL 9.6")[0], Q.BAD)
-        self.assertEqual(Q.tag_os(["oracle9.6"]), ("ol", "9"))
+        self.assertEqual(Q.tag_os(["oracle9.6"]), ("ol", "9.6"))
         self.assertTrue(Q.is_rhel10(None, ["oracle10.1"]))
 
     def test_minor_mismatch_is_optional(self):

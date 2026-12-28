@@ -38,6 +38,11 @@ if [[ -z "${QMLINT_RELEASE_SKIP_TESTS:-}" ]]; then
   ok "Tests passed"
 fi
 
+if [[ -f tools/update-eol.py ]]; then       # only a notice: old dates are no reason to stop
+  EOL=0; python3 tools/update-eol.py --check || EOL=$?
+  [[ $EOL -ne 1 ]] || info "To include them: answer N, run python3 tools/update-eol.py, commit."
+fi
+
 # --- versions ------------------------------------------------------------------
 CUR=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' qmlint)
 [[ "$CUR" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Cannot read __version__ from qmlint."

@@ -325,7 +325,7 @@ hostname: smtp
 onboot: 1
 ostype: alpine
 rootfs: local-zfs:subvol-309-disk-0,size=2G
-tags: alpine3.22
+tags: alpine3.25
 unprivileged: 1
 """),
     # prod, HA with local rootfs, lock left over
@@ -371,7 +371,7 @@ _DEB12 = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nNAME="Debian GNU/Linux"\
 _DEB11 = 'PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"\nNAME="Debian GNU/Linux"\nVERSION_ID="11"\nID=debian\n'
 _UBU24 = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n'
 _UBU22 = 'PRETTY_NAME="Ubuntu 22.04.5 LTS"\nNAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\n'
-_ALP = 'NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.22.1\nPRETTY_NAME="Alpine Linux v3.22"\n'
+_ALP = 'NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.25.1\nPRETTY_NAME="Alpine Linux v3.25"\n'
 # What is inside each CT: os-release, how /etc/os-release links to it, dockerd
 CT_FILES = {
     300: (_DEB12, "relative", False), 301: (_UBU24, "absolute", True),

@@ -34,7 +34,7 @@ class TestCtReport(unittest.TestCase):
         self.assertIn("✓ OK", row(self.out, 300))
         self.assertIn("Debian 12", row(self.out, 300))
         self.assertIn("✓ OK", row(self.out, 309))                   # Alpine: no nesting needed
-        self.assertIn("Alpine 3.22", row(self.out, 309))
+        self.assertIn("Alpine 3.25", row(self.out, 309))
 
     def test_os_via_symlinks(self):
         self.assertIn("Debian 12", row(self.out, 300))               # relative symlink
