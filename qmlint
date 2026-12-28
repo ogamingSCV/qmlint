@@ -5342,6 +5342,19 @@ def boot_storage(conf):
     return d.storage if d else None
 
 
+def _switch(opts, key):
+    """Current value of an on/off option of a disk, for the 'old → new' of a fix."""
+    v = opts.get(key)
+    return ("off (default)" if v is None else "on" if v in ("1", "on") else
+            "off" if v in ("0", "off", "ignore") else v)
+
+
+def _features_change(conf, op):
+    after = dict(conf)
+    op(after)
+    return "features: %s → %s" % (conf.get("features") or "(none)", after["features"])
+
+
 def plan_ct_items(ct, skip):
     """Fixable changes for one container (same rules as evaluate_ct)."""
     conf = ct.nxt
@@ -5360,7 +5373,8 @@ def plan_ct_items(ct, skip):
     if "mpbackup" not in skip:
         for key, vol, opts, kind in ct_mounts(conf):
             if kind == "volume" and not _truthy(opts.get("backup", 0)):
-                add("mpbackup", BAD, "%s: backup=1 (%s -> %s)" % (key, vol, opts.get("mp", "?")),
+                add("mpbackup", BAD, "%s: backup %s → on (%s, %s)" % (
+                    key, _switch(opts, "backup"), vol, opts.get("mp", "?")),
                     WHY["mpbackup"], _disk_op(key, lambda x: x.__setitem__("backup", "1")))
     feats = parse_opts(conf.get("features") or "")[1]
     on = lambda f: str(feats.get(f, "0")) not in ("0", "")
@@ -5370,12 +5384,13 @@ def plan_ct_items(ct, skip):
                                                   and int(major) >= minv))
     docker_fix = ct.docker and unpriv and not (on("keyctl") and on("nesting"))
     if "keyctl" not in skip and docker_fix:
-        add("keyctl", BAD, "features: keyctl=1,nesting=1 (Docker)", WHY["keyctl"],
-            _feat_op(keyctl="1", nesting="1"))
+        op = _feat_op(keyctl="1", nesting="1")
+        add("keyctl", BAD, _features_change(conf, op) + " (Docker)", WHY["keyctl"], op)
     elif ("nesting" not in skip and unpriv and systemd and not on("nesting")
           and not ct.unmanaged):
-        add("nesting", OPT, "features: nesting=1 (%s)" % (det["label"] if det else oid),
-            WHY["nesting"], _feat_op(nesting="1"))
+        op = _feat_op(nesting="1")
+        add("nesting", OPT, "%s (%s)" % (_features_change(conf, op), det["label"] if det else oid),
+            WHY["nesting"], op)
     if not unpriv:
         warns.append("privileged CT - convert with --only unpriv (backup + restore with "
                      "--unprivileged 1)")
@@ -5415,20 +5430,23 @@ def plan_items(vm, storages, skip):
             add("cache", BAD, "%s: cache %s → none" % (d.key, c), WHY["cache"],
                 _disk_op(d.key, lambda x: x.pop("cache", None)))
         if "discard" not in skip and o.get("discard") != "on":
-            add("discard", BAD, "%s: discard=on" % d.key, WHY["discard"],
+            add("discard", BAD, "%s: discard %s → on" % (d.key, _switch(o, "discard")),
+                WHY["discard"],
                 _disk_op(d.key, lambda x: x.__setitem__("discard", "on")))
         if ("iothread" not in skip and o.get("iothread") != "1"
                 and iothread_applicable(d, hw_after)):
             dep = hw_item if (d.bus == "scsi" and hw != "virtio-scsi-single") else None
-            add("iothread", BAD, "%s: iothread=1" % d.key, WHY["iothread"],
+            add("iothread", BAD, "%s: iothread %s → on" % (d.key, _switch(o, "iothread")),
+                WHY["iothread"],
                 _disk_op(d.key, lambda x: x.__setitem__("iothread", "1")), depends=dep)
         if "ssd" not in skip and ssd_applicable(d):
             m = vm.media.get(d.storage, "unknown")
             if m == "ssd" and o.get("ssd") != "1":
-                add("ssd", OPT, "%s: ssd=1" % d.key, WHY["ssd_on"],
+                add("ssd", OPT, "%s: ssd %s → on" % (d.key, _switch(o, "ssd")), WHY["ssd_on"],
                     _disk_op(d.key, lambda x: x.__setitem__("ssd", "1")))
             elif m == "hdd" and "ssd" in o:
-                add("ssd", OPT, "%s: remove ssd flag" % d.key, WHY["ssd_off"],
+                add("ssd", OPT, "%s: ssd %s → removed (HDD storage)" % (d.key, _switch(o, "ssd")),
+                    WHY["ssd_off"],
                     _disk_op(d.key, lambda x: x.pop("ssd", None)))
 
     if "boot" not in skip:
@@ -5491,11 +5509,11 @@ def plan_items(vm, storages, skip):
 
     sid = boot_storage(conf)
     if "efidisk" not in skip and conf.get("bios") == "ovmf" and "efidisk0" not in conf and sid:
-        add("efidisk", BAD, "efidisk0: new on %s (4m, Secure Boot keys not enrolled)" % sid,
+        add("efidisk", BAD, "efidisk0: (none) → new disk on %s (4m, Secure Boot keys not enrolled)" % sid,
             WHY["efidisk"], _set_op("efidisk0", "%s:1,efitype=4m,pre-enrolled-keys=0" % sid),
             note="boot entries are re-created once at the next start (as now on every start)")
     if "tpm" not in skip and is_win11(vm, conf) and "tpmstate0" not in conf and sid:
-        add("tpm", BAD, "tpmstate0: new TPM 2.0 on %s" % sid, WHY["tpm"],
+        add("tpm", BAD, "tpmstate0: (none) → new TPM 2.0 on %s" % sid, WHY["tpm"],
             _set_op("tpmstate0", "%s:1,version=v2.0" % sid))
 
     if ("balloon" not in skip and conf.get("balloon") == "0"
@@ -5514,7 +5532,7 @@ def plan_items(vm, storages, skip):
     if "cdrom" not in skip:
         for d in cds:
             if d.vol not in ("none", "") and "cloudinit" not in d.vol:
-                add("cdrom", OPT, "%s: eject %s" % (d.key, d.vol), WHY["cdrom"],
+                add("cdrom", OPT, "%s: %s → empty (eject)" % (d.key, d.vol), WHY["cdrom"],
                     _set_op(d.key, "none,media=cdrom"))
 
     return items, warns

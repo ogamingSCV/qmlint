@@ -120,7 +120,7 @@ class TestSnapshotFix(SnapFixCase):
     def test_mixed_with_normal_category(self):
         out = self.pty(["--fix", "securemail", "--only", "cdrom,snapshot"],
                        [("anything else aborts: ", "yes\n"), ("Select?", "q")])
-        self.assertIn("ide2: eject", out)
+        self.assertIn("→ empty (eject)", out)
         self.assertIn("Nothing selected, nothing changed.", out)
         self.assertEqual(deletes(self.c), [])
 

@@ -164,9 +164,9 @@ class TestCtFix(unittest.TestCase):
             p = run(c, "--ct", "--fix", input="yes\n")
             self.assertEqual(p.returncode, 0, p.stderr)
             plan = p.stdout[p.stdout.index("═══ Fix plan"):]
-            for cat, s in (("mpbackup", "mp0: backup=1 (local-zfs:subvol-301-disk-1 -> "
-                                        "/var/lib/docker)"),
-                           ("keyctl", "features: keyctl=1,nesting=1 (Docker)"),
+            for cat, s in (("mpbackup", "mp0: backup off (default) → on (local-zfs:"
+                                        "subvol-301-disk-1, /var/lib/docker)"),
+                           ("keyctl", "features: nesting=1 → nesting=1,keyctl=1 (Docker)"),
                            ("ostype", "ostype: ubuntu → debian (Debian 12)"),
                            ("onboot", "onboot: no → yes")):
                 self.assertRegex(plan, r"\+ \[%s\]\s+%s" % (cat, re.escape(s)))
@@ -192,7 +192,7 @@ class TestCtFix(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(conf.replace("features: nesting=1\n", ""))
             p = run(c, "--fix", "dns01", "--only", "nesting", input="no\n")
-            self.assertRegex(p.stdout, r"\+ \[nesting\]\s+features: nesting=1 \(Debian 12\)")
+            self.assertRegex(p.stdout, r"\+ \[nesting\]\s+features: \(none\) → nesting=1 \(Debian 12\)")
             self.assertIn("Aborted, nothing changed.", p.stdout)
             self.assertEqual([x for x in c.calls() if x["method"] == "set"], [])
 

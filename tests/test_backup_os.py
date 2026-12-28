@@ -65,8 +65,8 @@ class TestOsFilter(unittest.TestCase):
 
     def test_list_and_fix(self):
         p = run(self.c, "--os", "bsd,windows", "--vm", "--fix", "--only", "cdrom", input="\n")
-        self.assertIn("ide2: eject local:iso/openbsd79.iso", p.stdout)        # 104 (bsd)
-        self.assertIn("ide2: eject local:iso/virtio-win", p.stdout)           # 101 (windows)
+        self.assertIn("ide2: local:iso/openbsd79.iso → empty (eject)", p.stdout)        # 104 (bsd)
+        self.assertIn("ide2: local:iso/virtio-win", p.stdout)           # 101 (windows)
         self.assertIsNone(row(p.stdout, 103))
 
     def test_unknown(self):

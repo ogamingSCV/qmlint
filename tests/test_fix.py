@@ -1,5 +1,6 @@
 """--fix tests. Every test gets a fresh cluster because fixes change the VM configs."""
 
+import re
 import unittest
 
 from fixture import Cluster
@@ -130,10 +131,19 @@ class TestFixSelection(FixCase):
 
 
 class TestFixPromptCategories(FixCase):
+    def test_every_change_shows_the_old_and_the_new_value(self):
+        with Cluster() as c:
+            plan = run(c, "--fix", input="no\n").stdout.split("Fix plan")[1]
+        changes = re.findall(r"(?m)^ +\S \[(\w+)\] +(.*)$", plan)
+        self.assertGreater(len(set(k for k, _ in changes)), 15)
+        for category, text in changes:
+            self.assertRegex(text, r"\S: \S.* → \S", category)
+        self.assertIn(("discard", "sata0: discard off (default) → on"), changes)
+
     def test_plan_shows_categories(self):
         p = run(self.c, "--fix", "dc1", input="\n")
         self.assertRegex(p.stdout, r"\+ \[onboot\]\s+onboot: no → yes")
-        self.assertRegex(p.stdout, r"\+ \[cdrom\]\s+ide2: eject")
+        self.assertRegex(p.stdout, r"\+ \[cdrom\]\s+ide2: \S+ → empty")
         self.assertIn("category names (e.g. ", p.stdout)
 
     def test_only_typed_categories_applied(self):
