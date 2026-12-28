@@ -130,7 +130,7 @@ class TestActionCategories(ExplicitCase):
 
     def test_accept_from_explicit(self):
         out = self.pty(["--fix", "web01", "--only", "diskbackup"],
-                       [("Select?", "a"), ("Reason", "scratch disk\n")])
+                       [("Select?", "a"), ("Reason", "scratch disk\n"), ("Valid until", "\n")])
         self.assertIn("° accepted:", out)
         self.assertIn("° disks excluded from backup", details(run(self.c, "web01", "-v").stdout, 103))
 

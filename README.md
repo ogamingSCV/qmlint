@@ -241,7 +241,9 @@ tag:docker    raw       apparmor                                      # every gu
 
 Guest = name, VMID, `tag:<tag>` or `*`. The finding words must all appear in the finding;
 without them the line covers every finding of that check. After `until=` the finding counts
-again. Unlike `[checks] ignore` in the config, exceptions are per guest and stay visible.
+again. `--until` also takes a period (`90d`, `12w`, `6m`, `1y`); after `a` in `--fix` and after
+`qmlint accept` you are asked for it. Unlike `[checks] ignore` in the config, exceptions are per
+guest and stay visible.
 
 ## Configuration
 

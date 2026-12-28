@@ -103,7 +103,7 @@ class TestSnapshotFix(SnapFixCase):
 
     def test_accept_keeps_snapshot(self):
         out = self.pty(["--fix", "securemail", "--only", "snapshot"],
-                       [("Select?", "a"), ("Select?", "n"), ("Reason", "keep\n")])
+                       [("Select?", "a"), ("Select?", "n"), ("Reason", "keep\n"), ("Valid until", "\n")])
         self.assertIn("° accepted:", out)
         p = run(self.c, "securemail", "-v")
         self.assertNotIn("✗ snapshot 'pre-upgrade'", details(p.stdout, 104))

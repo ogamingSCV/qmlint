@@ -5739,15 +5739,61 @@ def choose_categories(sel, storages, skip):
     return chosen
 
 
+UNTIL_FORMATS = "YYYY-MM-DD or a period like 90d, 6m, 1y"
+
+
+def parse_until(text, today=None):
+    """End date of an exception as YYYY-MM-DD: '2027-06-30', '30.06.2027', or a period from today
+    ('90d', '12w', '6m', '1y'). None if empty; ValueError if invalid or not in the future."""
+    text, today = text.strip().lower(), today or datetime.date.today()
+    if not text:
+        return None
+    period = re.match(r"^(\d{1,4})\s*([dwmy])$", text)
+    german = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", text)
+    if period:
+        n, unit = int(period.group(1)), period.group(2)
+        if unit in "dw":
+            end = today + datetime.timedelta(days=n * (7 if unit == "w" else 1))
+        else:
+            months = today.year * 12 + today.month - 1 + n * (12 if unit == "y" else 1)
+            first = datetime.date(months // 12, months % 12 + 1, 1)
+            last = (first + datetime.timedelta(days=31)).replace(day=1) - datetime.timedelta(days=1)
+            end = min(last, first + datetime.timedelta(days=today.day - 1))    # 31 Jan + 1m
+    elif german:
+        end = datetime.date(int(german.group(3)), int(german.group(2)), int(german.group(1)))
+    elif re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", text):
+        end = _date(text)
+    else:
+        raise ValueError("not a date")
+    if end <= today:
+        raise ValueError("not in the future")
+    return end.isoformat()
+
+
+def ask_exception(count, until=None):
+    """(end date or None, reason) for new exceptions."""
+    what, reason = "the %d exceptions" % count if count > 1 else "the exception", ""
+    try:
+        reason = input("Reason for %s (optional, Enter = none): " % what).strip()
+        while until is None:
+            text = input("Valid until: %s (Enter = no end): " % UNTIL_FORMATS)
+            try:
+                until = parse_until(text)
+                break
+            except (ValueError, OverflowError) as e:
+                print(paint("  '%s' is %s - e.g. %s or 90d" % (
+                    text.strip(), e if str(e).startswith("not") else "not a valid date",
+                    datetime.date.today() + datetime.timedelta(days=90)), OPT))
+    except EOFError:
+        print()
+    return until, reason
+
+
 def add_fix_exceptions(items):
     """Items answered with 'a' in --fix -i: one exception per finding they belong to."""
     new, seen = [], set()
-    try:
-        reason = input("Reason for the %d exception(s) (optional, Enter = none): "
-                       % len(items)).strip()
-    except EOFError:
-        reason = ""
-    attrs = {"by": _who(), "date": datetime.date.today().isoformat()}
+    until, reason = ask_exception(len(items))
+    attrs = {"until": until, "by": _who(), "date": datetime.date.today().isoformat()}
     for it in items:
         g, check = it.vm, CHECK_OF_FIX.get(it.cat, it.cat)
         msg = it.finding or next((m for k, _, m in g.keyed if k == check and set(
@@ -8149,9 +8195,9 @@ def run_accept(g, extra, args):
     until = args.until
     if until:
         try:
-            _date(until)
-        except ValueError:
-            sys.exit("--until must be a date like 2027-06-30")
+            until = parse_until(until)
+        except (ValueError, OverflowError):
+            sys.exit("--until: %s, in the future" % UNTIL_FORMATS)
     picks = []                                     # (check, finding key, message)
     if check and len(extra) > 1:
         picks = [(check, " ".join(extra[1:]), None)]
@@ -8187,10 +8233,7 @@ def run_accept(g, extra, args):
         picks = [(k, finding_key(k, m), m) for k, s, m in chosen]
     reason = args.reason
     if reason is None and sys.stdin.isatty():
-        try:
-            reason = input("Reason (optional, Enter = none): ").strip()
-        except EOFError:
-            reason = ""
+        until, reason = ask_exception(len(picks), until)
     attrs = {"until": until, "by": _who(), "date": datetime.date.today().isoformat()}
     new, seen = [], set()
     for k, key, _ in picks:
@@ -10035,8 +10078,9 @@ def build_parser(command):
         if command == "accept":
             g = ap.add_argument_group("Exception")
             g.add_argument("--reason", help="why (optional; asked for if missing)")
-            g.add_argument("--until", metavar="YYYY-MM-DD",
-                           help="expires at this date; then the finding counts again")
+            g.add_argument("--until", metavar="DATE",
+                           help="last day of the exception: %s; then the finding counts again"
+                                % UNTIL_FORMATS)
         _grp_collect(ap)
     elif command == "accepted":
         ap = mk(prog="qmlint accepted", usage="qmlint accepted [options]",
