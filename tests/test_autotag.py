@@ -306,7 +306,7 @@ class TestEnable(AutotagCase):
         with open(self.completion) as f:
             self.assertEqual(f.read().strip(), Q.COMPLETION_SCRIPT.strip())
         with open(os.path.join(self.c.dir, "systemd-pve2", "qmlint-autotag.service")) as f:
-            self.assertIn("ExecStart=%s autotag run" % exe, f.read())
+            self.assertIn("ExecStart=%s autotag run" % os.path.realpath(exe), f.read())
         self.assertEqual(self.state()["nodes"], ["pve1", "pve2"])
 
     def test_a_broken_copy_replaces_nothing(self):
