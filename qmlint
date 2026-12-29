@@ -783,7 +783,8 @@ TAG_COLORS_PRUNE = True
 TAG_VLAN = True  # vlanN tags for VLANs set on the NIC
 VNET_MODES = ("vlan", "name", "both", "no")
 TAG_VNET = "vlan"  # NICs on an SDN VNet: tag its VLAN number, its name, both, or ignore it
-TAG_NODE = False  # tag with the name of the node the guest is on
+NODE_MODES = ("yes", "no", "remove")
+TAG_NODE = "no"  # tag with the name of the node the guest is on; remove: take such tags away
 VNET_HINT = True  # hint: VLAN set by hand although a VNet exists for it
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
@@ -864,16 +865,18 @@ vnet_name_tag = free_name_tag
 
 
 def node_tag(node):
-    """The tag for guests on this node; None if [tags] node is off or the name is taken."""
-    tag = free_name_tag(node) if TAG_NODE else None
+    """The tag that names this node; None if [tags] node = no or the name is taken."""
+    tag = free_name_tag(node) if TAG_NODE != "no" else None
     return None if tag is None or vnet_of_tag(tag) else tag
 
 
 def is_node_tag(tag):
-    """Does this tag name a node of the cluster?"""
-    if TAG_NODE and PVE_DIR not in NODES:
+    """Does this tag name a node of the cluster? Never with [tags] node = no."""
+    if TAG_NODE == "no":
+        return False
+    if PVE_DIR not in NODES:
         NODES[PVE_DIR] = cluster_nodes()
-    return TAG_NODE and any(node_tag(n) == tag.lower() for n in NODES[PVE_DIR])
+    return any(node_tag(n) == tag.lower() for n in NODES[PVE_DIR])
 
 
 def vnet_of_tag(tag):
@@ -993,8 +996,8 @@ def normalized_tags(g, conf, exempt=False):
     new_vlan = detected_vlan if complete else old_vlan | detected_vlan
     groups = {"environment": env, "os": os_part, "runtime": runtime,
               "manual": manual, "vlan": sorted(new_vlan, key=network_key)}
-    on = node_tag(g.node) if TAG_NODE else None
-    groups["vlan"][:0] = [on] if on else old_node      # right before the VLANs
+    on = node_tag(g.node) if TAG_NODE == "yes" else None
+    groups["vlan"][:0] = [on] if on else []            # right before the VLANs
     new = [tag for category in TAG_ORDER for tag in groups[category]]
     if not TAG_ORDER_SUPPORTED:
         # Keep retained tags in their existing relative order; append new
@@ -1027,6 +1030,9 @@ def normalized_tags(g, conf, exempt=False):
         elif on and old_node != [on]:
             msg = ("Node tag %s is out of date -> %s" % (",".join(old_node), on) if old_node else
                    "Node tag missing -> %s" % on)
+        elif old_node and not on:
+            msg = "Node tag %s -> remove%s" % (",".join(old_node), " ([tags] node = remove)"
+                                               if TAG_NODE == "remove" else "")
     return new, (sev, msg)
 
 
@@ -1100,7 +1106,8 @@ def write_tags(work, kind, title):
                 or fresh.node != item[0].node):
             return "changed meanwhile, next run"
         try:
-            pvesh("set", api_base(item[0]) + "/config", {"tags": item[2]})
+            pvesh("set", api_base(item[0]) + "/config",
+                  {"tags": item[2]} if item[2] else {"delete": "tags"})
             return None
         except PveshError as e:
             return str(e)
@@ -1114,7 +1121,7 @@ def write_tags(work, kind, title):
             failed.append((g, err))
             continue
         done.append((g, old, new))
-        rec.record(g, [("tags", old, new, "")])
+        rec.record(g, [("tags", old, new or None, "")])
     rec.save()
     return done, failed
 
@@ -5279,8 +5286,8 @@ def _tag_item(g, conf, add):
     if not finding:
         return
     sev, msg = finding
-    add("tag", sev, "tags: %s → %s" % (";".join(tags) or "(none)", ";".join(new)),
-        msg, _set_op("tags", ";".join(new)), finding=msg)
+    add("tag", sev, "tags: %s → %s" % (";".join(tags) or "(none)", ";".join(new) or "(none)"),
+        msg, _set_op("tags", ";".join(new)) if new else lambda c: c.pop("tags", None), finding=msg)
 
 
 def _onboot_item(g, conf, add):
@@ -7345,7 +7352,7 @@ def autotag_enable(guests, args):
         print("Every %d min qmlint will keep OS, network%s and Docker/Podman tags correct on all "
               "guests,\nalso on new ones, plus tag order and colors. Environment tags (prod, "
               "test) and your own\ntags are never touched. Right now %s would change%s"
-              % (AUTOTAG_CFG["interval"], ", node" if TAG_NODE else "", _guest_count(len(work)), ":" if work else "."))
+              % (AUTOTAG_CFG["interval"], ", node" if TAG_NODE == "yes" else "", _guest_count(len(work)), ":" if work else "."))
         for g, old, new in work:
             print("  %d %s   tags: %s → %s" % (g.vmid, g.short, old or "(none)", new))
         question = "Enable auto-tagging? [y/N] "
@@ -8846,9 +8853,12 @@ CONFIG_TEMPLATE = """\
 # With name/both, tags that equal a VNet name are managed by qmlint (also removed).
 #vlan = yes
 #vnet = vlan
-# Tag every guest with the node it is on (pve01), right before the VLANs: yes or no. The tag is
-# out of date after a migration until the next 'qmlint --fix' or auto-tagging run (see below).
-# With yes, tags that equal the name of a node are managed by qmlint (also removed).
+# Tag every guest with the node it is on (pve01), right before the VLANs: no (default), yes, remove.
+#   no      ignore node names: nothing is added, changed or removed, your own tags stay
+#   yes     add the tag and replace it after a migration
+#   remove  take all tags away that equal the name of a node, also your own. Set it back to
+#           'no' when they are gone
+# Tags are written by 'qmlint --fix' or auto-tagging (see below), so not right after a migration.
 #node = no
 # Independent guest tag sorting: prompt (default), on, auto, or off.
 #   on    report a wrong order (~), 'qmlint --fix' corrects it
@@ -9106,10 +9116,12 @@ def load_config(path):
         except ValueError:
             warn("[tags] vlan must be yes/no")
     if cp.has_section("tags") and "node" in cp["tags"]:
-        try:
-            TAG_NODE = cp["tags"].getboolean("node")
-        except ValueError:
-            warn("[tags] node must be yes or no")
+        value = cp["tags"]["node"].strip().lower()
+        value = {True: "yes", False: "no"}.get(cp.BOOLEAN_STATES.get(value), value)
+        if value in NODE_MODES:
+            TAG_NODE = value
+        else:
+            warn("[tags] node must be one of: " + ", ".join(NODE_MODES))
     for key, low, high in (("interval", 5, 1440), ("max_guests", 0, 100000),
                            ("max_percent", 0, 100)):
         value = cp["tags"].get("autotag_" + key) if cp.has_section("tags") else None
