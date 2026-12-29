@@ -268,15 +268,97 @@ class TestEnable(AutotagCase):
     def setUp(self):
         super().setUp()
         os.mkdir(os.path.join(self.c.dir, "systemd-pve2"))
+        self.completion = os.path.join(self.c.dir, "completion")
         with open(self.c.sshcfg) as f:
             cfg = json.load(f)
         cfg.setdefault("pve2", {})["QMLINT_SYSTEMD_DIR"] = os.path.join(self.c.dir, "systemd-pve2")
         with open(self.c.sshcfg, "w") as f:
             json.dump(cfg, f)
 
+    def other_qmlint(self, version=None):
+        """pve2 has its own qmlint file: this version, or none."""
+        d = os.path.join(self.c.dir, "sbin-pve2")
+        os.mkdir(d)
+        exe = os.path.join(d, "qmlint")
+        with open(self.c.sshcfg) as f:
+            cfg = json.load(f)
+        cfg["pve2"]["QMLINT_TEST_EXE"] = "%s=%s" % (os.path.realpath(QMLINT), exe)
+        with open(self.c.sshcfg, "w") as f:
+            json.dump(cfg, f)
+        if version:
+            with open(QMLINT) as f:
+                text = re.sub(r'(?m)^__version__ = ".*"', '__version__ = "%s"' % version, f.read())
+            with open(exe, "w") as f:
+                f.write(text)
+            os.chmod(exe, 0o755)
+        return exe
+
+    def test_offers_to_copy_qmlint(self):
+        exe = self.other_qmlint()
+        out = self.pty(("Enable auto-tagging? [y/N]", "y"), ("to pve2? [y/N]", "y"))
+        self.assertIn("Other nodes: pve2 has no qmlint", out)
+        self.assertIn("✓ pve2: qmlint %s installed" % Q.__version__, out)
+        self.assertIn("✓ pve2: timer installed", out)
+        with open(exe, "rb") as f, open(QMLINT, "rb") as g:
+            self.assertEqual(f.read(), g.read())
+        self.assertEqual(os.stat(exe).st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(os.path.dirname(exe)), ["qmlint"])       # no temporary file
+        with open(self.completion) as f:
+            self.assertEqual(f.read().strip(), Q.COMPLETION_SCRIPT.strip())
+        with open(os.path.join(self.c.dir, "systemd-pve2", "qmlint-autotag.service")) as f:
+            self.assertIn("ExecStart=%s autotag run" % exe, f.read())
+        self.assertEqual(self.state()["nodes"], ["pve1", "pve2"])
+
+    def test_a_broken_copy_replaces_nothing(self):
+        exe = self.other_qmlint("1.20.0")
+        with open(exe) as f:
+            old = f.read()
+        env = self.c.env(QMLINT_COMPLETION=self.completion)
+        real, seen = Q._ssh_node, []
+
+        def cut(node, command, data=b"", out=None):          # the connection breaks halfway
+            seen.append(node)
+            return real(node, command, data[:1000], out)
+        with patch.dict(os.environ, env), patch.object(Q, "_ssh_node", cut), \
+                patch.object(Q, "PVE_DIR", self.c.pve), \
+                patch.object(Q, "self_path", lambda: os.path.realpath(QMLINT)), \
+                patch.object(Q, "COMPLETION_PATH", self.completion):
+            self.assertEqual(Q._copy_qmlint("pve2"), "incomplete copy")
+        self.assertEqual(seen, ["pve2"])
+        with open(exe) as f:
+            self.assertEqual(f.read(), old)
+        self.assertEqual(os.listdir(os.path.dirname(exe)), ["qmlint"])
+
+    def test_works_without_the_copy(self):
+        exe = self.other_qmlint()
+        out = self.pty(("Enable auto-tagging? [y/N]", "y"), ("to pve2? [y/N]", "n"))
+        self.assertIn("- pve2: no timer (qmlint not installed)", out)
+        self.assertIn("✓ Auto-tagging is on", out)
+        self.assertFalse(os.path.exists(exe))
+        self.assertEqual(self.state()["nodes"], ["pve1"])
+        out = self.qmlint("autotag", "disable")
+        self.assertNotIn("! pve2", out)                      # nothing to remove there
+
+    def test_yes_does_not_install_anything(self):
+        exe = self.other_qmlint()
+        self.assertIn("offers to copy it there", self.qmlint("autotag", "enable", "--yes"))
+        self.assertFalse(os.path.exists(exe))
+
+    def test_older_and_newer_versions(self):
+        exe = self.other_qmlint("1.26.0")
+        out = self.pty(("Enable auto-tagging? [y/N]", "y"), ("to pve2? [y/N]", "n"))
+        self.assertIn("pve2 has qmlint 1.26.0", out)
+        self.assertIn("✓ pve2: timer installed", out)        # knows autotag already
+        with open(exe) as f:
+            text = f.read()
+        with open(exe, "w") as f:
+            f.write(text.replace('"1.26.0"', '"99.0.0"', 1))
+        self.assertNotIn("Other nodes", self.qmlint("autotag", "enable", "--yes"))
+
     def pty(self, *answers):
         return run_pty([sys.executable, LAUNCH, QMLINT, "--no-update-check", "--color", "never",
-                        "autotag", "enable", "--config", self.conf], self.c.env(), list(answers),
+                        "autotag", "enable", "--config", self.conf],
+                       self.c.env(QMLINT_COMPLETION=self.completion), list(answers),
                        timeout=60)
 
     def test_never_installed_by_itself(self):

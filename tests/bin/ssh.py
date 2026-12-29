@@ -28,6 +28,8 @@ if os.environ.get("QMLINT_TEST_SSH_DELAY"):              # slow node / network
     time.sleep(float(os.environ["QMLINT_TEST_SSH_DELAY"]))
 env = dict(os.environ)
 env.update(json.load(open(os.environ["QMLINT_TEST_SSH"])).get(node, {}))
+if env.get("QMLINT_TEST_EXE"):               # this node has its own (or no) qmlint
+    remote = [r.replace(*env["QMLINT_TEST_EXE"].split("=")) for r in remote]
 if remote and remote[0] == "python3":
     launch = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "launch.py")
     remote[0:1] = [sys.executable, "-S", "-E"] + ([launch] if remote[1:2] == ["-"] else [])

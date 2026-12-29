@@ -484,7 +484,8 @@ qmlint autotag run              # one run now
 qmlint autotag disable          # removes the timers, tags stay
 ```
 
-One online node does the work for the cluster, another one takes over if it stops. **Safety limit:** if one
+One online node does the work for the cluster, another one takes over if it stops. One node with qmlint is enough; if
+others have none or an older version, `enable` offers to copy its own there, so that they can take over. **Safety limit:** if one
 run would change more than 10 guests *and* more than 25 % of all guests, it changes nothing. The
 A changed [node tag](#guest-tag-normalization) alone does not count, because all guests of a node move when it goes down. The
 next `qmlint` run tells you, and after `qmlint --fix --only tag` auto-tagging continues by itself.

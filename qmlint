@@ -52,6 +52,7 @@ import errno
 import glob
 import fnmatch
 import grp
+import hashlib
 import json
 import os
 import re
@@ -7255,7 +7256,8 @@ def autotag_status():
     online, nodes = online_nodes(), st.get("nodes") or []
     without = sorted(set(online) - set(nodes))
     if without:
-        row("No timer on", "%s - run 'qmlint autotag enable' again" % ", ".join(without))
+        row("No timer on", "%s - 'qmlint autotag enable' again installs it there (optional, only "
+            "to take over)" % ", ".join(without))
     guests, recent = _Guests(), st.get("recent") or []
     for n, r in enumerate(recent):
         row("Last changes" if n == 0 else "", "%d %s   tags: %s → %s" % (
@@ -7297,19 +7299,31 @@ def _autotag_local(on):
         return False
 
 
-def _autotag_everywhere(on):
-    """The timer on all nodes. -> nodes where it worked"""
+def _autotag_everywhere(on, versions):
+    """The timer on all nodes. versions: _qmlint_versions(). -> nodes where it worked"""
     word, me, good = "enable" if on else "disable", local_node(), []
     online = online_nodes() or {me: True}
     for node in sorted(set(online) | {me}, key=lambda n: (n != me, n)):
+        have, why = versions.get(node), None
         if node == me:
             why = None if _autotag_local(on) else "systemd timer could not be changed"
         elif not online[node]:
             why = "offline"
         elif not COLLECT_CFG["ssh"]:
             why = "[collect] ssh = no"
+        elif have is None:
+            why = "not reachable via SSH"
+        elif not have or _ver(have) < (1, 26):              # knows no auto-tagging: no timer
+            if on:
+                print("  - %s: no timer (%s)" % (node, "qmlint %s" % have if have else
+                                                 "qmlint not installed"))
+            else:
+                good.append(node)
+            continue
         else:
-            why = _ssh_qmlint(node, ["autotag", word, "--_local"])
+            rc, err = _ssh_node(node, "%s autotag %s --_local" % (shlex.quote(self_path()), word))
+            why = (None if rc == 0 else "not reachable via SSH" if rc == 255 else
+                   "failed (%s)" % (err or "exit code %s" % rc))
         if why is None:
             good.append(node)
             print("  %s %s: timer %s" % (paint("✓", OK), node, "installed" if on else "removed"))
@@ -7319,21 +7333,86 @@ def _autotag_everywhere(on):
     return good
 
 
-def _ssh_qmlint(node, argv):
-    """Run the qmlint of another node. -> None or why it failed"""
+def _ver(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text)[:3])
+
+
+def _ssh_node(node, command, data=b"", out=None):
+    """Run a shell command on another node. -> (exit code, last error line); stdout is added
+    to the list 'out'. 255: no connection."""
     cmd = ["ssh", "-e", "none", "-T", "-o", "BatchMode=yes",
            "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "HostKeyAlias=%s" % node]
     known = os.path.join(PVE_DIR, "nodes", node, "ssh_known_hosts")
     if os.path.exists(known):
         cmd += ["-o", "UserKnownHostsFile=%s" % known]
-    cmd += ["root@%s" % node_ip(node), shlex.quote(self_path())] + argv
+    cmd += ["root@%s" % node_ip(node), "sh -c " + shlex.quote(command)]
     try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+        r = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        return "not reachable via SSH"
-    return (None if r.returncode == 0 else "not reachable via SSH" if r.returncode == 255 else
-            "qmlint %s or newer needed" % __version__)
+        return 255, ""
+    if out is not None:
+        out.append(r.stdout.decode("utf-8", "replace").strip())
+    err = [l for l in r.stderr.decode("utf-8", "replace").splitlines() if l.strip()]
+    return r.returncode, trunc(err[-1].strip(), 100) if err else ""
+
+
+def _qmlint_versions():
+    """{other online node: version of its qmlint, "" = not installed, None = no connection}"""
+    nodes = [n for n, up in online_nodes().items() if up and n != local_node()]
+    if not nodes or not COLLECT_CFG["ssh"]:
+        return {}
+
+    def ask(node):
+        out = []
+        rc, _ = _ssh_node(node, "sed -n 's/^__version__ = \"\\([0-9.]*\\)\".*/\\1/p' %s 2>/dev/null; "
+                                "exit 0" % shlex.quote(self_path()), out=out)
+        return out[0] if rc == 0 and out else None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(zip(nodes, ex.map(ask, nodes)))
+
+
+def _copy_qmlint(node):
+    """Put this very qmlint on another node, as setup.sh does. -> None or why it failed.
+    (Every run already executes this file there as root, to collect the data.)"""
+    try:
+        with open(self_path(), "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return str(e)
+    exe, comp = shlex.quote(self_path()), shlex.quote(COMPLETION_PATH)
+    rc, err = _ssh_node(node, (
+        'umask 022; t=$(mktemp %(exe)s.XXXXXX) || exit 1; trap \'rm -f "$t"\' EXIT; cat > "$t"; '
+        'python3 -c "import hashlib, sys; sys.exit(hashlib.sha256(sys.stdin.buffer.read())'
+        '.hexdigest() != sys.argv[1])" %(sum)s < "$t" || { echo "incomplete copy" >&2; exit 1; }; '
+        'chmod 755 "$t" && mv -f "$t" %(exe)s || exit 1; '
+        '[ ! -d "$(dirname %(comp)s)" ] || %(exe)s --print-completion > %(comp)s; exit 0') % {
+            "exe": exe, "comp": comp, "sum": hashlib.sha256(data).hexdigest()}, data)
+    return None if rc == 0 else "not reachable via SSH" if rc == 255 else err or "exit code %d" % rc
+
+
+def offer_copy(versions, ask):
+    """Nodes without or with an older qmlint: copy this one there after a 'y'."""
+    old = sorted(n for n, v in versions.items() if v is not None and
+                 (not v or _ver(v) < _ver(__version__)))
+    if not old:
+        return
+    print()
+    print("Other nodes: " + ", ".join("%s %s" % (
+        n, "has qmlint " + versions[n] if versions[n] else "has no qmlint") for n in old))
+    print("Auto-tagging also works without it: %s can do the work for all nodes. With qmlint %s "
+          "there,\nanother node takes over when %s is down." % (
+              local_node(), __version__, local_node()))
+    if not ask:
+        print("Without --yes, 'qmlint autotag enable' offers to copy it there.")
+    elif ask_key("Copy qmlint %s to %s? [y/N] " % (__version__, ", ".join(old))) == "y":
+        for node in old:
+            why = _copy_qmlint(node)
+            if why:
+                print("  %s %s: not copied: %s" % (paint("✗", BAD), node, why))
+            else:
+                versions[node] = __version__
+                print("  %s %s: qmlint %s installed" % (paint("✓", OK), node, __version__))
 
 
 def autotag_enable(guests, args):
@@ -7362,7 +7441,10 @@ def autotag_enable(guests, args):
         if ask_key(question) != "y":
             print("Not enabled.")
             return 1
-    nodes = _autotag_everywhere(True)
+    versions = _qmlint_versions()
+    offer_copy(versions, not args.yes)
+    print()
+    nodes = _autotag_everywhere(True, versions)
     if not nodes:
         return 1
     try:
@@ -7386,7 +7468,7 @@ def autotag_disable():
             write_autotag(dict(st, enabled=False, blocked=None, error=None))
     except OSError as e:
         sys.exit("Cannot write %s: %s (cluster without quorum?)" % (autotag_path(), e))
-    gone = _autotag_everywhere(False)
+    gone = _autotag_everywhere(False, _qmlint_versions())
     try:
         st = read_autotag()
         if st:
@@ -10606,7 +10688,8 @@ def build_parser(command):
                             "Environment tags (prod, test) and your own tags are never touched, "
                             "nor is anything else than tags. Off by default.\n"
                             "enable: installs a systemd timer on all nodes; one online node does "
-                            "the work.\nIf one run would change unusually many guests, it changes "
+                            "the work. Nodes without qmlint are fine; it offers to copy it there, "
+                            "so that they can take over.\nIf one run would change unusually many guests, it changes "
                             "nothing and the next qmlint run tells you. Limits and interval: "
                             "[tags] autotag_... in the config (after a new interval run 'enable' "
                             "again).\nExceptions: 'qmlint accept <guest> tag'.",
