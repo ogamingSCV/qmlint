@@ -1030,21 +1030,42 @@ def apply_tag_order(guests, verbose=False):
     """[tags] sorting = auto: put the tags guests already have into category order, without
     asking. Works on the configs as they are now (after --fix). Locked, offline and accepted
     guests are left alone. Logged, but not a step for 'undo last'."""
+    work = tag_work(guests, lambda g, conf: ordered_tags(parse_tags(conf.get("tags")), g.detected))
+    if not work:
+        return
+    print()
+    done, failed = write_tags(work, "sort", "Sorting tags of %d guest(s)…" % len(work))
+    if verbose:
+        for g, old, new in done:
+            print("  %d %s: %s → %s" % (g.vmid, g.name, old, new))
+    if done:
+        print(paint("✓ Tag order synchronized (%d guest%s)" % (
+            len(done), "" if len(done) == 1 else "s"), OK))
+    for g, err in failed:
+        print(paint("  ✗ %d %s: tags not sorted: %s" % (g.vmid, g.name, err), BAD))
+
+
+def tag_work(guests, wanted):
+    """[(guest as it is now, its tags, new tags)] where wanted(guest, config) differs. Locked,
+    offline and accepted guests are left out."""
     now, work = _Guests(), []
     for g in guests:
         if g.error or g.source == "offline" or any(
                 k == "tag" for k, _, _, _ in getattr(g, "accepted", [])):
             continue
         cur = now.get(g.vmid)
-        if cur is None or cur.cur.get("lock"):
+        if cur is None or cur.error or cur.cur.get("lock"):
             continue
-        tags = parse_tags(cur.nxt.get("tags"))
-        new = ordered_tags(tags, g.detected)
-        if new != tags:
+        new = wanted(g, cur.nxt)
+        if new != parse_tags(cur.nxt.get("tags")):
             work.append((cur, cur.nxt.get("tags"), ";".join(new)))
-    if not work:
-        return
-    rec, failed, done = ChangeLog("sort"), [], 0
+    return work
+
+
+def write_tags(work, kind, title):
+    """Write the result of tag_work(), a few at a time, with backup and change log.
+    -> ([(guest, old, new)], [(guest, error)])"""
+    rec, done, failed = ChangeLog(kind), [], []
 
     def write(item):
         fresh = _Guests().get(item[0].vmid)     # somebody may be editing right now
@@ -1055,8 +1076,7 @@ def apply_tag_order(guests, verbose=False):
             return None
         except PveshError as e:
             return str(e)
-    print()
-    with ActionSpinner("Sorting tags of %d guest(s)…" % len(work)):
+    with ActionSpinner(title):
         for g, _, _ in work:
             rec.backup(g)
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -1065,15 +1085,10 @@ def apply_tag_order(guests, verbose=False):
         if err:
             failed.append((g, err))
             continue
-        done += 1
+        done.append((g, old, new))
         rec.record(g, [("tags", old, new, "")])
-        if verbose:
-            print("  %d %s: %s → %s" % (g.vmid, g.name, old, new))
     rec.save()
-    if done:
-        print(paint("✓ Tag order synchronized (%d guest%s)" % (done, "" if done == 1 else "s"), OK))
-    for g, err in failed:
-        print(paint("  ✗ %d %s: tags not sorted: %s" % (g.vmid, g.name, err), BAD))
+    return done, failed
 
 
 def color_rule(tag):
@@ -6895,6 +6910,37 @@ WantedBy=timers.target
 
 
 TIMER = "qmlint-housekeeping.timer"
+AUTOTAG_TIMER = "qmlint-autotag.timer"
+AUTOTAG_CFG = {"interval": 30, "max_guests": 10, "max_percent": 25}
+# /usr, /boot and /etc are read-only for it: it cannot change qmlint itself. /var and /run stay
+# writable for pvesh (task log, guest locks).
+AUTOTAG_SERVICE = """[Unit]
+Description=qmlint auto-tagging (guest tags and tag colors only)
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=%(exe)s autotag run --_timer --color never
+SyslogIdentifier=qmlint
+Nice=10
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/etc/pve
+ProtectHome=read-only
+PrivateTmp=yes
+"""
+AUTOTAG_UNIT = """[Unit]
+Description=qmlint auto-tagging every %(interval)d min
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=%(interval)dmin
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target
+"""
 
 
 def _systemctl(*args):
@@ -6905,11 +6951,19 @@ def _systemctl(*args):
         return False
 
 
-def _write_units():
+def _units(timer):
+    """[(file name, content)] of a timer and its service."""
+    if timer == AUTOTAG_TIMER:
+        return [("qmlint-autotag.service", AUTOTAG_SERVICE % {"exe": self_path()}),
+                (AUTOTAG_TIMER, AUTOTAG_UNIT % AUTOTAG_CFG)]
+    return [("qmlint-housekeeping.service", UNIT_SERVICE % {
+        "cleanup": cleanup_path(), "exe": self_path()}), (TIMER, UNIT_TIMER)]
+
+
+def _write_units(timer):
     """Write the unit files where they differ and reload systemd. OSError if not possible."""
     changed = False
-    for n, body in (("qmlint-housekeeping.service", UNIT_SERVICE % {
-            "cleanup": cleanup_path(), "exe": self_path()}), (TIMER, UNIT_TIMER)):
+    for n, body in _units(timer):
         path = os.path.join(SYSTEMD_DIR, n)
         try:
             with open(path, encoding="utf-8") as f:
@@ -6925,11 +6979,12 @@ def _write_units():
 
 def refresh_units():
     """Every run: keep an installed timer in line with this version. Never installs one."""
-    if os.path.exists(os.path.join(SYSTEMD_DIR, TIMER)):
-        try:
-            _write_units()
-        except OSError:
-            pass
+    for timer in (TIMER, AUTOTAG_TIMER):
+        if os.path.exists(os.path.join(SYSTEMD_DIR, timer)):
+            try:
+                _write_units(timer)
+            except OSError:
+                pass
 
 
 def ensure_timer():
@@ -6940,7 +6995,7 @@ def ensure_timer():
         if os.path.exists(os.path.join(SYSTEMD_DIR, TIMER)) and _systemctl("is-enabled", TIMER):
             return True
         try:
-            _write_units()
+            _write_units(TIMER)
             ok = _systemctl("enable", "--now", TIMER)
         except OSError:
             pass
@@ -6952,6 +7007,344 @@ def ensure_timer():
         print(paint("  ! systemd timer %s could not be installed - run 'qmlint housekeeping' "
                     "yourself when it is due" % TIMER, OPT))
     return ok
+
+
+# --- auto-tagging in the background -------------------------------------------------
+
+def autotag_path():
+    return os.path.join(os.path.dirname(cleanup_path()), "autotag")
+
+
+def read_autotag():
+    """Cluster-wide state: enabled, nodes with the timer, last run, block, recent changes."""
+    try:
+        with open(autotag_path(), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_autotag(st):
+    path = autotag_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(dict(st, version=1), f, indent=1, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+def _minute(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "never"
+
+
+def _guest_count(n):
+    return "%d guest%s" % (n, "" if n == 1 else "s")
+
+
+def autotag_blocked(count, total):
+    """Would one run change more than BOTH limits allow? A limit of 0 is ignored."""
+    over = []
+    if AUTOTAG_CFG["max_guests"]:
+        over.append(count > AUTOTAG_CFG["max_guests"])
+    if AUTOTAG_CFG["max_percent"]:
+        over.append(100.0 * count / max(1, total) > AUTOTAG_CFG["max_percent"])
+    return bool(over) and all(over)
+
+
+def _autotag_limit():
+    return " or ".join(x for x in (
+        _guest_count(AUTOTAG_CFG["max_guests"]) if AUTOTAG_CFG["max_guests"] else "",
+        "%d %%" % AUTOTAG_CFG["max_percent"] if AUTOTAG_CFG["max_percent"] else "") if x)
+
+
+def autotag_work(guests):
+    return tag_work(guests, lambda g, conf: normalized_tags(g, conf, g.exempt)[0])
+
+
+def _tag_diff(old, new):
+    """'rhel9.9 → rhel9.10', '+ vlan20', 'order only'"""
+    old, new = parse_tags(old), parse_tags(new)
+    gone, come = [t for t in old if t not in new], [t for t in new if t not in old]
+    if gone and come:
+        return "%s → %s" % (";".join(gone), ";".join(come))
+    return "+ " + ";".join(come) if come else "- " + ";".join(gone) if gone else "order only"
+
+
+def _autotag_block(work, total, since):
+    count = {}
+    for _, old, new in work:
+        diff = _tag_diff(old, new)
+        count[diff] = count.get(diff, 0) + 1
+    common = max(sorted(count), key=lambda d: count[d])
+    return {"since": since, "count": len(work), "total": total, "common": common,
+            "common_count": count[common]}
+
+
+def _autotag_turn(st, now):
+    """Timer on several nodes, one of them works: the first online node by name. Another one
+    takes over if no run was recorded for two intervals."""
+    every = AUTOTAG_CFG["interval"] * 60
+    last = st.get("last") or 0
+    if not st.get("enabled") or now - last < every / 2.0:
+        return False
+    online = online_nodes()
+    nodes = sorted(n for n in st.get("nodes") or [] if online.get(n, not online))
+    return local_node() == (nodes or [local_node()])[0] or now - max(
+        last, st.get("since") or 0) > 2 * every
+
+
+def run_autotag(guests, probe, args):
+    """One run: tags, then their colors. Nothing at all if it would change too many guests."""
+    quiet, now, total = args._timer, int(time.time()), len(guests)
+    if "tag" in IGNORE:
+        print("The check 'tag' is ignored in the config ([checks] ignore) - nothing to do.")
+        return 1
+    try:
+        with ClusterLock("qmlint-autotag"):
+            st = read_autotag()
+            if quiet and not _autotag_turn(st, now):       # another node was faster
+                return 0
+            st.update(last=now, node=local_node(), changed=0, error=None)
+            if TAG_SORT_MODE == "auto":
+                check_cluster_sorting(guests, False, args.config)
+            work = autotag_work(guests)
+            if work and autotag_blocked(len(work), total):
+                st["blocked"] = _autotag_block(work, total, (st.get("blocked") or {}).get(
+                    "since") or now)
+                write_autotag(st)
+                print(paint("\n".join(autotag_block_text(st)), OPT))
+                return 0
+            st["blocked"] = None
+            done, failed = write_tags(work, "autotag", "Tagging %s…" % _guest_count(
+                len(work))) if work else ([], [])
+            for g, old, new in done:
+                print("%d %s: tags: %s → %s" % (g.vmid, g.name, old or "(none)", new or "(none)"))
+            for g, err in failed:
+                print(paint("✗ %d %s: %s" % (g.vmid, g.name, err), BAD))
+            st["changed"] = len(done)
+            st["recent"] = ([{"time": now, "vmid": g.vmid, "name": g.short, "old": old or "",
+                              "new": new} for g, old, new in done] + (st.get("recent") or []))[:10]
+            st["error"] = ("%s not changed: %s" % (_guest_count(len(failed)), failed[0][1])
+                           if failed else None)
+            write_autotag(st)
+    except OSError as e:
+        sys.stderr.write("qmlint autotag: %s (cluster without quorum?)\n" % e)
+        return 1
+    if (TAG_COLOR_MODE or "auto") != "off" and not probe.stats.get("errors"):
+        check_cluster_colors(guests, auto=True)
+    if not quiet and not work:
+        print(paint("✓ All tags are correct", OK))
+    elif done and not quiet:
+        print(paint("✓ %s changed - 'qmlint log' has the details" % _guest_count(len(done)), OK))
+    return 1 if failed else 0
+
+
+def autotag_failed(message):
+    """The collection failed: keep that for the status and the hint."""
+    try:
+        st = read_autotag()
+        if st.get("enabled"):
+            write_autotag(dict(st, last=int(time.time()), node=local_node(), changed=0,
+                               error=message))
+    except OSError:
+        pass
+
+
+def autotag_block_text(st, short=False):
+    b = st["blocked"]
+    if short:
+        return ["! Auto-tagging is blocked since %s (%d of %s) - see 'qmlint autotag status'" % (
+            _minute(b["since"]), b["count"], _guest_count(b["total"]))]
+    return ["! Auto-tagging is blocked since %s (last try: %s)" % (
+                _minute(b["since"]), time.strftime("%H:%M", time.localtime(st.get("last")))),
+            "  It would change the tags of %d of %s (%.0f %%), allowed are %s." % (
+                b["count"], _guest_count(b["total"]), 100.0 * b["count"] / max(1, b["total"]),
+                _autotag_limit() or "any number"),
+            "  Nothing was changed. Most common: %s (%s)" % (
+                b["common"], _guest_count(b["common_count"])),
+            "  Check and apply:  qmlint --fix --only tag",
+            "  Auto-tagging then continues by itself."]
+
+
+def autotag_hint(guests, complete):
+    """End of a normal run: blocked, failed or not running? complete: all guests were read, so
+    the block can be compared with how the tags are now."""
+    st = read_autotag()
+    if not st.get("enabled"):
+        return
+    last = max(st.get("last") or 0, st.get("since") or 0)
+    late = time.time() - last > (2 * AUTOTAG_CFG["interval"] + 10) * 60
+    lines = []
+    if st.get("blocked"):
+        if complete:
+            work = autotag_work(guests)
+            if not autotag_blocked(len(work), len(guests)):
+                print()
+                print(paint("✓ Auto-tagging was blocked and continues with its next run", OK))
+                return
+            st["blocked"] = _autotag_block(work, len(guests), st["blocked"]["since"])
+        lines = autotag_block_text(st, short=not complete)
+    elif late:
+        lines = ["! Auto-tagging has not run since %s (every %d min expected) - see 'qmlint "
+                 "autotag status'" % (_minute(last), AUTOTAG_CFG["interval"])]
+    elif st.get("error"):
+        lines = ["! Auto-tagging failed at %s: %s" % (_minute(st["last"]), st["error"])]
+    if lines:
+        print()
+        print("\n".join([paint(lines[0], OPT)] + lines[1:]))
+
+
+def autotag_status():
+    st = read_autotag()
+    if not st.get("enabled"):
+        print("Auto-tagging: off  (turn it on with 'qmlint autotag enable')")
+        return 0
+    every = AUTOTAG_CFG["interval"]
+    print(paint("Auto-tagging: on, every %d min" % every, "bold"))
+    row = lambda k, v: print("  %-12s %s" % (k, v))
+    if st.get("last"):
+        row("Last run", "%s on %s, %s" % (
+            _minute(st["last"]), st.get("node"), "blocked" if st.get("blocked") else
+            "failed" if st.get("error") else _guest_count(st.get("changed", 0)) + " changed"))
+        row("Next run", _minute(max(st["last"] + every * 60, time.time())))
+    else:
+        row("Last run", "none yet (enabled %s)" % _minute(st.get("since")))
+    online, nodes = online_nodes(), st.get("nodes") or []
+    without = sorted(set(online) - set(nodes))
+    if without:
+        row("No timer on", "%s - run 'qmlint autotag enable' again" % ", ".join(without))
+    guests, recent = _Guests(), st.get("recent") or []
+    for n, r in enumerate(recent):
+        row("Last changes" if n == 0 else "", "%d %s   tags: %s → %s" % (
+            r["vmid"], r["name"], r["old"] or "(none)", r["new"] or "(none)"))
+    env = lambda g: any(t.lower() in PROD_TAGS | NONPROD_TAGS for t in parse_tags(g.cur.get("tags")))
+    missing = []
+    for r in recent:
+        g, label = guests.get(r["vmid"]), "%d %s" % (r["vmid"], r["name"])
+        if g and not env(g) and label not in missing:
+            missing.append(label)
+    if missing:
+        print("  No environment tag yet: " + ", ".join(missing))
+    if st.get("blocked"):
+        print()
+        print("\n".join([paint(autotag_block_text(st)[0], OPT)] + autotag_block_text(st)[1:]))
+    elif st.get("error"):
+        print(paint("! %s" % st["error"], OPT))
+    return 0
+
+
+def _autotag_local(on):
+    """Install or remove the timer on this node."""
+    if not shutil.which("systemctl") or not os.path.isdir(SYSTEMD_DIR):
+        return False
+    try:
+        if on:
+            _write_units(AUTOTAG_TIMER)
+            return _systemctl("enable", AUTOTAG_TIMER) and _systemctl("restart", AUTOTAG_TIMER)
+        if os.path.exists(os.path.join(SYSTEMD_DIR, AUTOTAG_TIMER)):
+            _systemctl("disable", "--now", AUTOTAG_TIMER)
+            for name, _ in _units(AUTOTAG_TIMER):
+                try:
+                    os.unlink(os.path.join(SYSTEMD_DIR, name))
+                except FileNotFoundError:
+                    pass
+            _systemctl("daemon-reload")
+        return True
+    except OSError:
+        return False
+
+
+def _autotag_everywhere(on):
+    """The timer on all nodes. -> nodes where it worked"""
+    word, me, good = "enable" if on else "disable", local_node(), []
+    online = online_nodes() or {me: True}
+    for node in sorted(set(online) | {me}, key=lambda n: (n != me, n)):
+        if node == me:
+            why = None if _autotag_local(on) else "systemd timer could not be changed"
+        elif not online[node]:
+            why = "offline"
+        elif not COLLECT_CFG["ssh"]:
+            why = "[collect] ssh = no"
+        else:
+            why = _ssh_qmlint(node, ["autotag", word, "--_local"])
+        if why is None:
+            good.append(node)
+            print("  %s %s: timer %s" % (paint("✓", OK), node, "installed" if on else "removed"))
+        else:
+            print("  %s %s: %s - run 'qmlint autotag %s' there%s" % (
+                paint("!", OPT), node, why, word, " later" if why == "offline" else ""))
+    return good
+
+
+def _ssh_qmlint(node, argv):
+    """Run the qmlint of another node. -> None or why it failed"""
+    cmd = ["ssh", "-e", "none", "-T", "-o", "BatchMode=yes",
+           "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT, "-o", "HostKeyAlias=%s" % node]
+    known = os.path.join(PVE_DIR, "nodes", node, "ssh_known_hosts")
+    if os.path.exists(known):
+        cmd += ["-o", "UserKnownHostsFile=%s" % known]
+    cmd += ["root@%s" % node_ip(node), shlex.quote(self_path())] + argv
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return "not reachable via SSH"
+    return (None if r.returncode == 0 else "not reachable via SSH" if r.returncode == 255 else
+            "qmlint %s or newer needed" % __version__)
+
+
+def autotag_enable(guests, args):
+    """After the collection: say what will happen, ask, install the timers."""
+    if "tag" in IGNORE:
+        sys.exit("The check 'tag' is ignored in the config ([checks] ignore) - remove it first.")
+    work, tty = autotag_work(guests), sys.stdin.isatty() and sys.stdout.isatty()
+    print()
+    if autotag_blocked(len(work), len(guests)):
+        print(paint("%d of %s need new tags. That is over the limit, so auto-tagging would block "
+                    "at once." % (len(work), _guest_count(len(guests))), OPT))
+        print("Apply them now first:  qmlint --fix --only tag")
+        question = "Enable anyway? [y/N] "
+    else:
+        print("Every %d min qmlint will keep OS, network and Docker/Podman tags correct on all "
+              "guests,\nalso on new ones, plus tag order and colors. Environment tags (prod, "
+              "test) and your own\ntags are never touched. Right now %s would change%s"
+              % (AUTOTAG_CFG["interval"], _guest_count(len(work)), ":" if work else "."))
+        for g, old, new in work:
+            print("  %d %s   tags: %s → %s" % (g.vmid, g.short, old or "(none)", new))
+        question = "Enable auto-tagging? [y/N] "
+    if not args.yes:
+        if not tty:
+            sys.exit("No terminal: 'qmlint autotag enable --yes' enables without asking.")
+        if ask_key(question) != "y":
+            print("Not enabled.")
+            return 1
+    nodes = _autotag_everywhere(True)
+    if not nodes:
+        return 1
+    try:
+        st = read_autotag()
+        offline = [n for n, up in online_nodes().items() if not up]
+        st.update(enabled=True, since=int(time.time()), last=None, error=None, blocked=None,
+                  nodes=sorted(set(nodes) | (set(st.get("nodes") or []) & set(offline))))
+        write_autotag(st)
+    except OSError as e:
+        sys.exit("Cannot write %s: %s (cluster without quorum?)" % (autotag_path(), e))
+    print(paint("✓ Auto-tagging is on", OK) + " - first run in about 2 min, then every %d min "
+          "on one node.\n  See 'qmlint autotag status'; turn it off with 'qmlint autotag "
+          "disable'." % AUTOTAG_CFG["interval"])
+    return 0
+
+
+def autotag_disable():
+    try:
+        st = read_autotag()
+        if st:
+            write_autotag(dict(st, enabled=False, blocked=None, error=None))
+    except OSError as e:
+        sys.exit("Cannot write %s: %s (cluster without quorum?)" % (autotag_path(), e))
+    _autotag_everywhere(False)
+    print(paint("✓ Auto-tagging is off", OK) + " - tags and colors stay as they are.")
+    return 0
 
 
 def decide_conversions(rec):
@@ -7492,7 +7885,7 @@ def change_history():
     entries = read_changes()
     fixes = {}
     for e in entries:
-        if e["kind"] == "fix" and not e["key"].startswith("("):
+        if e["kind"] in ("fix", "autotag") and not e["key"].startswith("("):
             e["state"], e["by"] = "active", None
             fixes[(e["run"], e["vmid"], e["key"])] = e
     for e in entries:
@@ -7565,7 +7958,7 @@ def list_runs():
     for run in list(reversed(order))[:15]:
         r = runs[run]
         e = r["e"]
-        if e["kind"] == "fix":
+        if e["kind"] in ("fix", "autotag"):
             s = st.get(run, [])
             und = s.count("undone")
             info = ("all undone" if s and und == len(s) else
@@ -7679,6 +8072,8 @@ def plan_revert(direction, targets):
         cands = [f for f in cands if _entry_matches(f, target)]
         if len(targets) > 1:
             cands = [f for f in cands if f["key"] == targets[1]]
+    elif direction == "undo":                    # 'last' = what somebody did, not the timer
+        cands = [f for f in cands if f["kind"] != "autotag"]
     if not cands:
         sys.exit("Nothing to %s%s." % (direction, "" if target == "last" else
                                        " for " + " ".join(targets)))
@@ -7807,6 +8202,10 @@ def run_revert(direction, targets, args):
     if not work and not restores:
         print("Nothing to %s." % direction)
         return 1
+    if (direction == "undo" and read_autotag().get("enabled")
+            and any(e["kind"] == "autotag" for e, _, s, _ in res if s == "ok")):
+        print(paint("Auto-tagging would set these tags again. To keep yours: 'qmlint accept "
+                    "<guest> tag'", OPT))
     if not confirm("Type 'yes' to %s these changes (anything else aborts): " % direction):
         print("Aborted, nothing changed.")
         return 1
@@ -8409,6 +8808,13 @@ CONFIG_TEMPLATE = """\
 #   auto  also put existing tags into order at the end of every full run, without asking
 #         (order only: tags are never added, renamed or removed)
 #sorting = prompt
+# Auto-tagging in the background (turn on with 'qmlint autotag enable'): every ... minutes
+# (after a change run 'qmlint autotag enable' again)
+#autotag_interval = 30
+# Safety limit: if one run would change more guests than BOTH values allow, it changes nothing
+# and qmlint tells you on the next run. 0 = ignore this value, only the other one counts.
+#autotag_max_guests = 10
+#autotag_max_percent = 25
 
 [tag_colors]
 # Cluster tag-style policy: prompt, auto, off (alias never).
@@ -8652,6 +9058,14 @@ def load_config(path):
                 TAG_VNET = "no"                # as before there was a choice for VNets
         except ValueError:
             warn("[tags] vlan must be yes/no")
+    for key, low, high in (("interval", 5, 1440), ("max_guests", 0, 100000),
+                           ("max_percent", 0, 100)):
+        value = cp["tags"].get("autotag_" + key) if cp.has_section("tags") else None
+        if value is not None:
+            if value.strip().isdigit() and low <= int(value) <= high:
+                AUTOTAG_CFG[key] = int(value)
+            else:
+                warn("[tags] autotag_%s must be a number from %d to %d" % (key, low, high))
     if cp.has_section("tags") and "vnet" in cp["tags"]:
         value = cp["tags"]["vnet"].strip().lower()
         if value in VNET_MODES:
@@ -9718,7 +10132,7 @@ _qmlint() {
       --fix) fix=1 ;;
       --only) [[ "${COMP_WORDS[i+1]}" != -* ]] && ((i++)) ;;
       -*) [[ "$vopts" == *" $w "* ]] && ((i++)) ;;
-      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo housekeeping config " == *" $w "* ]]; then
+      *) if [[ -z "$cmd" && $npos -eq 0 && " show explain accept unaccept accepted log undo redo housekeeping config autotag " == *" $w "* ]]; then
            cmd="$w"
          else
            ((npos++))
@@ -9757,6 +10171,7 @@ _qmlint() {
       [[ $npos -gt 1 ]] && return ;;
     accepted|housekeeping) return ;;
     config) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "migrate" -- "$cur") ); return ;;
+    autotag) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "status enable disable run" -- "$cur") ); return ;;
     undo|redo) [[ $npos -eq 0 ]] && words="last $(qmlint --_complete runs 2>/dev/null)" ;;
     "")
       # first word: Tab alone lists the commands; with a prefix, commands and guests
@@ -9894,6 +10309,7 @@ COMMANDS = [
     ("redo", "re-apply what undo reverted"),
     ("housekeeping", "scheduled deletions of conversion backups: what is planned, run what is due"),
     ("config", "your settings and what is new; 'config migrate' renews the file, keeps settings"),
+    ("autotag", "keep guest tags and colors correct in the background: status, enable, disable, run"),
 ]
 COMMAND_NAMES = [c for c, _ in COMMANDS]
 GUESTS_HELP = ("VMID, name, short hostname (dc1 -> dc1.example.com) or unique name prefix; "
@@ -10119,6 +10535,26 @@ def build_parser(command):
         g.add_argument("targets", nargs="*", metavar="migrate", help="renew the config file")
         g.add_argument("--yes", action="store_true", help="migrate without asking")
         g.add_argument("--_updated", action="store_true", help=argparse.SUPPRESS)
+    elif command == "autotag":
+        ap = mk(prog="qmlint autotag", usage="qmlint autotag [status|enable|disable|run] [options]",
+                description="Keeps guest tags correct in the background: OS, network and "
+                            "Docker/Podman tags, their order and colors, also for new guests. "
+                            "Environment tags (prod, test) and your own tags are never touched, "
+                            "nor is anything else than tags. Off by default.\n"
+                            "enable: installs a systemd timer on all nodes; one online node does "
+                            "the work.\nIf one run would change unusually many guests, it changes "
+                            "nothing and the next qmlint run tells you. Limits and interval: "
+                            "[tags] autotag_... in the config (after a new interval run 'enable' "
+                            "again).\nExceptions: 'qmlint accept <guest> tag'.",
+                epilog="Examples:\n  qmlint autotag                       status\n"
+                       "  qmlint autotag enable\n  qmlint autotag run                   now, "
+                       "on this node\n  journalctl -t qmlint                 what the timer did")
+        g = ap.add_argument_group("Arguments")
+        g.add_argument("targets", nargs="*", metavar="status|enable|disable|run",
+                       help="default: status")
+        g.add_argument("--yes", action="store_true", help="enable without asking")
+        g.add_argument("--_timer", action="store_true", help=argparse.SUPPRESS)
+        g.add_argument("--_local", action="store_true", help=argparse.SUPPRESS)
     else:                                                       # undo / redo
         undo = command == "undo"
         ap = mk(prog="qmlint " + command,
@@ -10228,6 +10664,20 @@ def main():
         sys.exit(run_housekeeping())
     if command == "config":
         sys.exit(run_config(args))
+    autotag = None
+    if command == "autotag":
+        autotag = args.targets[0] if args.targets else "status"
+        if autotag not in ("status", "enable", "disable", "run") or len(args.targets) > 1:
+            sys.exit("Usage: qmlint autotag [status|enable|disable|run]")
+        if autotag == "status":
+            sys.exit(autotag_status())
+        if args._local:
+            sys.exit(0 if _autotag_local(autotag == "enable") else 1)
+        if autotag == "disable":
+            sys.exit(autotag_disable())
+        if args._timer and not _autotag_turn(read_autotag(), time.time()):
+            sys.exit(0)
+        args.targets, args.no_update_check = [], True
     if not shutil.which("pvesh"):
         sys.exit("pvesh not found - run this on a Proxmox VE node.")
     if just_updated:
@@ -10326,6 +10776,8 @@ def main():
 
     if "error" in result:
         e = result["error"]
+        if autotag == "run":
+            autotag_failed(str(e))
         if isinstance(e, PveshError):
             sys.exit("pvesh failed: %s (run as root on a cluster node)" % e)
         raise e
@@ -10338,7 +10790,8 @@ def main():
             probe.cts = cts
         keep = set(g.vmid for g in list(vms) + list(cts))
         sel["ids"] = [i for i in sel["ids"] if i in keep]
-    print_collected(probe)
+    if not (autotag and args._timer):
+        print_collected(probe)
     for line in sel["notes"]:
         sys.stderr.write(line)
     ids = sel["ids"]
@@ -10357,6 +10810,9 @@ def main():
             assess_ct(g, storages)
         else:
             assess(g, storages)
+    if autotag:
+        sys.exit(run_autotag(shown, probe, args) if autotag == "run"
+                 else autotag_enable(shown, args))
     if command == "accept":
         sys.exit(run_accept(shown[0], extra, args))
     if command == "unaccept":
@@ -10393,6 +10849,9 @@ def main():
             check_cluster_colors(shown, fix=interactive and color_mode == "prompt",
                                  auto=color_mode == "auto",
                                  config_path=args.config, mode=color_mode, verbose=args.verbose)
+    if command is None:
+        autotag_hint(shown, len(shown) == probe.stats["guests_all"] and not args.no_agent
+                     and "tag" not in IGNORE and not probe.stats.get("errors"))
     if upd and not state["handled"]:         # check finished late or no terminal: notice only
         new = upd.newer(wait=0)
         if new:

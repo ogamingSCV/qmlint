@@ -53,6 +53,7 @@ qmlint log [dc1]                # every change qmlint made (who, when, old → n
 qmlint undo last                # revert the newest qmlint run (again: one step further back)
 qmlint housekeeping             # planned / due deletions of conversion backups
 qmlint config                   # your settings, new options; 'config migrate' renews the file
+qmlint autotag enable           # keep tags and colors correct in the background (off by default)
 qmlint redo last                # re-apply what the last undo reverted
 qmlint <command> --help         # help for one command (show, accept, undo, ...)
 qmlint explain                  # list of all checks
@@ -453,6 +454,38 @@ VMs (containers are always checked):
 `yes` from 1.16 means `both`. `qmlint show <vm>` says how a runtime was found or why it is not known.
 Runtime tags you set yourself are always kept - the way to go for rootless Podman on RHEL.
 `--no-agent` skips the check.
+
+### Auto-tagging in the background
+
+`qmlint autotag enable` installs `qmlint-autotag.timer` on all nodes. Every 30 minutes it gives
+all guests, also new ones, the OS, network and Docker/Podman tags `qmlint --fix --only tag`
+would set, in the right order and with their colors. It is off by default and changes nothing
+else: environment tags (`prod`, `test`) and your own tags stay as they are, and locked guests,
+guests on offline nodes and guests with an accepted `tag` finding are left alone.
+
+```bash
+qmlint autotag                  # status: last run, last changes, new guests without prod/test
+qmlint autotag enable           # shows what would change and asks (--yes: without asking)
+qmlint autotag run              # one run now
+qmlint autotag disable          # removes the timers, tags stay
+```
+
+One online node does the work for the cluster, another one takes over if it stops. **Safety limit:** if one
+run would change more than 10 guests *and* more than 25 % of all guests, it changes nothing. The
+next `qmlint` run tells you, and after `qmlint --fix --only tag` auto-tagging continues by itself.
+
+```ini
+[tags]
+autotag_interval = 30       # minutes
+autotag_max_guests = 10     # 0 = ignore this value, only the other one counts
+autotag_max_percent = 25
+```
+
+Changes are in `qmlint log` (kind `autotag`) and `qmlint undo <run>` reverts them; `undo last`
+skips them. The timer runs as root, because `pvesh` and SSH to the other nodes need it, but with
+`/usr`, `/boot` and `/etc` (except `/etc/pve`) read-only, and it never installs updates. The OS
+comes from the guest agent, so a guest can at worst give itself a wrong OS tag.
+After changing the interval run `qmlint autotag enable` again: it updates the timers on all nodes.
 
 ## Updates
 
