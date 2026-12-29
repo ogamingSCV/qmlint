@@ -326,6 +326,14 @@ If a NIC has a VLAN set by hand although a VNet for this VLAN exists on the same
 shows a hint (`~`, check `vnet`). `[checks] vnet_hint = no` turns it off, `qmlint accept <guest>
 vnet` does so for one guest. qmlint never moves a NIC to a VNet itself.
 
+**Node tag.** `[tags] node = yes` (off by default) tags every guest with the node it is on, right
+before the VLANs: `prod;debian13;docker;web;pve01;vlan20`. After a migration the old node name is
+replaced. Proxmox does not do that itself, so turn on [auto-tagging](#auto-tagging-in-the-background):
+without it the tag stays wrong until the next `--fix`. qmlint sets no color for it (Proxmox gives
+every tag its own), but `pve01 = 0F766E:FFFFFF` in `[tag_colors]` does. A tag that equals the name of a node
+belongs to qmlint as long as the option is on; after turning it off such tags stay. A node name
+that already has a meaning as a tag (`docker`, `prod`, a VNet name) is not used.
+
 Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
 for a confirm-first proposal. The existing `tag` ignore/accept category applies
 to the whole normalization.
@@ -472,6 +480,7 @@ qmlint autotag disable          # removes the timers, tags stay
 
 One online node does the work for the cluster, another one takes over if it stops. **Safety limit:** if one
 run would change more than 10 guests *and* more than 25 % of all guests, it changes nothing. The
+A changed [node tag](#guest-tag-normalization) alone does not count, because all guests of a node move when it goes down. The
 next `qmlint` run tells you, and after `qmlint --fix --only tag` auto-tagging continues by itself.
 
 ```ini

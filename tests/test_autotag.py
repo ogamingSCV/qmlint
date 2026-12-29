@@ -334,6 +334,16 @@ class TestEnable(AutotagCase):
         self.assertEqual(self.state()["nodes"], ["pve1"])
         self.assertIn("No timer on  pve2", self.qmlint("autotag"))
 
+    def test_enabled_by_hand_on_each_node(self):
+        """No SSH between the nodes: every node stays in the list, disable takes one out."""
+        no_ssh = {"QMLINT_TEST_SSH_FAIL": "all"}
+        self.state(enabled=True, nodes=["pve2", "gone"])     # pve2 was first
+        self.qmlint("autotag", "enable", "--yes", env=no_ssh)
+        self.assertEqual(self.state()["nodes"], ["pve1", "pve2"])
+        self.assertNotIn("No timer on", self.qmlint("autotag"))
+        self.qmlint("autotag", "disable", env=no_ssh)
+        self.assertEqual(self.state()["nodes"], ["pve2"])
+
 
 class TestStatus(AutotagCase):
     def test_after_a_run(self):

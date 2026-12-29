@@ -783,6 +783,7 @@ TAG_COLORS_PRUNE = True
 TAG_VLAN = True  # vlanN tags for VLANs set on the NIC
 VNET_MODES = ("vlan", "name", "both", "no")
 TAG_VNET = "vlan"  # NICs on an SDN VNet: tag its VLAN number, its name, both, or ignore it
+TAG_NODE = False  # tag with the name of the node the guest is on
 VNET_HINT = True  # hint: VLAN set by hand although a VNet exists for it
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
@@ -810,6 +811,7 @@ TAG_COLOR_RULES = {
 
 VLAN_TAG_RE = re.compile(r"^vlan([1-9][0-9]{0,3})$", re.I)
 VXLAN_TAG_RE = re.compile(r"^vxlan([1-9][0-9]{0,7})$", re.I)
+NODES = {}  # pve dir -> node names (read once per run)
 SDN = {}  # pve dir -> VNets (read once per run)
 
 
@@ -848,14 +850,30 @@ def vnet_number_tag(vnet):
     return None
 
 
-def vnet_name_tag(name):
-    """The VNet name as a tag; None if that tag already means something else (prod, docker,
-    debian12, vlan30 ...)."""
+def free_name_tag(name):
+    """A VNet or node name as a tag; None if that tag already means something else (prod,
+    docker, debian12, vlan30 ...)."""
     tag = name.lower()
     if (tag in PROD_TAGS | NONPROD_TAGS | RUNTIME_TAGS | AGENT_EXEMPT_TAGS | NESTED_TAGS
             or os_tags([tag]) or VLAN_TAG_RE.match(tag) or VXLAN_TAG_RE.match(tag)):
         return None
     return tag
+
+
+vnet_name_tag = free_name_tag
+
+
+def node_tag(node):
+    """The tag for guests on this node; None if [tags] node is off or the name is taken."""
+    tag = free_name_tag(node) if TAG_NODE else None
+    return None if tag is None or vnet_of_tag(tag) else tag
+
+
+def is_node_tag(tag):
+    """Does this tag name a node of the cluster?"""
+    if TAG_NODE and PVE_DIR not in NODES:
+        NODES[PVE_DIR] = cluster_nodes()
+    return TAG_NODE and any(node_tag(n) == tag.lower() for n in NODES[PVE_DIR])
 
 
 def vnet_of_tag(tag):
@@ -949,7 +967,7 @@ def normalized_tags(g, conf, exempt=False):
     det = g.detected if not exempt else None
     expected = det.get("tag") if det else None
     old_os = [t for t in tags if t == expected or t in os_tags(tags, det)]
-    env, manual, runtime, old_vlan = [], [], [], set()
+    env, manual, runtime, old_vlan, old_node = [], [], [], set(), []
     for tag in tags:
         if tag.lower() in PROD_TAGS | NONPROD_TAGS:
             env.append(tag)
@@ -959,6 +977,8 @@ def normalized_tags(g, conf, exempt=False):
             runtime.append(tag)
         elif network_key(tag):
             old_vlan.add(tag.lower())
+        elif is_node_tag(tag):
+            old_node.append(tag)
         else:
             manual.append(tag)
     os_part = [expected] if expected else old_os
@@ -973,6 +993,8 @@ def normalized_tags(g, conf, exempt=False):
     new_vlan = detected_vlan if complete else old_vlan | detected_vlan
     groups = {"environment": env, "os": os_part, "runtime": runtime,
               "manual": manual, "vlan": sorted(new_vlan, key=network_key)}
+    on = node_tag(g.node) if TAG_NODE else None
+    groups["vlan"][:0] = [on] if on else old_node      # right before the VLANs
     new = [tag for category in TAG_ORDER for tag in groups[category]]
     if not TAG_ORDER_SUPPORTED:
         # Keep retained tags in their existing relative order; append new
@@ -1002,6 +1024,9 @@ def normalized_tags(g, conf, exempt=False):
         elif complete and old_vlan - detected_vlan:
             msg = ("VLAN tags do not match configured access VLANs" if plain else
                    "network tags do not match the guest's NICs")
+        elif on and old_node != [on]:
+            msg = ("Node tag %s is out of date -> %s" % (",".join(old_node), on) if old_node else
+                   "Node tag missing -> %s" % on)
     return new, (sev, msg)
 
 
@@ -1022,6 +1047,8 @@ def ordered_tags(tags, detected=None):
             return TAG_ORDER.index("runtime"), 0, tag.lower()
         if network:
             return TAG_ORDER.index("vlan"), network
+        if is_node_tag(tag):
+            return TAG_ORDER.index("vlan") - 0.5, 0, ""
         return TAG_ORDER.index("manual"), 0, ""
     return sorted(tags, key=key)                # stable: equal keys keep their order
 
@@ -1054,8 +1081,8 @@ def tag_work(guests, wanted):
                 k == "tag" for k, _, _, _ in getattr(g, "accepted", [])):
             continue
         cur = now.get(g.vmid)
-        if cur is None or cur.error or cur.cur.get("lock"):
-            continue
+        if cur is None or cur.error or cur.cur.get("lock") or cur.node != g.node:
+            continue                            # migrated since the collection: next run
         new = wanted(g, cur.nxt)
         if new != parse_tags(cur.nxt.get("tags")):
             work.append((cur, cur.nxt.get("tags"), ";".join(new)))
@@ -1069,7 +1096,8 @@ def write_tags(work, kind, title):
 
     def write(item):
         fresh = _Guests().get(item[0].vmid)     # somebody may be editing right now
-        if fresh is None or fresh.cur.get("lock") or fresh.nxt.get("tags") != item[1]:
+        if (fresh is None or fresh.cur.get("lock") or fresh.nxt.get("tags") != item[1]
+                or fresh.node != item[0].node):
             return "changed meanwhile, next run"
         try:
             pvesh("set", api_base(item[0]) + "/config", {"tags": item[2]})
@@ -7061,6 +7089,13 @@ def autotag_work(guests):
     return tag_work(guests, lambda g, conf: normalized_tags(g, conf, g.exempt)[0])
 
 
+def autotag_counted(work):
+    """What counts for the limit. A changed node tag alone does not: when a node goes down, all
+    its guests move at once, and the node name is never guessed."""
+    rest = lambda tags: [t for t in parse_tags(tags) if not is_node_tag(t)]
+    return [w for w in work if rest(w[1]) != rest(w[2])]
+
+
 def _tag_diff(old, new):
     """'rhel9.9 → rhel9.10', '+ vlan20', 'order only'"""
     old, new = parse_tags(old), parse_tags(new)
@@ -7108,8 +7143,9 @@ def run_autotag(guests, probe, args):
             if TAG_SORT_MODE == "auto":
                 check_cluster_sorting(guests, False, args.config)
             work = autotag_work(guests)
-            if work and autotag_blocked(len(work), total):
-                st["blocked"] = _autotag_block(work, total, (st.get("blocked") or {}).get(
+            counted = autotag_counted(work)
+            if counted and autotag_blocked(len(counted), total):
+                st["blocked"] = _autotag_block(counted, total, (st.get("blocked") or {}).get(
                     "since") or now)
                 write_autotag(st)
                 print(paint("\n".join(autotag_block_text(st)), OPT))
@@ -7177,7 +7213,7 @@ def autotag_hint(guests, complete):
     lines = []
     if st.get("blocked"):
         if complete:
-            work = autotag_work(guests)
+            work = autotag_counted(autotag_work(guests))
             if not autotag_blocked(len(work), len(guests)):
                 print()
                 print(paint("✓ Auto-tagging was blocked and continues with its next run", OK))
@@ -7299,16 +7335,17 @@ def autotag_enable(guests, args):
         sys.exit("The check 'tag' is ignored in the config ([checks] ignore) - remove it first.")
     work, tty = autotag_work(guests), sys.stdin.isatty() and sys.stdout.isatty()
     print()
-    if autotag_blocked(len(work), len(guests)):
+    counted = autotag_counted(work)
+    if autotag_blocked(len(counted), len(guests)):
         print(paint("%d of %s need new tags. That is over the limit, so auto-tagging would block "
-                    "at once." % (len(work), _guest_count(len(guests))), OPT))
+                    "at once." % (len(counted), _guest_count(len(guests))), OPT))
         print("Apply them now first:  qmlint --fix --only tag")
         question = "Enable anyway? [y/N] "
     else:
-        print("Every %d min qmlint will keep OS, network and Docker/Podman tags correct on all "
+        print("Every %d min qmlint will keep OS, network%s and Docker/Podman tags correct on all "
               "guests,\nalso on new ones, plus tag order and colors. Environment tags (prod, "
               "test) and your own\ntags are never touched. Right now %s would change%s"
-              % (AUTOTAG_CFG["interval"], _guest_count(len(work)), ":" if work else "."))
+              % (AUTOTAG_CFG["interval"], ", node" if TAG_NODE else "", _guest_count(len(work)), ":" if work else "."))
         for g, old, new in work:
             print("  %d %s   tags: %s → %s" % (g.vmid, g.short, old or "(none)", new))
         question = "Enable auto-tagging? [y/N] "
@@ -7323,9 +7360,9 @@ def autotag_enable(guests, args):
         return 1
     try:
         st = read_autotag()
-        offline = [n for n, up in online_nodes().items() if not up]
         st.update(enabled=True, since=int(time.time()), last=None, error=None, blocked=None,
-                  nodes=sorted(set(nodes) | (set(st.get("nodes") or []) & set(offline))))
+                  # a node that was enabled by hand or is offline still has its timer
+                  nodes=sorted(set(nodes) | (set(st.get("nodes") or []) & set(cluster_nodes()))))
         write_autotag(st)
     except OSError as e:
         sys.exit("Cannot write %s: %s (cluster without quorum?)" % (autotag_path(), e))
@@ -7342,7 +7379,13 @@ def autotag_disable():
             write_autotag(dict(st, enabled=False, blocked=None, error=None))
     except OSError as e:
         sys.exit("Cannot write %s: %s (cluster without quorum?)" % (autotag_path(), e))
-    _autotag_everywhere(False)
+    gone = _autotag_everywhere(False)
+    try:
+        st = read_autotag()
+        if st:
+            write_autotag(dict(st, nodes=[n for n in st.get("nodes") or [] if n not in gone]))
+    except OSError:
+        pass
     print(paint("✓ Auto-tagging is off", OK) + " - tags and colors stay as they are.")
     return 0
 
@@ -8803,6 +8846,10 @@ CONFIG_TEMPLATE = """\
 # With name/both, tags that equal a VNet name are managed by qmlint (also removed).
 #vlan = yes
 #vnet = vlan
+# Tag every guest with the node it is on (pve01), right before the VLANs: yes or no. The tag is
+# out of date after a migration until the next 'qmlint --fix' or auto-tagging run (see below).
+# With yes, tags that equal the name of a node are managed by qmlint (also removed).
+#node = no
 # Independent guest tag sorting: prompt (default), on, auto, or off.
 #   on    report a wrong order (~), 'qmlint --fix' corrects it
 #   auto  also put existing tags into order at the end of every full run, without asking
@@ -8956,7 +9003,7 @@ def load_config(path):
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
     global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE, TAG_COLOR_MODE, TAG_SORT_MODE, TAG_VLAN
-    global TAG_VNET, VNET_HINT
+    global TAG_VNET, VNET_HINT, TAG_NODE
     if not path or not os.path.exists(path):
         return False
     cp = _cfgparser()
@@ -9058,6 +9105,11 @@ def load_config(path):
                 TAG_VNET = "no"                # as before there was a choice for VNets
         except ValueError:
             warn("[tags] vlan must be yes/no")
+    if cp.has_section("tags") and "node" in cp["tags"]:
+        try:
+            TAG_NODE = cp["tags"].getboolean("node")
+        except ValueError:
+            warn("[tags] node must be yes or no")
     for key, low, high in (("interval", 5, 1440), ("max_guests", 0, 100000),
                            ("max_percent", 0, 100)):
         value = cp["tags"].get("autotag_" + key) if cp.has_section("tags") else None
