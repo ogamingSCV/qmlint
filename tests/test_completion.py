@@ -43,7 +43,9 @@ class TestCompletion(unittest.TestCase):
         self.assertEqual(self.complete("qmlint "),
                          ["show", "explain", "accept", "unaccept", "accepted", "log", "undo",
                           "redo", "housekeeping", "config", "autotag"])
-        self.assertEqual(self.complete("qmlint config "), ["migrate"])
+        self.assertEqual(self.complete("qmlint config "),
+                         ["show", "migrate", "get", "set", "unset"])
+        self.assertEqual(self.complete("qmlint config set tags.sn"), ["tags.snapshots"])
         self.assertEqual(self.complete("qmlint un"), ["unaccept", "undo"])
 
     def test_after_fix_no_commands(self):

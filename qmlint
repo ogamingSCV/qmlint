@@ -7456,7 +7456,7 @@ def autotag_enable(guests, args):
         for g, old, new in work:
             print("  %d %s   tags: %s → %s" % (g.vmid, g.short, old or "(none)", new))
         question = "Enable auto-tagging? [y/N] "
-    if not args.yes:
+    if not args.yes and not (args._asked and not autotag_blocked(len(counted), len(guests))):
         if not tty:
             sys.exit("No terminal: 'qmlint autotag enable --yes' enables without asking.")
         if ask_key(question) != "y":
@@ -8867,8 +8867,8 @@ def run_accepted(guests):
 CONFIG_TEMPLATE = """\
 # qmlint settings - cluster-wide in /etc/pve/qmlint/qmlint.conf (/etc/qmlint.conf on hosts
 # without /etc/pve). Everything is optional; remove the '#' to use a line. Node-specific
-# values go into [node:<name>] sections (see the end). 'qmlint config' shows your settings and
-# what is new; updates never change your settings.
+# values go into [node:<name>] sections (see the end). 'qmlint config' shows all settings on one
+# screen, 'qmlint config show' what is new; updates never change your settings.
 
 [update]
 # Check GitHub for a new signed release on every run (installs only after you confirm).
@@ -9734,14 +9734,23 @@ CONFIG_ERRORS = (OSError, ValueError, UnicodeError, configparser.Error)
 
 
 def run_config(args):
-    """qmlint config [migrate]"""
+    """qmlint config [show | migrate | get | set | unset]"""
     path, tty = args.config, sys.stdin.isatty() and sys.stdout.isatty()
-    if args.targets not in ([], ["migrate"]):
-        sys.exit("Usage: qmlint config [migrate]")
+    if args.targets[:1] not in ([], ["show"], ["migrate"], ["get"], ["set"], ["unset"]) or (
+            args.targets[:1] in (["show"], ["migrate"]) and len(args.targets) > 1):
+        sys.exit("Usage: qmlint config [show | migrate | get <name> | set <name> <value> | "
+                 "unset <name>]")
     if args._updated:
         config_after_update(path, tty and not args.yes)
         return 0
     try:
+        if args.targets[:1] in (["get"], ["set"], ["unset"]):
+            return run_config_command(path, args.targets)
+        if not args.targets and tty:
+            done = run_settings(path)
+            if done is not None:
+                return done
+        args.targets = [t for t in args.targets if t != "show"]
         before, content = read_config_snapshot(path)
         if content is None:
             if not args.targets:
@@ -10141,6 +10150,1279 @@ def run_init(path, missing=False):
 
 
 # --------------------------------------------------------------------------
+# Settings: qmlint config (screen, get, set) and the setup of qmlint --init
+# --------------------------------------------------------------------------
+
+class Opt(object):
+    """One setting. choices: [(value, explanation)]; multi: several of them, comma-separated;
+    span: (lowest, highest) number; words: valid words of a list; else text, checked by 'valid'
+    (regex for each word, or for the whole text if 'one')."""
+
+    def __init__(self, sec, key, label, text="", choices=None, multi=False, span=None,
+                 words=None, valid=None, one=False, hint=""):
+        self.sec, self.key, self.label, self.text = sec, key, label, text
+        self.choices, self.multi, self.span, self.words = choices, multi, span, words
+        self.valid, self.one, self.hint = valid, one, hint
+        self.id = (sec, key)
+        self.name = "%s.%s" % (sec, key)
+
+    def norm(self, value):
+        value = value.strip()
+        if self.choices:
+            value = ", ".join(_list(value.lower())) if self.multi else value.lower()
+            names = [c for c, _ in self.choices]
+            if value not in names and "yes" in names and "no" in names:
+                value = {True: "yes", False: "no"}.get(
+                    configparser.ConfigParser.BOOLEAN_STATES.get(value), value)
+        elif self.words:
+            value = ", ".join(_list(value.lower()))
+        return value
+
+    def error(self, value):
+        """Why this value is not valid, or None."""
+        value = self.norm(value)
+        if self.choices:
+            names = [c for c, _ in self.choices]
+            if any(v not in names for v in (_list(value) or [""] if self.multi else [value])):
+                return "must be one of: " + ", ".join(names)
+        elif self.span:
+            if not value.isdigit() or not self.span[0] <= int(value) <= self.span[1]:
+                return "must be a number from %d to %d" % self.span
+        elif self.words:
+            bad = [v for v in _list(value) if v not in self.words]
+            if bad:
+                return "unknown: %s (valid: %s)" % (", ".join(bad), " ".join(self.words))
+        elif self.id == ("tags", "order"):
+            if sorted(_list(value.lower())) != sorted(TAG_CATEGORIES):
+                return "must include each once: " + ", ".join(TAG_CATEGORIES)
+        elif self.valid:
+            for v in ([value] if value else []) if self.one else _list(value):
+                if not re.fullmatch(self.valid, v):
+                    return "'%s' is not valid here%s" % (v, " (%s)" % self.hint if self.hint else "")
+        return None
+
+
+YES_NO = lambda yes, no: [("yes", yes), ("no", no)]
+_TAG = r"[A-Za-z0-9_][A-Za-z0-9_.+-]*"
+_CONTRACT = lambda oid, name: Opt(
+    "eol", oid, name, "Paid support: qmlint then uses the dates of this contract. More than one: "
+    "comma-separated in the file.", multi=True, choices=[("none", "normal support only")] + [
+        (k.split()[1], v) for k, v in CONTRACT_NAMES.items() if k.split()[0] == oid])
+OPT_GROUPS = [
+    ("Tags", [
+        Opt("tags", "vlan", "VLAN tags", "Tag guests with the VLANs set on their NICs (vlan20).",
+            YES_NO("vlan20 for a NIC with VLAN 20", "leave these tags alone")),
+        Opt("tags", "vnet", "VNet tags", "The same for NICs on an SDN VNet, here 'servers' with "
+            "VLAN 20.",
+            [("vlan", "its number: vlan20"), ("name", "its name: servers"),
+             ("both", "vlan20 and servers"), ("no", "leave these guests alone")]),
+        Opt("tags", "node", "Node tag", "Tag every guest with the node it is on. Written by "
+            "'qmlint --fix' or auto-tagging, so not right after a migration.",
+            [("no", "ignore node names, your own tags stay"),
+             ("yes", "add the tag, update it after a migration"),
+             ("remove", "take all node tags away, also your own")]),
+        Opt("tags", "snapshots", "Snapshot tag", "Tag guests that have snapshots with their number. "
+            "Only written by auto-tagging.",
+            [("no", "ignore such tags"), ("yes", "snap3 for a guest with 3 snapshots"),
+             ("remove", "take all snap<number> tags away")]),
+        Opt("tags", "sorting", "Tag order", "Put the tags of all guests into the same order. "
+            "Proxmox needs a Datacenter option for it, qmlint sets that.",
+            [("prompt", "ask on the next full run"), ("on", "report a wrong order, --fix corrects it"),
+             ("auto", "correct it on every full run without asking"), ("off", "leave the order alone")]),
+        Opt("tag_colors", "mode", "Tag colors", "Color the tags qmlint knows: OS, prod, test, "
+            "Docker, VLANs. Changes the Datacenter options of the cluster.",
+            [("prompt", "ask on the next full run"), ("auto", "keep them up to date without asking"),
+             ("off", "do not touch colors")]),
+        Opt("tag_colors", "prune_unused", "Unused colors", "Remove colors qmlint set for tags that "
+            "no guest has any more.", YES_NO("remove them", "keep them")),
+        Opt("tags", "order", "Category order", "Each once: environment, os, runtime, manual, vlan."),
+        Opt("tags", "prod", "Production tags", "Guests with one of these tags must start at boot.",
+            valid=_TAG),
+        Opt("tags", "nonprod", "Test tags", "Guests with one of these tags should not start at "
+            "boot.", valid=_TAG),
+        Opt("tags", "appliance", "Appliance tags", "Guests with one of these tags may lack the "
+            "guest agent.", valid=_TAG),
+        Opt("tags", "nested", "Nested tags", "Guests with one of these tags run VMs themselves.",
+            valid=_TAG)]),
+    ("Auto-tagging", [
+        Opt("tags", "autotag_interval", "Interval (min)", "Minutes between two runs. After a change "
+            "run 'qmlint autotag enable' again.", span=(5, 1440)),
+        Opt("tags", "autotag_max_guests", "Limit: guests", "If one run would change more guests than "
+            "BOTH limits allow, it changes nothing and qmlint tells you. 0 = ignore this one.",
+            span=(0, 100000)),
+        Opt("tags", "autotag_max_percent", "Limit: percent", "If one run would change more guests "
+            "than BOTH limits allow, it changes nothing and qmlint tells you. 0 = ignore this one.",
+            span=(0, 100))]),
+    ("Storage", []),
+    ("Checks", [
+        Opt("checks", "ignore", "Ignored checks", "Not shown as a finding, not counted, never "
+            "fixed.", words=CHECK_KEYS),
+        Opt("checks", "vnet_hint", "VNet hint", "Hint if a NIC has a VLAN set by hand although a "
+            "VNet exists for it.", YES_NO("show the hint", "no hint")),
+        Opt("cpu", "prefer", "CPU type", "What --fix sets as the CPU type.",
+            [("host", "'host' if all nodes have the same CPU, else the common level"),
+             ("level", "always the common x86-64 level, ready for other nodes later")]),
+        Opt("checks", "cache_writeback", "Writeback cache", "Storage types on which "
+            "cache=writeback is fine.", valid=r"[a-z0-9]+"),
+        Opt("snapshots", "warn_days", "Snapshot: warn", "Days after which a snapshot is optional "
+            "to remove (~).", span=(1, 3650)),
+        Opt("snapshots", "max_days", "Snapshot: too old", "Days after which a snapshot must go.",
+            span=(1, 3650)),
+        Opt("snapshots", "max_count", "Snapshots per guest", "More than this are reported (~).",
+            span=(1, 1000))]),
+    ("End of life", [
+        _CONTRACT("rhel", "RHEL"), _CONTRACT("ubuntu", "Ubuntu"), _CONTRACT("debian", "Debian"),
+        _CONTRACT("sles", "SLES"), _CONTRACT("ol", "Oracle Linux"),
+        _CONTRACT("windows", "Windows")]),
+    ("Data", [
+        Opt("collect", "ssh", "Other nodes", "How data of the other cluster nodes is read.",
+            YES_NO("over SSH (fast)", "only over the API (slower, less detail)")),
+        Opt("collect", "vm_runtime", "Docker in VMs", "How to find Docker/Podman in running Linux "
+            "VMs.",
+            [("interface", "from the agent's interface list, runs nothing in the VM"),
+             ("agent", "small read-only command through the agent"),
+             ("both", "agent, else interface"), ("no", "do not look")]),
+        Opt("completion", "group", "Completion group", "Members of this group can complete guest "
+            "names with <Tab>. Empty: only root.", valid=r"[a-z_][a-z0-9_-]*", one=True)]),
+    ("Display", [
+        Opt("display", "hide", "Hidden columns", "Columns the table never shows.",
+            words=["startup", "fw", "cd", "nic", "cpu", "machine", "node", "tag", "ostype"]),
+        Opt("display", "name_width", "Name width", "Width of the name column.", span=(8, 80))]),
+    ("Updates, backup", [
+        Opt("update", "enabled", "Update check", "Look for a new release on every run. It is only "
+            "installed after you confirm.", YES_NO("check", "do not check")),
+        Opt("update", "proxy", "Proxy", "Only for the update check.", valid=r"https?://\S+", one=True,
+            hint="http://proxy.example.com:3128"),
+        Opt("fix", "backup_days", "Keep backups (days)", "Old guest configs that --fix saved.",
+            span=(1, 36500)),
+        Opt("fix", "log_lines", "Change log lines", "The newest lines that are kept.",
+            span=(1, 10000000)),
+        Opt("unpriv", "storage", "Conversion storage", "Backup storage for 'qmlint --fix --only "
+            "unpriv'. Empty: asked on first use.", valid=r"[A-Za-z][A-Za-z0-9._-]*", one=True),
+        Opt("unpriv", "keep_days", "Keep conversions (days)", "How long a conversion backup is kept "
+            "by default.", span=(1, 3650))]),
+    ("Edit as text", []),
+]
+OPTS = dict((o.id, o) for _, opts in OPT_GROUPS for o in opts)
+MEDIA_CHOICES = [("auto", "detect it"), ("ssd", "SSD or NVMe: disks get ssd=1"),
+                 ("hdd", "spinning disks: no ssd=1")]
+PREVIEWED = set(("tags", k) for k in ("vlan", "vnet", "node", "snapshots", "order"))
+TEMPLATE_LINES = {}
+
+
+def template_line(sec, key):
+    """'#node = no' of the template, None for keys it does not have."""
+    if not TEMPLATE_LINES:
+        TEMPLATE_LINES.update(((s, k), l if l.startswith("#") else "#" + l)
+                              for s, k, _, l in template_options(CONFIG_TEMPLATE))
+    return TEMPLATE_LINES.get((sec, key))
+
+
+def default_of(opt):
+    """What qmlint uses without this setting. The template only has examples for some."""
+    if opt.id in (("update", "proxy"), ("unpriv", "storage"), ("checks", "ignore"),
+                  ("display", "hide")):
+        return ""
+    if opt.sec == "eol":
+        return "none"
+    if opt.sec == "storage" or opt.sec.startswith("node:"):
+        return "auto"
+    return opt.norm(template_line(opt.sec, opt.key).split("=", 1)[1])
+
+
+def edit_setting(text, sec, key, value):
+    """Change one setting in a config text (None = back to the default, as a comment). All other
+    lines, comments too, stay as they are. ValueError if anything else would change."""
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if (SECTION_RE.match(l) or [0, None])[1] == sec),
+                 None)
+    if start is not None:
+        end = next((i for i in range(start + 1, len(lines)) if SECTION_RE.match(lines[i])),
+                   len(lines))
+        example = next((i for i in range(start, end) if NODE_EXAMPLE_RE.match(lines[i])), end)
+        active = [i for i in range(start + 1, end) if re.match(r"\s*%s\s*=" % re.escape(key),
+                                                               lines[i])]
+        comment = [i for i in range(start + 1, example) if re.match(
+            r"#%s\s*=" % re.escape(key), lines[i])]
+    else:
+        active = comment = []
+    new = None if value is None else ("%s = %s" % (key, value)).rstrip()
+    if active:
+        i = active[0]
+        stop = i + 1                           # the value may continue on indented lines
+        while stop < end and re.match(r"\s+[^#;\s]", lines[stop]):
+            stop += 1
+        note = re.search(r"\s+[#;].*$", lines[i]) if stop == i + 1 else None
+        if new is None:
+            old = template_line(sec, key)
+            lines[i:stop] = [old] if old and not comment else []
+        else:
+            lines[i:stop] = [new + (note.group(0) if note else "")]
+    elif new is not None and comment:
+        lines[comment[0]] = new
+    elif new is not None:
+        lines = set_keys(text, sec, {key: value}).splitlines()
+    out = "\n".join(lines) + "\n"
+    want, have = _cfgparser(), _cfgparser()
+    want.read_string(text)
+    have.read_string(out)
+    want = dict((s, dict(want[s])) for s in want.sections())
+    if value is None:
+        want.get(sec, {}).pop(key, None)
+    else:
+        want.setdefault(sec, {})[key] = value.strip()
+    have = dict((s, dict(have[s])) for s in have.sections())
+    if dict((s, v) for s, v in want.items() if v) != dict((s, v) for s, v in have.items() if v):
+        raise ValueError("%s = %s cannot be stored in the config" % (key, value))
+    return out
+
+
+class ConfigEdit(object):
+    """The config file and changes to it that are not saved yet."""
+
+    def __init__(self, path):
+        self.path, self.saved = path, []
+        self.load()
+
+    def load(self):
+        self.before, self.content = read_config_snapshot(self.path)
+        self.text = (stamp_config(CONFIG_TEMPLATE) if self.content is None
+                     else self.content.decode("utf-8"))
+        cp = _cfgparser()
+        cp.read_string(self.text)
+        self.active = dict(((s, k), v) for s in cp.sections() for k, v in cp[s].items())
+        self.changed = {}                      # (section, key) -> value, None = default
+        self.new = set() if self.content is None else set(
+            (s, k) for s, k, _, _ in config_status(self.text, CONFIG_TEMPLATE)["new"])
+
+    def raw(self, sec, key):
+        return self.changed[sec, key] if (sec, key) in self.changed else self.active.get((sec, key))
+
+    def default(self, opt):
+        if opt.id == ("tags", "vnet") and self.get(OPTS["tags", "vlan"]) == "no":
+            return "no"                        # vlan = no alone means none
+        if opt.id == ("tag_colors", "mode"):   # the old name of it
+            old = (self.raw("tag_colors", "enabled") or "").strip().lower()
+            return "off" if configparser.ConfigParser.BOOLEAN_STATES.get(old) is False else "prompt"
+        return default_of(opt)
+
+    def get(self, opt):
+        value = self.raw(*opt.id)
+        return self.default(opt) if value is None else opt.norm(value)
+
+    def set(self, opt, value):
+        value = opt.norm(value)
+        self.put(opt.sec, opt.key, None if value == self.default(opt) else value)
+
+    def put(self, sec, key, value):
+        old = self.active.get((sec, key))
+        opt = OPTS.get((sec, key))
+        same = lambda v: v if v is None or not opt else opt.norm(v)
+        if same(old) == same(value):
+            self.changed.pop((sec, key), None)
+        else:
+            self.changed[sec, key] = value
+
+    def result(self):
+        text = self.text
+        for (sec, key), value in sorted(self.changed.items()):
+            text = edit_setting(text, sec, key, value)
+        return text
+
+    def describe(self):
+        """[(section, key, old, new)] of the unsaved changes, for people."""
+        out = []
+        for (sec, key), new in sorted(self.changed.items()):
+            opt = OPTS.get((sec, key))
+            default = default_of(opt) if opt else "auto" if (
+                sec == "storage" or sec.startswith("node:")) else ""
+            show = lambda v: "%s (default)" % (default or "empty") if v is None else v or "(empty)"
+            out.append((sec, key, show(self.active.get((sec, key))), show(new)))
+        return out
+
+    def save(self):
+        """Write the changes; the previous file is kept as .old."""
+        text, done = self.result(), self.describe()
+        if self.content is not None and text != self.text:
+            kept = read_config_snapshot(self.path + ".old")
+            replace_config_snapshot(self.path + ".old", kept[0], kept[1], self.content,
+                                    new_mode=stat.S_IMODE(self.before.st_mode))
+        replace_config_snapshot(self.path, self.before, self.content, text.encode("utf-8"),
+                                new_mode=0o644)
+        self.load()
+        self.saved += done
+
+
+def preview_tags(g, get):
+    """The tags of a guest with the settings get(key) returns; the OS tag stays as it is."""
+    global TAG_VLAN, TAG_VNET, TAG_NODE, TAG_SNAPSHOTS, TAG_ORDER_SUPPORTED
+    keep = TAG_VLAN, TAG_VNET, TAG_NODE, TAG_SNAPSHOTS, TAG_ORDER_SUPPORTED, TAG_ORDER[:]
+    try:
+        TAG_VLAN, TAG_VNET = get("vlan") == "yes", get("vnet")
+        TAG_NODE, TAG_SNAPSHOTS, TAG_ORDER_SUPPORTED = get("node"), get("snapshots"), True
+        order = _list(get("order").lower())
+        if sorted(order) == sorted(TAG_CATEGORIES):
+            TAG_ORDER[:] = order
+        return ";".join(normalized_tags(g, g.nxt, g.exempt, snap_tags(g))[0])
+    finally:
+        (TAG_VLAN, TAG_VNET, TAG_NODE, TAG_SNAPSHOTS, TAG_ORDER_SUPPORTED, TAG_ORDER[:]) = keep
+
+
+def preview_line(guests, edit, opt, value):
+    """'103 web01   web;vlan20 → web;pve01;vlan20' for a guest on which this option matters most."""
+    if opt.id not in PREVIEWED:
+        return ""
+
+    def tags(g, v):
+        return preview_tags(g, lambda k: v if k == opt.key else edit.get(OPTS["tags", k]))
+    best, top = None, 0
+    for g in guests[:80]:
+        n = len(set(tags(g, v) for v in ([c for c, _ in opt.choices] if opt.choices else [value])))
+        n = n * 2 + bool(parse_tags(g.nxt.get("tags")))
+        if n > top:
+            best, top = g, n
+    if best is None:
+        return ""
+    now, then = ";".join(parse_tags(best.nxt.get("tags"))), tags(best, value)
+    return "%d %s   %s" % (best.vmid, best.short, "%s → %s" % (now or "(none)", then or "(none)")
+                           if now != then else "%s   (no change)" % (now or "(none)"))
+
+
+def preview_guests():
+    """All guests from /etc/pve, without asking the guests or other nodes."""
+    try:
+        ids = sorted(int(i) for i in json.loads(_pve_text(".vmlist")).get("ids", {}))
+    except (OSError, ValueError, AttributeError):
+        return []
+    guests = _Guests()
+    return [g for g in (guests.get(i) for i in ids) if g and not g.error]
+
+
+# --- the screens: plain text rows [(text, style)], drawn by run_screen() -----------------
+
+def _wrap_rows(text, width, style="plain"):
+    return [[(l, style)] for l in textwrap.wrap(text, max(20, width))]
+
+
+def _row_len(row):
+    return sum(len(t) for t, _ in row)
+
+
+def _cut(row, width):
+    """The row cut or filled to exactly this width."""
+    out, left = [], width
+    for text, style in row:
+        if len(text) > left:
+            text = text[:max(0, left - 1)] + "…" if left else ""
+        out.append((text, style))
+        left -= len(text)
+        if left <= 0:
+            break
+    return out + ([(" " * left, "plain")] if left > 0 else [])
+
+
+def _frame(title, right, body, info, foot, w, h):
+    """Title, body (cut to the space there is), explanation, keys."""
+    w = max(20, w - 1)
+    line = [("─" * w, NA)]
+    space = max(1, w - len(title) - len(right) - 2)
+    rows = [[(" " + title, "bold"), (" " * space + right, NA)], line]
+    room = max(1, h - 4 - (len(info) + 1 if info else 0))
+    rows += body[:room] + [[]] * (room - len(body)) + [line]
+    if info:
+        rows += info + [line]
+    return [_cut(r, w) for r in rows + [[(" " + foot, NA)]]]
+
+
+def _scrolled(rows, at, room):
+    """The part of the rows around row 'at' that fits."""
+    first = min(max(0, at - room // 2), max(0, len(rows) - room))
+    return rows[first:first + room]
+
+
+NAV = {"k": "up", "j": "down", "h": "left", "l": "right"}
+
+
+class SettingsScreen(object):
+    """qmlint config: sections on the left, their options on the right."""
+    INFO = 6                                   # rows of the explanation
+
+    def __init__(self, edit, guests=(), load_storages=None):
+        self.edit, self.guests, self.load_storages = edit, guests, load_storages
+        self.groups = [(name, list(opts)) for name, opts in OPT_GROUPS]
+        self.g, self.o, self.right = 0, 0, False
+        self.mode, self.input, self.pick, self.message, self.style = None, "", 0, "", NA
+        self.marks, self.busy, self.media, self._cache = set(), False, {}, {}
+
+    # state
+    def opts(self):
+        return self.groups[self.g][1]
+
+    def group(self):
+        return self.groups[self.g][0]
+
+    def say(self, text, style=NA):
+        self.message, self.style = text, style
+
+    def rows_right(self):
+        """What can be selected on the right: actions (text) and options."""
+        extra = []
+        if self.group() == "Auto-tagging":
+            extra = ["autotag"]
+        elif self.group() == "Edit as text":
+            extra = ["editor"]
+        return extra + self.opts()
+
+    def current(self):
+        rows = self.rows_right()
+        return rows[min(self.o, len(rows) - 1)] if self.right and rows else None
+
+    # keys
+    def key(self, k):
+        """Handle a key. Returns "quit", "editor", "autotag" or None."""
+        self.message = ""
+        if self.mode:
+            return getattr(self, "_key_" + self.mode)(k)
+        k = NAV.get(k, k)
+        if k in ("up", "down", "pgup", "pgdn", "home", "end"):
+            step = {"up": -1, "down": 1, "pgup": -10, "pgdn": 10, "home": -9999, "end": 9999}[k]
+            if self.right:
+                self.o = min(max(0, self.o + step), max(0, len(self.rows_right()) - 1))
+            else:
+                self.g, self.o = min(max(0, self.g + step), len(self.groups) - 1), 0
+        elif not self.right and k in ("right", "enter"):
+            if self.group() == "Storage" and self.load_storages:
+                self.busy = True               # drawn first, then work() asks the nodes
+            elif self.rows_right():
+                self.right, self.o = True, 0
+        elif self.right and k in ("left", "esc"):
+            self.right = False
+        elif k == "/":
+            self.mode, self.input, self.pick = "search", "", 0
+        elif k == "d":
+            self.mode, self.pick = "diff", 0
+        elif k == "s":
+            if self.edit.changed:
+                self.mode, self.pick = "save", 0
+            else:
+                self.say("Nothing to save")
+        elif k == "q":
+            if not self.edit.changed:
+                return "quit"
+            self.mode = "quit"
+        elif self.right:
+            return self._key_option(k)
+
+    def _key_option(self, k):
+        cur = self.current()
+        if cur in ("autotag", "editor"):
+            if k in ("enter", "right", "space"):
+                if self.edit.changed:
+                    self.say("Save your changes first (s)", OPT)
+                    return None
+                return cur
+            return None
+        if k == "r":
+            self.edit.put(cur.sec, cur.key, None)
+        elif k == "space" and cur.choices and not cur.multi:
+            names = [c for c, _ in cur.choices]
+            now = self.edit.get(cur)
+            self.edit.set(cur, names[(names.index(now) + 1) % len(names)] if now in names
+                          else names[0])
+        elif k in ("enter", "right", "space"):
+            now = self.edit.get(cur)
+            if cur.choices and not cur.multi:
+                self.mode = "choose"
+                self.pick = next((i for i, (c, _) in enumerate(cur.choices) if c == now), 0)
+            elif cur.choices or cur.words:
+                self.mode, self.pick = "marks", 0
+                self.marks = set(_list(now)) - {"none"}
+            else:
+                self.mode, self.input = "input", now
+
+    def _key_choose(self, k):
+        opt = self.current()
+        k = NAV.get(k, k)
+        if k in ("up", "down"):
+            self.pick = (self.pick + (1 if k == "down" else -1)) % len(opt.choices)
+        elif k in ("enter", "space"):
+            self.edit.set(opt, opt.choices[self.pick][0])
+            self.mode = None
+        elif k in ("left", "esc"):
+            self.mode = None
+
+    def mark_rows(self, opt):
+        if opt.choices:
+            return [(c, t) for c, t in opt.choices if c != "none"]
+        names = dict(COLUMNS) if opt.key == "hide" else {}
+        return [(w, names.get(w) or (CHECK_INFO.get(w) or [""])[0]) for w in opt.words]
+
+    def _key_marks(self, k):
+        opt = self.current()
+        rows = self.mark_rows(opt)
+        k = NAV.get(k, k)
+        if k in ("up", "down"):
+            self.pick = (self.pick + (1 if k == "down" else -1)) % len(rows)
+        elif k == "space":
+            self.marks ^= {rows[self.pick][0]}
+        elif k == "enter":
+            self.edit.set(opt, ", ".join(w for w, _ in rows if w in self.marks) or
+                          ("none" if opt.choices else ""))
+            self.mode = None
+        elif k in ("left", "esc"):
+            self.mode = None
+
+    def _typed(self, k):
+        if k == "backspace":
+            self.input = self.input[:-1]
+        elif k == "space":
+            self.input += " "
+        elif len(k) == 1 and k.isprintable():
+            self.input += k
+
+    def _key_input(self, k):
+        opt = self.current()
+        if k == "esc":
+            self.mode = None
+        elif k == "enter":
+            why = opt.error(self.input)
+            if not why:
+                keep = dict(self.edit.changed)
+                self.edit.set(opt, self.input)
+                try:
+                    self.edit.result()
+                except ValueError as e:
+                    self.edit.changed, why = keep, str(e)
+            if why:
+                self.say(why, BAD)
+            else:
+                self.mode = None
+        else:
+            self._typed(k)
+
+    def found(self):
+        words = self.input.lower().split()
+        out = []
+        for gi, (name, opts) in enumerate(self.groups):
+            extra = 1 if name == "Auto-tagging" else 0
+            for oi, o in enumerate(opts):
+                text = " ".join([name, o.label, o.name, o.text] + [
+                    "%s %s" % c for c in o.choices or []]).lower()
+                if words and all(w in text for w in words):
+                    out.append((gi, oi + extra, o))
+        # a hit in the name before one in the explanation
+        return sorted(out, key=lambda x: not all(
+            w in (x[2].label + " " + x[2].name).lower() for w in words))
+
+    def _key_search(self, k):
+        found = self.found()
+        if k == "esc":
+            self.mode = None
+        elif k in ("up", "down"):
+            self.pick = min(max(0, self.pick + (1 if k == "down" else -1)), max(0, len(found) - 1))
+        elif k == "enter":
+            if found:
+                self.g, self.o, _ = found[min(self.pick, len(found) - 1)]
+                self.right = True
+            self.mode = None
+        else:
+            self._typed(k)
+            self.pick = 0
+
+    def _key_diff(self, k):
+        k = NAV.get(k, k)
+        if k in ("up", "down"):
+            self.pick = max(0, self.pick + (1 if k == "down" else -1))
+        elif k == "s" and self.edit.changed:
+            self.mode = "save"
+        elif k in ("esc", "left", "q", "d", "enter"):
+            self.mode = None
+
+    def save(self):
+        try:
+            n = len(self.edit.changed)
+            self.edit.save()
+            self.say("✓ Saved (%d setting%s)" % (n, "" if n == 1 else "s"), OK)
+            return True
+        except CONFIG_ERRORS as e:
+            self.say("Not saved: %s" % e, BAD)
+            return False
+
+    def _key_save(self, k):
+        if k == "y":
+            self.mode = None
+            self.save()
+        elif k in ("n", "esc", "left", "q"):
+            self.mode = None
+
+    def _key_quit(self, k):
+        if k == "y":
+            self.mode = None
+            return "quit" if self.save() else None
+        if k == "n":
+            self.edit.changed = {}
+            return "quit"
+        if k in ("esc", "left"):
+            self.mode = None
+
+    def work(self):
+        """The slow part: ask the nodes for their storages (after the screen said so)."""
+        self.busy = False
+        try:
+            opts, self.media = self.load_storages()
+        except (PveshError, OSError, ValueError) as e:
+            self.say("Cannot list the storages: %s" % e, BAD)
+            return
+        self.load_storages = None
+        self.groups[self.g] = ("Storage", opts)
+        if opts:
+            self.right, self.o = True, 0
+        else:
+            self.say("No storage for VM disks found")
+
+    # drawing
+    def value_cell(self, opt):
+        value = self.edit.get(opt)
+        if opt.sec == "storage" or opt.sec.startswith("node:"):
+            if value == "auto":
+                value = "auto (%s)" % self.media.get(opt.id, "?").split(" ")[0]
+        elif value == "":
+            value = "(empty)" if opt.id == ("completion", "group") else "-"
+        return value
+
+    def right_rows(self, width):
+        """(rows, selected row) of the right column."""
+        if self.mode == "search":
+            found, rows = self.found(), [[("Search: ", "bold"), (self.input + "_", "plain")], []]
+            for i, (gi, _, o) in enumerate(found):
+                rows.append([("▸ " if i == self.pick else "  ", "bold"),
+                             ("%-24s" % o.label, "sel" if i == self.pick else "plain"),
+                             ("  " + self.groups[gi][0], NA)])
+            if self.input and not found:
+                rows.append([("  nothing found", NA)])
+            return rows, self.pick + 2
+        cur = self.current()
+        if self.mode == "choose":
+            rows = [[(cur.label, "bold")], []]
+            now = self.edit.get(cur)
+            for i, (c, text) in enumerate(cur.choices):
+                rows.append([("  (•) " if i == self.pick else "  ( ) ", "bold"),
+                             ("%-10s" % c, "sel" if i == self.pick else "plain"),
+                             ("  " + text, NA), ("  (now)" if c == now else "", OK)])
+            return rows, self.pick + 2
+        if self.mode == "marks":
+            rows = [[(cur.label, "bold")], []]
+            for i, (w, text) in enumerate(self.mark_rows(cur)):
+                rows.append([("  [x] " if w in self.marks else "  [ ] ", "bold"),
+                             ("%-13s" % w, "sel" if i == self.pick else "plain"), ("  " + text, NA)])
+            return rows, self.pick + 2
+        if self.mode == "input":
+            span = " (%d-%d)" % cur.span if cur.span else ""
+            shown = self.input[-(max(10, width - len(cur.label + span) - 4)):]
+            return [[("%s%s: " % (cur.label, span), "bold"), (shown + "_", "plain")]], 0
+        rows = []
+        for i, o in enumerate(self.rows_right()):
+            sel = self.right and i == self.o
+            mark, style = ("▸ " if sel else "  ", "bold"), "sel" if sel else "plain"
+            if o == "autotag":
+                on = read_autotag().get("enabled")
+                rows.append([mark, ("%-24s" % "Auto-tagging", style),
+                             ("on" if on else "off", OK if on else "plain"),
+                             ("   Enter turns it %s" % ("off" if on else "on"), NA)])
+            elif o == "editor":
+                rows.append([mark, ("Open the config file in an editor", style)])
+            else:
+                own = self.edit.raw(*o.id) is not None
+                note = ("changed", OPT) if o.id in self.edit.changed else \
+                    ("new", OK) if o.id in self.edit.new else ("", NA)
+                rows.append([mark, ("%-24s" % o.label, style),
+                             (trunc(self.value_cell(o), max(8, width - 37)), "bold" if own else "plain"),
+                             ("  " + note[0], note[1])])
+        if self.busy:
+            rows = [[("Asking all nodes for their storages…", OPT)]]
+        elif self.group() == "Storage" and not self.opts():
+            rows = [[("SSD or HDD for each storage. Enter lists them.", NA)]]
+        return rows, self.o
+
+    def info_rows(self, width):
+        if self.message:
+            return _wrap_rows(self.message, width, self.style)
+        if self.busy:
+            return []
+        cur = self.current()
+        if self.mode == "search":
+            return [[("Type a part of the name or explanation, e.g. 'snap' or 'proxy'", NA)]]
+        if cur == "autotag":
+            return _wrap_rows("Keeps the tags of all guests correct in the background, also on new "
+                              "guests. Enter shows what would change and asks, before anything is "
+                              "turned on.", width)
+        if cur == "editor":
+            return _wrap_rows("For everything that is not here: single colors, names of OS tags, "
+                              "own end-of-life dates, settings of one node. The file is checked "
+                              "before it is saved.", width)
+        if not cur:
+            if not self.opts() or self.group() == "Storage":
+                return []
+            own = [o.label for o in self.opts() if self.edit.raw(*o.id) is not None]
+            return _wrap_rows("Changed from the default: " + ", ".join(own) if own else
+                              "All at their default", width, NA)
+        if cur.sec == "storage" or cur.sec.startswith("node:"):
+            return _wrap_rows("%s %s: %s" % ("Shared storage" if cur.sec == "storage" else
+                                             "Local storage of " + cur.sec[5:], cur.key,
+                                             self.media.get(cur.id, "?")), width)
+        rows = _wrap_rows(cur.text, width)
+        value = cur.choices[self.pick][0] if self.mode == "choose" else self.edit.get(cur)
+        if self.mode != "input":
+            what = dict(cur.choices or []).get(value)
+            if what and self.mode != "choose":
+                rows += [[(value, "bold"), ("   " + what, "plain")]]
+            state = (cur.id, value, tuple(sorted(self.edit.changed.items(), key=str)))
+            if state not in self._cache:
+                self._cache[state] = preview_line(self.guests, self.edit, cur, value)
+            if self._cache[state]:
+                rows += [[("Preview  ", NA), (self._cache[state], "plain")]]
+        here = "%s.%s" % cur.id
+        if self.edit.raw("node:" + local_node(), here) is not None:
+            rows += [[("This node uses its own value: %s ([node:%s] %s)" % (
+                self.edit.raw("node:" + local_node(), here), local_node(), here), OPT)]]
+        return rows + [[("Default: %s%s   In the file: [%s] %s" % (
+            self.edit.default(cur) or "-", " (r resets)" if self.edit.raw(*cur.id) is not None and
+            not self.mode else "", cur.sec, cur.key), NA)]]
+
+    def foot(self):
+        keys = {"choose": "↑↓ choose   Enter take it   Esc back",
+                "marks": "↑↓ move   Space mark   Enter take it   Esc back",
+                "input": "Enter take it   Esc back", "search": "↑↓ move   Enter go there   Esc back",
+                "diff": "↑↓ scroll   s save   Esc back", "save": "y save   n back",
+                "quit": "Save changes?   y yes   n no   Esc back"}.get(self.mode)
+        if not keys:
+            keys = ("↑↓ move  Space change  Enter open  ← back" if self.right
+                    else "↑↓ move  → open") + "  / search  d diff  s save  q quit"
+        return keys
+
+    def corner(self):
+        n = len(self.edit.changed)
+        return "● %d change%s not saved" % (n, "" if n == 1 else "s") if n else self.edit.path
+
+    def rows(self, w, h):
+        width = max(20, w - 3)
+        if self.mode in ("diff", "save", "quit"):
+            body = diff_rows(self.edit)
+            room = max(1, h - 4)
+            self.pick = min(self.pick, max(0, len(body) - room))
+            return _frame("qmlint settings", self.corner(), body[self.pick:], [], self.foot(), w, h)
+        info = [[(" ", "plain")] + r for r in self.info_rows(width)]
+        info = (info + [[]] * self.INFO)[:max(self.INFO if h > 18 else 2, min(len(info), h // 3))]
+        room = max(1, h - 5 - len(info))
+        names = [[(" ", "plain"), ("▸ " if i == self.g else "  ", "bold"),
+                  ("%-17s" % n, "sel" if i == self.g and not self.right else
+                   "bold" if i == self.g else "plain")] for i, (n, _) in enumerate(self.groups)]
+        left = 22
+        if w < 80:                             # one column at a time
+            if not self.right and self.mode != "search":
+                body = _scrolled(names, self.g, room)
+            else:
+                rows, at = self.right_rows(width)
+                body = [[(" ", "plain")] + r for r in _scrolled(rows, at, room)]
+        else:
+            rows, at = self.right_rows(width - left)
+            rows, names = _scrolled(rows, at, room), _scrolled(names, self.g, room)
+            body = [_cut(names[i] if i < len(names) else [], left) +
+                    (rows[i] if i < len(rows) else []) for i in range(max(len(rows), len(names)))]
+        return _frame("qmlint settings", self.corner(), body, info, self.foot(), w, h)
+
+
+def diff_rows(edit):
+    if not edit.changed:
+        return [[(" No changes", NA)]]
+    rows, last = [], None
+    for sec, key, old, new in edit.describe():
+        if sec != last:
+            rows += ([[]] if last else []) + [[(" [%s]" % sec, "bold")]]
+            last = sec
+        rows += [[(" - %s = %s" % (key, old), BAD)], [(" + %s = %s" % (key, new), OK)]]
+    return rows
+
+
+class SetupScreen(object):
+    """qmlint --init: the most important options, one question per page. What is preselected is
+    the value in use, so Enter all the way changes nothing."""
+
+    def __init__(self, edit, guests, storages, media, autotag, sdn, rhel, cpus_differ):
+        self.edit, self.guests, self.media = edit, guests, media
+        self.all_storages = storages
+        self.auto_now = self.auto = bool(autotag)
+        self.at, self.pick, self.show_all, self.saved = 0, 0, False, False
+        self.message = ""
+        o = lambda sec, key: OPTS[sec, key]
+        self.steps = [("storage", "Which storages are SSD, which are HDD?")] if storages else []
+        self.steps += [(o("tags", "vlan"), "Tag guests with their VLANs?")]
+        if sdn:
+            self.steps += [(o("tags", "vnet"), "How to tag guests on an SDN VNet?")]
+        self.steps += [(o("tags", "node"), "Tag guests with the node they are on?"),
+                       (o("tags", "snapshots"), "Tag guests with their number of snapshots?"),
+                       (o("tags", "sorting"), "Keep the tags of all guests in the same order?"),
+                       (o("tag_colors", "mode"), "Set colors for the tags?")]
+        if rhel:
+            self.steps += [(o("eol", "rhel"), "Do you have extended support for RHEL?")]
+        if cpus_differ:
+            self.steps += [(o("cpu", "prefer"), "Which CPU type should --fix set?")]
+        self.steps += [("autotag", "Keep the tags correct in the background?"),
+                       ("summary", "Save these settings?")]
+        self.enter()
+
+    def shown(self):
+        """The storages to ask about: not detected, or set by hand."""
+        return [o for o in self.all_storages if self.show_all or self.edit.get(o) != "auto"
+                or o.id in self.edit.active or self.media.get(o.id, "").startswith("unknown")]
+
+    def choices(self):
+        what = self.steps[self.at][0]
+        if what == "autotag":
+            return [("off", "tags change only with 'qmlint --fix'"),
+                    ("on", "every %s min on all guests, also new ones" % self.edit.get(
+                        OPTS["tags", "autotag_interval"]))]
+        out = list(what.choices)
+        now = self.edit.get(what)
+        return out if now in [c for c, _ in out] else out + [(now, "as in the config")]
+
+    def recommended(self):
+        what = self.steps[self.at][0]
+        if what == "autotag":
+            return "on" if any(self.edit.get(OPTS["tags", k]) != "no"
+                               for k in ("node", "snapshots")) else None
+        return {("tags", "sorting"): "auto", ("tag_colors", "mode"): "auto"}.get(what.id)
+
+    def value(self):
+        what = self.steps[self.at][0]
+        return ("on" if self.auto else "off") if what == "autotag" else self.edit.get(what)
+
+    def enter(self):
+        what = self.steps[self.at][0]
+        self.pick = 0
+        if what not in ("storage", "summary"):
+            self.pick = [c for c, _ in self.choices()].index(self.value())
+
+    def key(self, k):
+        """Returns "saved", "quit" or None."""
+        what, self.message = self.steps[self.at][0], ""
+        k = NAV.get(k, k)
+        if what == "summary":
+            if k in ("up", "down"):
+                self.pick = max(0, self.pick + (1 if k == "down" else -1))
+            elif k == "enter":
+                self.message = "y saves, q quits without saving"
+            elif k == "y":
+                try:
+                    self.edit.save()
+                    return "saved"
+                except CONFIG_ERRORS as e:
+                    self.message = "Not saved: %s" % e
+            elif k in ("left", "backspace", "esc") and self.at:
+                self.at -= 1
+                self.enter()
+            elif k in ("n", "q"):
+                return "quit"
+            return None
+        if k in ("enter", "right"):
+            self.at += 1
+            self.enter()
+        elif k in ("left", "backspace"):
+            if self.at:
+                self.at -= 1
+                self.enter()
+        elif k == "esc":
+            self.at = len(self.steps) - 1
+            self.enter()
+        elif what == "storage":
+            rows = self.shown()
+            if k == "a":
+                self.show_all, self.pick = not self.show_all, 0
+            elif k in ("up", "down"):
+                self.pick = min(max(0, self.pick + (1 if k == "down" else -1)),
+                                max(0, len(rows) - 1))
+            elif k == "space" and rows:
+                names = [c for c, _ in MEDIA_CHOICES]
+                now = self.edit.get(rows[self.pick])
+                self.edit.set(rows[self.pick], names[(names.index(now) + 1) % 3]
+                              if now in names else "auto")
+        elif k in ("up", "down", "space"):
+            choices = self.choices()
+            self.pick = (self.pick + (-1 if k == "up" else 1)) % len(choices)
+            if what == "autotag":
+                self.auto = choices[self.pick][0] == "on"
+            else:
+                self.edit.set(what, choices[self.pick][0])
+        return None
+
+    def body(self, width, room):
+        what, title = self.steps[self.at]
+        rows = [[(" " + title, "bold")], []]
+        if what == "storage":
+            shown = self.shown()
+            for i, o in enumerate(shown):
+                sel = i == self.pick
+                name = o.label
+                rows.append([("  ▸ " if sel else "    ", "bold"),
+                             ("%-26s" % trunc(name, 26), "sel" if sel else "plain"),
+                             ("  %-5s" % self.edit.get(o), "bold"),
+                             ("  " + self.media.get(o.id, "?"), NA)])
+            rest = len(self.all_storages) - len(shown)
+            if not shown:
+                rows.append([("  ✓ All storages were detected", OK)])
+            if rest:
+                rows += [[], [("  %d detected automatically (a shows them)" % rest, NA)]]
+            return _scrolled(rows, self.pick + 2, room)
+        if what == "summary":
+            changes = self.edit.describe()
+            wide = max([len("%s.%s" % c[:2]) for c in changes] + [0])
+            rows += [[("   %-*s  " % (wide, "%s.%s" % (sec, key)), "bold"), (old + " → ", NA),
+                      (new, OK)] for sec, key, old, new in changes] or [
+                [("   Everything stays at the %s" % (
+                    "current values" if self.edit.content is not None else "defaults"), "plain")]]
+            if self.auto != self.auto_now:
+                rows += [[], [("   Then auto-tagging is turned %s" % ("on" if self.auto else "off"),
+                               "bold")]]
+            self.pick = min(self.pick, max(0, len(rows) - room))
+            return rows[self.pick:]
+        best, default = self.recommended(), "off" if what == "autotag" else self.edit.default(what)
+        for i, (c, text) in enumerate(self.choices()):
+            note = "  recommended" if c == best else "  default" if c == default else ""
+            rows.append([("   (•) " if i == self.pick else "   ( ) ", "bold"),
+                         ("%-12s" % c, "sel" if i == self.pick else "plain"), (" " + text, "plain"),
+                         (note, OK if c == best else NA)])
+        return rows
+
+    def info(self, width):
+        what = self.steps[self.at][0]
+        if self.message:
+            return _wrap_rows(self.message, width, BAD)
+        if what == "storage":
+            return _wrap_rows("qmlint sets ssd=1 on disks of SSD storages. It cannot see what is "
+                              "behind SAN, NFS or CIFS.", width, NA)
+        if what == "autotag":
+            return _wrap_rows("A systemd timer keeps OS, network%s and Docker/Podman tags, their "
+                              "order and colors correct. Environment and own tags stay. If a run "
+                              "would change unusually many guests, it changes nothing." % "".join(
+                                  ", " + n for n, k in (("node", "node"), ("snapshot", "snapshots"))
+                                  if self.edit.get(OPTS["tags", k]) == "yes"), width, NA)
+        if what == "summary":
+            return _wrap_rows("Everything can be changed later with 'qmlint config'.", width, NA)
+        rows = _wrap_rows(what.text, width, NA)
+        line = preview_line(self.guests, self.edit, what, self.edit.get(what))
+        if line:
+            rows += [[], [("Preview  ", NA), (line, "plain")]]
+        if what.id == ("tags", "snapshots") and self.edit.get(what) != "no":
+            rows += [[("Needs auto-tagging, asked at the end.", OPT)]]
+        return rows
+
+    def rows(self, w, h):
+        what, width = self.steps[self.at][0], max(20, w - 3)
+        info = [[(" ", "plain")] + r for r in self.info(width)][:max(2, h // 3)]
+        info += [[]] * ((5 if h > 18 else 2) - len(info))
+        foot = {"storage": "↑↓ move   Space change   Enter next   Esc skip the rest",
+                "summary": "y save   ← back   q quit without saving"}.get(
+                    what, "↑↓ choose   Enter next   ← back   Esc skip the rest")
+        return _frame("qmlint setup", "%d of %d" % (self.at + 1, len(self.steps)),
+                      self.body(width, max(1, h - 5 - len(info))), info, foot, w, h)
+
+
+ASCII_ART = str.maketrans({"─": "-", "▸": ">", "•": "*", "→": ">", "←": "<", "↑": "^", "↓": "v",
+                           "…": ".", "✓": "+", "●": "*"})
+
+
+def run_screen(screen):
+    """Draw screen.rows(width, height) and hand it the keys until it returns something. None if
+    this terminal cannot do it."""
+    try:
+        import curses
+        import locale
+    except ImportError:
+        return None
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    if locale.nl_langinfo(locale.CODESET).upper() not in ("UTF-8", "UTF8"):
+        try:                                   # root often has LANG=C, the terminal is UTF-8
+            locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
+        except locale.Error:
+            pass
+    plain = locale.nl_langinfo(locale.CODESET).upper() not in ("UTF-8", "UTF8")
+    for term in (os.environ.get("TERM") or "dumb", "xterm-256color", "xterm"):
+        try:                                   # new terminals are unknown on older systems
+            curses.setupterm(term)
+            os.environ["TERM"] = term
+            break
+        except curses.error:
+            continue
+    else:
+        return None
+    if not curses.tigetstr("cup"):
+        return None
+    names = {"\n": "enter", "\r": "enter", "\x1b": "esc", " ": "space", "\x7f": "backspace",
+             "\b": "backspace", curses.KEY_UP: "up", curses.KEY_DOWN: "down",
+             curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right", curses.KEY_ENTER: "enter",
+             curses.KEY_BACKSPACE: "backspace", curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn",
+             curses.KEY_HOME: "home", curses.KEY_END: "end"}
+
+    def loop(win):
+        styles = {"bold": curses.A_BOLD, "sel": curses.A_REVERSE, "plain": curses.A_NORMAL}
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if curses.has_colors():
+            curses.use_default_colors()        # else white on black, also on light terminals
+        if USE_COLOR and curses.has_colors():
+            for i, (style, color) in enumerate((
+                    (NA, curses.COLOR_BLUE), (OK, curses.COLOR_GREEN), (OPT, curses.COLOR_YELLOW),
+                    (BAD, curses.COLOR_RED)), 1):
+                curses.init_pair(i, color, -1)
+                styles[style] = curses.color_pair(i)
+        lost = 0
+        while True:
+            h, w = win.getmaxyx()
+            win.erase()
+            for y, row in enumerate(screen.rows(w, h)[:h]):
+                x = 0
+                for text, style in row:
+                    try:
+                        win.addstr(y, x, text.translate(ASCII_ART) if plain else text,
+                                   styles.get(style, 0))
+                    except curses.error:       # window smaller than a moment ago
+                        break
+                    x += len(text)
+            win.refresh()
+            if getattr(screen, "busy", False):
+                screen.work()
+                curses.flushinp()
+                continue
+            try:
+                k = win.get_wch()
+                lost = 0
+            except curses.error:               # no input any more
+                lost += 1
+                if lost > 20:
+                    return "quit"
+                continue
+            k = names.get(k, k)
+            if isinstance(k, str):
+                done = screen.key(k)
+                if done:
+                    return done
+    return curses.wrapper(loop)
+
+
+def storage_options(rows):
+    """init_rows() as options and {option id: "ssd (zpool rpool)"}."""
+    opts, media = [], {}
+    for r in rows:
+        sec = "node:" + r["node"] if r["node"] else "storage"
+        o = Opt(sec, r["sid"], r["sid"] + ("@" + r["node"] if r["node"] else ""),
+                choices=MEDIA_CHOICES)
+        opts.append(o)
+        media[o.id] = ("%s (%s)" % (r["media"], r["how"]) if r.get("how") and
+                       r["media"] != "unknown" or r.get("offline") else
+                       "%s (%s)" % (r["media"], r["type"]))
+        general = STORAGE_MEDIA.get(r["sid"])
+        if r["node"] and general:              # [storage] applies to every node
+            media[o.id] = "%s ([storage] of the config)" % general
+    return opts, media
+
+
+def print_saved(saved, path):
+    for sec, key, old, new in saved:
+        print("  [%s] %s: %s → %s" % (sec, key, old, new))
+    keys = set((s, k) for s, k, _, _ in saved)
+    on = read_autotag().get("enabled")
+    if ("tags", "autotag_interval") in keys and on:
+        print(paint("The new interval: run 'qmlint autotag enable' again, so all nodes get it", OPT))
+    if keys & {("tags", "node"), ("tags", "snapshots")}:
+        print("The tags change with %s" % (
+            "the next auto-tagging run, or now with 'qmlint autotag run'" if on else
+            "'qmlint autotag run' - or turn on auto-tagging: 'qmlint autotag enable'"))
+
+
+def _own_command(*argv):
+    sys.stdout.flush()
+    return subprocess.run([sys.executable, self_path()] + list(argv)).returncode
+
+
+def edit_as_text(path):
+    """The config in $EDITOR: a copy, checked before it replaces the file."""
+    before, content = read_config_snapshot(path)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or next(
+        (e for e in ("sensible-editor", "nano", "vi") if shutil.which(e)), None)
+    if not editor:
+        print("No editor found. The file: %s" % path)
+        return
+    fd, tmp = tempfile.mkstemp(prefix="qmlint-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content if content is not None else stamp_config(CONFIG_TEMPLATE).encode("utf-8"))
+        while True:
+            subprocess.run(shlex.split(editor) + [tmp])
+            with open(tmp, "rb") as f:
+                new = f.read()
+            if new == content:
+                print("No changes.")
+                return
+            try:
+                cp = _cfgparser()
+                cp.read_string(new.decode("utf-8"))
+                break
+            except (UnicodeError, configparser.Error) as e:
+                print(paint("The file has an error: %s" % e, BAD))
+                if read_key("[E]dit again / [d]iscard your changes: ", "ed", "e") == "d":
+                    return
+        if replace_config_snapshot(path, before, content, new, new_mode=0o644):
+            print(paint("✓ Saved %s" % path, OK))
+    finally:
+        os.unlink(tmp)
+
+
+def run_settings(path):
+    """qmlint config in a terminal. None if the terminal cannot show it."""
+    edit = ConfigEdit(path)
+    screen = SettingsScreen(edit, preview_guests(), lambda: storage_options(init_rows()))
+    try:
+        while True:
+            what = run_screen(screen)
+            if what is None:
+                return None
+            if what == "quit":
+                break
+            if what == "autotag":
+                print()
+                if not read_autotag().get("enabled"):
+                    _own_command("autotag", "enable", "--config", path)
+                elif ask_key("Turn auto-tagging off on all nodes? [y/N] ") == "y":
+                    _own_command("autotag", "disable", "--config", path)
+            else:
+                try:
+                    edit_as_text(path)
+                except CONFIG_ERRORS as e:
+                    print(paint("Not saved: %s" % e, BAD))
+            read_key("\nEnter goes back to the settings ", " ", " ")
+            edit.load()
+    except KeyboardInterrupt:
+        if edit.changed:
+            print("Not saved: %d change(s)" % len(edit.changed))
+    if edit.saved:
+        print(paint("✓ Saved %s" % path, OK))
+        print_saved(edit.saved, path)
+    return 0
+
+
+def run_setup(path, args):
+    """qmlint --init in a terminal: the questions, then save. None if it cannot show them."""
+    edit = ConfigEdit(path)
+    first = edit.content is None
+    print("Reading the cluster…")
+    try:
+        opts, media = storage_options(init_rows())
+    except (PveshError, OSError, ValueError) as e:
+        print(paint("Cannot list the storages (%s)" % e, OPT))
+        opts, media = [], {}
+    guests = []
+    try:
+        vms, _, probe = gather(args, select=lambda g: g)
+        guests = [g for g in list(vms) + list(getattr(probe, "cts", [])) if not g.error]
+    except (PveshError, OSError, ValueError, KeyError):
+        guests = preview_guests()
+    rhel = any((g.detected or {}).get("id") == "rhel" or tag_os(g.tags)[0] == "rhel" for g in guests)
+    screen = SetupScreen(edit, guests, opts, media, read_autotag().get("enabled"), bool(sdn_vnets()),
+                         rhel or edit.raw("eol", "rhel") is not None,
+                         len(NODE_CPUS) > 1 and nodes_same_cpu(NODE_CPUS) is False)
+    try:
+        what = run_screen(screen)
+    except KeyboardInterrupt:
+        what = "quit"
+    if what is None:
+        return None
+    if what == "quit":
+        print("Nothing changed.%s" % (" Run it again with 'qmlint --init'." if first else ""))
+        return 1
+    print(paint("✓ %s %s" % ("Created" if first else "Saved", path), OK))
+    if edit.saved and not (screen.auto and not screen.auto_now):
+        print_saved(edit.saved, path)
+    if screen.auto != screen.auto_now:
+        print()
+        _own_command("autotag", "enable" if screen.auto else "disable", "--config", path,
+                     *(["--_asked"] if screen.auto else []))
+    print("\nChange anything later: qmlint config   ·   Start: qmlint")
+    return 0
+
+
+# --- qmlint config get / set ---------------------------------------------------------
+
+def setting_id(name):
+    """'tags.node' or 'node:pve01.local-zfs' -> (section, key)"""
+    sec, dot, key = name.partition(".")
+    if not dot or not sec or not key:
+        sys.exit("'%s': use <section>.<option>, e.g. tags.node" % name)
+    return sec, key
+
+
+def setting_error(sec, key, value):
+    """(value to store, None) or (None, why not)"""
+    free = {"storage": r"ssd|hdd|unknown", "tag_colors": r"#?[0-9A-Fa-f]{6}:#?[0-9A-Fa-f]{6}",
+            "tag_format": r".+", "tag_windows": r".+"}
+    if sec.lower().startswith("node:"):
+        if "." in key:
+            inner = key.partition(".")
+            return ((None, "not a setting for one node") if inner[0] == "storage" else
+                    setting_error(inner[0], inner[2], value))
+        sec = "storage"
+    opt = OPTS.get((sec, key))
+    if opt:
+        why = opt.error(value)
+        return (None, why) if why else (opt.norm(value), None)
+    if sec == "eol" and ":" in key:
+        return (value, None) if re.fullmatch(r"\d{4}-\d\d-\d\d", value) else (
+            None, "must be a date: YYYY-MM-DD")
+    if sec in free:
+        return (value, None) if re.fullmatch(free[sec], value) else (
+            None, "must be " + {"storage": "ssd or hdd", "tag_colors": "RRGGBB:RRGGBB"}.get(
+                sec, "a name"))
+    near = difflib.get_close_matches("%s.%s" % (sec, key), [o.name for o in OPTS.values()], 1)
+    return None, "qmlint does not know this option%s" % (
+        " - did you mean %s?" % near[0] if near else "")
+
+
+def run_config_command(path, words):
+    """config get NAME | set NAME VALUE | unset NAME"""
+    word, rest = words[0], words[1:]
+    if not rest or (word == "set") != (len(rest) > 1):
+        sys.exit("Usage: qmlint config get <name> | set <name> <value> | unset <name>   "
+                 "(e.g. qmlint config set tags.node yes)")
+    sec, key = setting_id(rest[0])
+    edit, opt = ConfigEdit(path), OPTS.get(setting_id(rest[0]))
+    if word == "get":
+        value = edit.raw(sec, key)
+        if value is None and not opt:
+            sys.exit("%s is not set" % rest[0])
+        print(edit.get(opt) if opt else value)
+        return 0
+    value = None
+    if word == "set":
+        value, why = setting_error(sec, key, " ".join(rest[1:]))
+        if why:
+            sys.exit("%s: %s" % (rest[0], why))
+    old = edit.raw(sec, key)
+    if value == old:
+        print("%s: unchanged" % rest[0])
+        return 0
+    edit.changed[sec, key] = value             # also if it is the default: it was asked for
+    edit.save()
+    print(paint("✓ Saved %s" % path, OK))
+    print_saved(edit.saved, path)
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Signed self-update
 # --------------------------------------------------------------------------
 
@@ -10348,7 +11630,9 @@ _qmlint() {
       fi
       [[ $npos -gt 1 ]] && return ;;
     accepted|housekeeping) return ;;
-    config) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "migrate" -- "$cur") ); return ;;
+    config) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "show migrate get set unset" -- "$cur") )
+            [[ $npos -eq 1 && " get set unset " == *" $prev "* ]] && COMPREPLY=( $(compgen -W "$(qmlint --_complete settings 2>/dev/null)" -- "$cur") )
+            return ;;
     autotag) [[ $npos -eq 0 ]] && COMPREPLY=( $(compgen -W "status enable disable run" -- "$cur") ); return ;;
     undo|redo) [[ $npos -eq 0 ]] && words="last $(qmlint --_complete runs 2>/dev/null)" ;;
     "")
@@ -10385,6 +11669,8 @@ def complete_words(kind):
         return CHECK_KEYS
     if kind == "commands":
         return [c for c, _ in COMMANDS]
+    if kind == "settings":
+        return [o.name for _, opts in OPT_GROUPS for o in opts]
     if kind == "options":
         out = []
         for c in [None] + [c for c, _ in COMMANDS]:
@@ -10486,7 +11772,7 @@ COMMANDS = [
     ("undo", "revert qmlint changes: the last run, a run, a guest, one key"),
     ("redo", "re-apply what undo reverted"),
     ("housekeeping", "scheduled deletions of conversion backups: what is planned, run what is due"),
-    ("config", "your settings and what is new; 'config migrate' renews the file, keeps settings"),
+    ("config", "all settings on one screen; for scripts: config show, get, set, unset"),
     ("autotag", "keep guest tags and colors correct in the background: status, enable, disable, run"),
 ]
 COMMAND_NAMES = [c for c, _ in COMMANDS]
@@ -10575,8 +11861,8 @@ def _grp_common(ap, setup=False):
     g = ap.add_argument_group("Setup and updates" if setup else "General")
     if setup:
         g.add_argument("--init", action="store_true",
-                       help="interactive setup: SSD/HDD of the storages of all nodes, "
-                            "writes the cluster config")
+                       help="setup: the most important settings as questions, writes the "
+                            "cluster config (all settings: 'qmlint config')")
         g.add_argument("--missing", action="store_true",
                        help="with --init: only ask what is neither detected nor configured")
         g.add_argument("--print-config", action="store_true",
@@ -10701,16 +11987,22 @@ def build_parser(command):
                 epilog="Examples:\n  qmlint housekeeping\n"
                        "  journalctl -t qmlint                 what the timer did")
     elif command == "config":
-        ap = mk(prog="qmlint config", usage="qmlint config [migrate] [options]",
-                description="Without argument: your settings, options this version adds, "
-                            "explanations that changed, and options qmlint does not know. Changes "
-                            "nothing.\nmigrate: writes the config anew from the template of this "
+        ap = mk(prog="qmlint config", usage="qmlint config [show|migrate|get|set|unset] [options]",
+                description="Without argument: all settings on one screen, with explanation and "
+                            "preview. Nothing is written before you save.\n"
+                            "show: your settings, options this version adds, "
+                            "explanations that changed, and options qmlint does not know (also "
+                            "without a terminal).\nget, set, unset: one option, for scripts. Values "
+                            "are checked; 'set' to the value it already has writes nothing.\n"
+                            "migrate: writes the config anew from the template of this "
                             "version with your settings filled in, after showing what changes. "
                             "The old file is kept as qmlint.conf.old. Comments you wrote yourself "
                             "may be removed.\nqmlint offers the same after an update.",
-                epilog="Examples:\n  qmlint config\n  qmlint config migrate")
+                epilog="Examples:\n  qmlint config\n  qmlint config set tags.node yes\n"
+                       "  qmlint config set node:pve01.local-zfs ssd\n  qmlint config migrate")
         g = ap.add_argument_group("Arguments")
-        g.add_argument("targets", nargs="*", metavar="migrate", help="renew the config file")
+        g.add_argument("targets", nargs="*", metavar="command", help="show, migrate, get <name>, "
+                       "set <name> <value>, unset <name>")
         g.add_argument("--yes", action="store_true", help="migrate without asking")
         g.add_argument("--_updated", action="store_true", help=argparse.SUPPRESS)
     elif command == "autotag":
@@ -10733,6 +12025,7 @@ def build_parser(command):
                        help="default: status")
         g.add_argument("--yes", action="store_true", help="enable without asking")
         g.add_argument("--_timer", action="store_true", help=argparse.SUPPRESS)
+        g.add_argument("--_asked", action="store_true", help=argparse.SUPPRESS)
         g.add_argument("--_local", action="store_true", help=argparse.SUPPRESS)
     else:                                                       # undo / redo
         undo = command == "undo"
@@ -10833,6 +12126,14 @@ def main():
     if args.init:
         if not shutil.which("pvesh"):
             sys.exit("pvesh not found - run this on a Proxmox VE node.")
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        if tty and not (args.missing and os.path.exists(args.config)):
+            try:
+                done = run_setup(args.config, args)
+            except CONFIG_ERRORS as exc:
+                sys.exit("Config error in %s: %s" % (args.config, exc))
+            if done is not None:
+                sys.exit(done)
         run_init(args.config, missing=args.missing)
         return
     if args.update:

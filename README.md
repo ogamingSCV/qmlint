@@ -26,11 +26,10 @@ release, **verifies its signature**, installs `/usr/local/sbin/qmlint` and adds 
 completion (`qmlint <Tab>` lists the commands, `--only <Tab>` the fix categories, also in
 comma lists; qmlint refreshes the completion file itself after updates). Guest names for
 `sudo qmlint <Tab>` come from `/var/cache/qmlint/names` (your user cannot read `/etc/pve`),
-which every run writes as root:sudo 0640 - group via `[completion] group`. It then runs a short onboarding (`qmlint --init --missing`): it asks only about
-storages it cannot detect as SSD or HDD (SAN/FC/iSCSI LUNs, NFS, directories) and that are
-not configured yet. The settings are cluster-wide (`/etc/pve/qmlint/qmlint.conf`), so on the
-second and third node there is usually nothing left to ask. Running `setup.sh` again updates
-qmlint and keeps the settings; `qmlint --init` goes through all storages of all nodes again.
+which every run writes as root:sudo 0640 - group via `[completion] group`. On the first node it then starts the [setup](#setup): the most important settings as
+questions. The settings are cluster-wide (`/etc/pve/qmlint/qmlint.conf`), so on the second and
+third node it only asks about storages it cannot detect as SSD or HDD, usually none. Running
+`setup.sh` again updates qmlint and keeps the settings; `qmlint --init` starts the setup again.
 
 Requirements: Proxmox VE 7+ (Python 3 and OpenSSH are part of every installation).
 
@@ -52,7 +51,8 @@ qmlint accepted                 # list exceptions: active, expired, no longer ne
 qmlint log [dc1]                # every change qmlint made (who, when, old → new)
 qmlint undo last                # revert the newest qmlint run (again: one step further back)
 qmlint housekeeping             # planned / due deletions of conversion backups
-qmlint config                   # your settings, new options; 'config migrate' renews the file
+qmlint config                   # all settings on one screen, with explanation and preview
+qmlint --init                   # setup: the most important settings as questions
 qmlint autotag enable           # keep tags and colors correct in the background (off by default)
 qmlint redo last                # re-apply what the last undo reverted
 qmlint <command> --help         # help for one command (show, accept, undo, ...)
@@ -250,8 +250,54 @@ guest and stay visible.
 
 `/etc/pve/qmlint/qmlint.conf` holds everything specific to a cluster or customer, is the same
 on every node; updates never change its settings (`/etc/qmlint.conf` on hosts without
-`/etc/pve`). `qmlint config` shows your settings and what is new, `qmlint --print-config` the
-commented template. Examples:
+`/etc/pve`). `qmlint --print-config` shows the commented template.
+
+### Settings screen
+
+`qmlint config` shows all settings on one screen, each with an explanation, its default and, for
+tags, a preview with one of your guests:
+
+```
+ qmlint settings                                      ● 1 change not saved
+──────────────────────────────────────────────────────────────────────────
+ ▸ Tags                 VLAN tags               yes
+   Auto-tagging         VNet tags               vlan
+   Storage            ▸ Node tag                yes  changed
+   Checks               Snapshot tag            no
+   ...
+──────────────────────────────────────────────────────────────────────────
+ Tag every guest with the node it is on.
+ Preview  103 web01   debian12;web;vlan20 → debian12;web;pve01;vlan20
+──────────────────────────────────────────────────────────────────────────
+ ↑↓ move  Space change  Enter open  ← back  / search  d diff  s save  q quit
+```
+
+- `↑` `↓` move, `→` goes in, `←` or `Esc` back (or `h` `j` `k` `l`), `Space` changes a value, `Enter`
+  lists the values with their explanation, `r` resets to the default, `/` searches.
+- Nothing is written before `s` and `y`. The previous file is kept as `qmlint.conf.old`, and only
+  the changed lines differ, your comments stay.
+- Single colors, OS tag names, own end-of-life dates and `[node:<name>]` settings are under "Edit as
+  text": your `$EDITOR`, checked before it is saved.
+
+### Setup
+
+`qmlint --init` asks for the most important settings: storages that cannot be detected, VLAN, node
+and snapshot tags, tag order, colors and auto-tagging; VNet tags, RHEL support and the CPU type
+only if the cluster has them or different CPUs. The value in use (at first the default) is
+preselected, so `Enter` all the way changes nothing. It is saved at the end, after a summary.
+
+### Scripts
+
+```bash
+qmlint config show                          # own settings and what is new
+qmlint config get tags.node
+qmlint config set tags.node yes             # checked; writes nothing if it is set already
+qmlint config set node:pve01.local-zfs ssd
+qmlint config unset tags.node
+```
+
+### The file
+
 
 ```ini
 [storage]
@@ -271,7 +317,7 @@ ignore = ssd, ksm           # checks this host does not care about
 proxy = http://proxy.example.local:3128
 ```
 
-`qmlint --init` asks about the storages of every node at once (other nodes are detected over
+The setup asks about the storages of all nodes at once (other nodes are detected over
 SSH): shared storages go to `[storage]`, local ones to `[node:<name>]`. Order of precedence
 for storage media: `--ssd-storage`/`--hdd-storage`, `[node:<name>]`, `[storage]`, detection.
 
@@ -544,7 +590,7 @@ The executable is replaced atomically. The new version then looks at the config,
 
 ### Config after an update
 
-`qmlint config` shows your settings, options this version adds (with their explanation),
+`qmlint config show` lists your settings, options this version adds (with their explanation),
 explanations that changed, and options qmlint does not know (typos). It changes nothing.
 
 `qmlint config migrate` writes `qmlint.conf` anew: the template of the installed version with
