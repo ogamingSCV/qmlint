@@ -340,6 +340,20 @@ Without auto-tagging the tag stays wrong after a migration until the next `--fix
 color for it (Proxmox gives every tag its own), but `pve01 = 0F766E:FFFFFF` in `[tag_colors]`
 does. A node name that already has a meaning as a tag (`docker`, `prod`, a VNet name) is not used.
 
+**Snapshot tag.** `[tags] snapshots` can tag guests that have snapshots with their number, right
+after the VLANs: `prod;debian13;web;vlan20;snap3`. Searching for `snap` in Proxmox finds them all.
+
+| `snapshots` | |
+|---|---|
+| `no` (default) | such tags are ignored: nothing is added, changed or removed |
+| `yes` | adds the tag, updates the number, removes it when the last snapshot is gone |
+| `remove` | takes away all `snap<number>` tags, also your own. Set it back to `no` when they are gone |
+
+Only [auto-tagging](#auto-tagging-in-the-background) (or one `qmlint autotag run`) writes it; `--fix`
+does not and a wrong number is no finding. So the number can be as old as the last run, also after
+a rollback. The temporary `vzdump` snapshot of a container backup is not counted. The color is amber
+(`F59E0B:111827`) unless `[tag_colors]` has a rule such as `snap*`.
+
 Use `qmlint show <guest>` to inspect findings and `qmlint --fix --only tag`
 for a confirm-first proposal. The existing `tag` ignore/accept category applies
 to the whole normalization.
@@ -487,7 +501,7 @@ qmlint autotag disable          # removes the timers, tags stay
 One online node does the work for the cluster, another one takes over if it stops. One node with qmlint is enough; if
 others have none or an older version, `enable` offers to copy its own there, so that they can take over. **Safety limit:** if one
 run would change more than 10 guests *and* more than 25 % of all guests, it changes nothing. The
-A changed [node tag](#guest-tag-normalization) alone does not count, because all guests of a node move when it goes down. The
+A changed [node or snapshot tag](#guest-tag-normalization) alone does not count: all guests of a node move when it goes down. The
 next `qmlint` run tells you, and after `qmlint --fix --only tag` auto-tagging continues by itself.
 
 ```ini

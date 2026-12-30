@@ -786,6 +786,9 @@ VNET_MODES = ("vlan", "name", "both", "no")
 TAG_VNET = "vlan"  # NICs on an SDN VNet: tag its VLAN number, its name, both, or ignore it
 NODE_MODES = ("yes", "no", "remove")
 TAG_NODE = "no"  # tag with the name of the node the guest is on; remove: take such tags away
+TAG_SNAPSHOTS = "no"  # tag with the number of snapshots (snap3), same modes; auto-tagging only
+SNAP_TAG_RE = re.compile(r"^snap[0-9]+$", re.I)
+SNAP_COLOR = "F59E0B:111827"  # unless [tag_colors] has a rule, e.g. snap*
 VNET_HINT = True  # hint: VLAN set by hand although a VNet exists for it
 # Background and foreground RGB (explicitly configurable).
 TAG_COLOR_RULES = {
@@ -880,6 +883,17 @@ def is_node_tag(tag):
     return any(node_tag(n) == tag.lower() for n in NODES[PVE_DIR])
 
 
+def is_snap_tag(tag):
+    """snap3 is qmlint's, unless [tags] snapshots = no."""
+    return TAG_SNAPSHOTS != "no" and bool(SNAP_TAG_RE.match(tag))
+
+
+def snap_tags(g):
+    """[snap3] for 3 snapshots, [] for none. The temporary one of a CT backup is not counted."""
+    n = len([s for s in g.snapshots if s["name"] != "vzdump"])
+    return ["snap%d" % n] if n and TAG_SNAPSHOTS == "yes" else []
+
+
 def vnet_of_tag(tag):
     """The VNet a tag names; only if [tags] vnet = name or both."""
     if TAG_VNET not in ("name", "both"):
@@ -965,13 +979,14 @@ def vnet_hint_text(hint):
         hint[:3] + (" or ".join("'%s'" % n for n in hint[3]),))
 
 
-def normalized_tags(g, conf, exempt=False):
-    """Return canonical tags and one guided finding; keep manual tags stable."""
+def normalized_tags(g, conf, exempt=False, snap=None):
+    """Return canonical tags and one guided finding; keep manual tags stable. snap: the
+    snapshot tag to set (auto-tagging); None keeps the one that is there."""
     tags = parse_tags(conf.get("tags"))
     det = g.detected if not exempt else None
     expected = det.get("tag") if det else None
     old_os = [t for t in tags if t == expected or t in os_tags(tags, det)]
-    env, manual, runtime, old_vlan, old_node = [], [], [], set(), []
+    env, manual, runtime, old_vlan, old_node, old_snap = [], [], [], set(), [], []
     for tag in tags:
         if tag.lower() in PROD_TAGS | NONPROD_TAGS:
             env.append(tag)
@@ -983,6 +998,8 @@ def normalized_tags(g, conf, exempt=False):
             old_vlan.add(tag.lower())
         elif is_node_tag(tag):
             old_node.append(tag)
+        elif is_snap_tag(tag):
+            old_snap.append(tag)
         else:
             manual.append(tag)
     os_part = [expected] if expected else old_os
@@ -999,6 +1016,7 @@ def normalized_tags(g, conf, exempt=False):
               "manual": manual, "vlan": sorted(new_vlan, key=network_key)}
     on = node_tag(g.node) if TAG_NODE == "yes" else None
     groups["vlan"][:0] = [on] if on else []            # right before the VLANs
+    groups["vlan"] += old_snap if snap is None or TAG_SNAPSHOTS == "no" else snap   # right after
     new = [tag for category in TAG_ORDER for tag in groups[category]]
     if not TAG_ORDER_SUPPORTED:
         # Keep retained tags in their existing relative order; append new
@@ -1056,6 +1074,8 @@ def ordered_tags(tags, detected=None):
             return TAG_ORDER.index("vlan"), network
         if is_node_tag(tag):
             return TAG_ORDER.index("vlan") - 0.5, 0, ""
+        if is_snap_tag(tag):
+            return TAG_ORDER.index("vlan") + 0.5, 0, ""
         return TAG_ORDER.index("manual"), 0, ""
     return sorted(tags, key=key)                # stable: equal keys keep their order
 
@@ -1142,7 +1162,7 @@ def color_rule(tag):
         return color_rule(vnet_number_tag(vnet) or "vlan0")
     if VXLAN_TAG_RE.match(t):
         return TAG_COLOR_RULES.get("vlan*")
-    return None
+    return SNAP_COLOR if is_snap_tag(t) else None
 
 
 TAG_STYLE_PLACE = "Datacenter -> Options -> Tag Style Override"
@@ -7094,13 +7114,13 @@ def _autotag_limit():
 
 
 def autotag_work(guests):
-    return tag_work(guests, lambda g, conf: normalized_tags(g, conf, g.exempt)[0])
+    return tag_work(guests, lambda g, conf: normalized_tags(g, conf, g.exempt, snap_tags(g))[0])
 
 
 def autotag_counted(work):
-    """What counts for the limit. A changed node tag alone does not: when a node goes down, all
-    its guests move at once, and the node name is never guessed."""
-    rest = lambda tags: [t for t in parse_tags(tags) if not is_node_tag(t)]
+    """What counts for the limit. A changed node or snapshot tag alone does not: when a node goes
+    down, all its guests move at once, and both come from Proxmox, they are never guessed."""
+    rest = lambda tags: [t for t in parse_tags(tags) if not is_node_tag(t) and not is_snap_tag(t)]
     return [w for w in work if rest(w[1]) != rest(w[2])]
 
 
@@ -7431,7 +7451,8 @@ def autotag_enable(guests, args):
         print("Every %d min qmlint will keep OS, network%s and Docker/Podman tags correct on all "
               "guests,\nalso on new ones, plus tag order and colors. Environment tags (prod, "
               "test) and your own\ntags are never touched. Right now %s would change%s"
-              % (AUTOTAG_CFG["interval"], ", node" if TAG_NODE == "yes" else "", _guest_count(len(work)), ":" if work else "."))
+              % (AUTOTAG_CFG["interval"], (", node" if TAG_NODE == "yes" else "") + (
+                  ", snapshot" if TAG_SNAPSHOTS == "yes" else ""), _guest_count(len(work)), ":" if work else "."))
         for g, old, new in work:
             print("  %d %s   tags: %s → %s" % (g.vmid, g.short, old or "(none)", new))
         question = "Enable auto-tagging? [y/N] "
@@ -8942,6 +8963,13 @@ CONFIG_TEMPLATE = """\
 #           'no' when they are gone
 # Tags are written by 'qmlint --fix' or auto-tagging (see below), so not right after a migration.
 #node = no
+# Tag guests that have snapshots with their number (snap3), right after the VLANs. Only written by
+# auto-tagging (see below) or 'qmlint autotag run', never by --fix: no, yes, remove.
+#   no      ignore such tags: nothing is added, changed or removed
+#   yes     add the tag, update the number, remove it when the last snapshot is gone
+#   remove  take all snap<number> tags away, also your own. Set it back to 'no' when they are gone
+# Color: F59E0B:111827, or a rule like snap* = ... in [tag_colors].
+#snapshots = no
 # Independent guest tag sorting: prompt (default), on, auto, or off.
 #   on    report a wrong order (~), 'qmlint --fix' corrects it
 #   auto  also put existing tags into order at the end of every full run, without asking
@@ -9095,7 +9123,7 @@ def load_config(path):
     keys are storage media of that node; '<section>.<key>' settings of the node this runs
     on override the cluster-wide values."""
     global TAG_COLORS_ENABLED, TAG_COLORS_PRUNE, TAG_COLOR_MODE, TAG_SORT_MODE, TAG_VLAN
-    global TAG_VNET, VNET_HINT, TAG_NODE
+    global TAG_VNET, VNET_HINT, TAG_NODE, TAG_SNAPSHOTS
     if not path or not os.path.exists(path):
         return False
     cp = _cfgparser()
@@ -9197,13 +9225,17 @@ def load_config(path):
                 TAG_VNET = "no"                # as before there was a choice for VNets
         except ValueError:
             warn("[tags] vlan must be yes/no")
-    if cp.has_section("tags") and "node" in cp["tags"]:
-        value = cp["tags"]["node"].strip().lower()
+    for key in ("node", "snapshots"):
+        if not (cp.has_section("tags") and key in cp["tags"]):
+            continue
+        value = cp["tags"][key].strip().lower()
         value = {True: "yes", False: "no"}.get(cp.BOOLEAN_STATES.get(value), value)
-        if value in NODE_MODES:
+        if value not in NODE_MODES:
+            warn("[tags] %s must be one of: %s" % (key, ", ".join(NODE_MODES)))
+        elif key == "node":
             TAG_NODE = value
         else:
-            warn("[tags] node must be one of: " + ", ".join(NODE_MODES))
+            TAG_SNAPSHOTS = value
     for key, low, high in (("interval", 5, 1440), ("max_guests", 0, 100000),
                            ("max_percent", 0, 100)):
         value = cp["tags"].get("autotag_" + key) if cp.has_section("tags") else None
